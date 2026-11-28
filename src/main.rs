@@ -2872,9 +2872,13 @@ fn main() {
             .collect();
         for key in stale_keys {
             if let Some(info) = active.remove(&key) {
-                if !active.keys().any(|other| {
-                    other.inode == key.inode && socket_flow(other) == socket_flow(&key)
-                }) {
+                if key.proto == Proto::Tcp
+                    && !active.keys().any(|other| {
+                        other.proto == Proto::Tcp
+                            && other.inode == key.inode
+                            && socket_flow(other) == socket_flow(&key)
+                    })
+                {
                     if let Some(cache) = &mut domain_cache {
                         cache.retire_flow(socket_flow(&key), key.inode, now);
                     }
@@ -7571,7 +7575,10 @@ fn resolve_observed_domain(
         return pcap_capture::DomainEvidence::default();
     }
     let mut evidence = cache
-        .map(|cache| cache.lookup(socket_flow(key), key.inode, not_before))
+        .map(|cache| match key.proto {
+            Proto::Tcp => cache.lookup(socket_flow(key), key.inode, not_before),
+            Proto::Udp => cache.lookup_dns(key.remote_ip),
+        })
         .unwrap_or_default();
     if evidence.hostname.is_none() && ptr_enabled {
         evidence.hostname = dns
@@ -12269,6 +12276,66 @@ mod tests {
             Some("resolved-127.0.0.1".to_string())
         );
         assert_eq!(resolver.health.requested, resolver.health.completed);
+    }
+
+    #[test]
+    fn udp_domain_lookup_does_not_claim_or_invalidate_tcp_sni() {
+        for (local_ip, remote_ip) in [("127.0.0.1", "127.0.0.2"), ("2001:db8::1", "2001:db8::2")] {
+            let mut tcp =
+                create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
+            tcp.local_ip = local_ip.parse().unwrap();
+            tcp.remote_ip = remote_ip.parse().unwrap();
+            tcp.local_port = 12345;
+            tcp.remote_port = 443;
+            tcp.inode = 101;
+            let mut udp = tcp.clone();
+            udp.proto = Proto::Udp;
+            udp.inode = 202;
+            let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&tcp),
+                hostname: "tcp.example.test".to_string(),
+                captured_at: SystemTime::now(),
+                offline: false,
+            });
+            let mut resolver = None;
+            let unresolved = resolve_observed_domain(
+                &udp,
+                None,
+                Some(&mut cache),
+                &mut resolver,
+                false,
+                UNIX_EPOCH,
+            );
+            assert!(unresolved.hostname.is_none(), "UDP inherited TCP SNI");
+            assert_eq!(unresolved.scope, "unresolved");
+            cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                ip: tcp.remote_ip,
+                hostname: "dns.example.test".to_string(),
+                captured_at: SystemTime::now(),
+                ttl_seconds: 300,
+                offline: false,
+            });
+            for key in [&tcp, &udp, &tcp] {
+                let evidence = resolve_observed_domain(
+                    key,
+                    None,
+                    Some(&mut cache),
+                    &mut resolver,
+                    false,
+                    UNIX_EPOCH,
+                );
+                if key.proto == Proto::Tcp {
+                    assert_eq!(evidence.hostname.as_deref(), Some("tcp.example.test"));
+                    assert_eq!(evidence.source, Some(pcap_capture::DomainSource::Sni));
+                    assert_eq!(evidence.scope, "socket-tuple");
+                } else {
+                    assert_eq!(evidence.hostname.as_deref(), Some("dns.example.test"));
+                    assert_eq!(evidence.source, Some(pcap_capture::DomainSource::Dns));
+                    assert_eq!(evidence.scope, "host-ip");
+                }
+            }
+        }
     }
 
     #[test]

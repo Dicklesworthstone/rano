@@ -28,12 +28,21 @@ sys.stdin.read(1)
 holder=subprocess.Popen([sys.executable,'-u','-c',holder_code,'claude'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 assert select.select([holder.stdout],[],[],5)[0],'socket fixture never became ready'
 ready=json.loads(holder.stdout.readline())
-def dns_packet(name='fixture.test',answer='127.0.0.1',ttl=30):
-    encoded=b''.join(bytes([len(label)])+label.encode('ascii') for label in name.split('.'))+b'\0'
-    dns=struct.pack('!HHHHHH',1,0x8180,1,1,0,0)+encoded+struct.pack('!HH',1,1)+b'\xc0\x0c'+struct.pack('!HHIH',1,1,ttl,4)+socket.inet_aton(answer)
+def dns_name(name):
+    return b''.join(bytes([len(label)])+label.encode('ascii') for label in name.split('.'))+b'\0'
+def dns_frame(dns):
     udp=struct.pack('!HHHH',53,53000,8+len(dns),0)+dns
     ip=struct.pack('!BBHHHBBH4s4s',0x45,0,20+len(udp),1,0x4000,64,17,0,socket.inet_aton('8.8.8.8'),socket.inet_aton('127.0.0.1'))
     return bytes.fromhex('00112233445566778899aabb0800')+ip+udp
+def dns_packet(name='fixture.test',answer='127.0.0.1',ttl=30):
+    encoded=dns_name(name)
+    dns=struct.pack('!HHHHHH',1,0x8180,1,1,0,0)+encoded+struct.pack('!HH',1,1)+b'\xc0\x0c'+struct.pack('!HHIH',1,1,ttl,4)+socket.inet_aton(answer)
+    return dns_frame(dns)
+def dns_answer_packet(question,records):
+    dns=struct.pack('!HHHHHH',1,0x8180,1,len(records),0,0)+dns_name(question)+struct.pack('!HH',1,1)
+    for owner,kind,ttl,data in records:
+        dns+=dns_name(owner)+struct.pack('!HHIH',kind,1,ttl,len(data))+data
+    return dns_frame(dns)
 def capture(name,packets,link=1,tail=b'',age=0):
     path=root/name
     with path.open('wb') as output:
@@ -85,6 +94,34 @@ try:
     (root/'dns.export.jsonl').write_text(export.stdout);(root/'dns.export.stderr').write_text(export.stderr)
     assert export.returncode==0 and len(list(map(json.loads,export.stdout.splitlines())))==2,'attributed export failed'
     print('PASS ready dynamic held sockets: live JSON/file/SQLite/export retain fixture.test/dns and healthy offline EOF',flush=True)
+
+    unrelated=dns_answer_packet('queried.test',[('other.test',1,300,socket.inet_aton('127.0.0.1'))])
+    _,records,summary=run('unrelated-answer',['--no-sqlite'],capture('unrelated-answer.pcap',[unrelated]))
+    connects=[row for row in records if row.get('event')=='connect']
+    assert len(connects)==2 and all(row['domain']=='unknown' and 'domain_source' not in row for row in connects),'an unrelated answer RR was attributed to the queried hostname'
+    assert summary['pcap']['mappings']==0 and not summary['pcap']['unhealthy'],'unrelated answer produced captured hostname evidence'
+
+    def cname_packet(alias_ttl):
+        return dns_answer_packet('Alias.Test',[
+            ('CANONICAL.TEST',1,300,socket.inet_aton('127.0.0.1')),
+            ('unrelated.test',1,300,socket.inet_aton('127.0.0.2')),
+            ('middle.test',5,40,dns_name('canonical.test')),
+            ('alias.test',5,alias_ttl,dns_name('MIDDLE.TEST')),
+        ])
+    alias_database=root/'cname.sqlite';alias_log=root/'cname.file.jsonl'
+    _,records,summary=run('cname',['--sqlite',str(alias_database),'--log-file',str(alias_log),'--log-format','json'],capture('cname.pcap',[cname_packet(30)]))
+    connects=[row for row in records if row.get('event')=='connect']
+    assert len(connects)==2 and all(row['domain']=='alias.test' and row['domain_source']=='dns' for row in connects),'unordered mixed-case CNAME chain failed to identify the requested alias'
+    assert summary['pcap']['mappings']==summary['pcap']['drained']==1,'unrelated RR polluted the CNAME address set'
+    file_connects=[row for row in map(json.loads,alias_log.read_text().splitlines()) if row.get('event')=='connect']
+    assert len(file_connects)==2 and all(row['domain']=='alias.test' and row['domain_source']=='dns' for row in file_connects),'file log lost CNAME attribution'
+    with sqlite3.connect(alias_database) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE event='connect' AND domain='alias.test' AND domain_source='dns'").fetchone()[0]==2,'SQLite lost owner-qualified CNAME evidence'
+    for label,ttl,age in [('expired-cname',1,3),('zero-ttl-cname',0,0)]:
+        _,records,summary=run(label,['--no-sqlite'],capture(f'{label}.pcap',[cname_packet(ttl)],age=age))
+        connects=[row for row in records if row.get('event')=='connect']
+        assert len(connects)==2 and all(row['domain']=='unknown' and 'domain_source' not in row for row in connects),f'{label} outlived its alias despite the longer address TTL'
+    print('PASS actual libpcap DNS RR ownership, unordered CNAME chains, file/SQLite attribution and shortest-link/zero-TTL expiry',flush=True)
 
     for index,tags in enumerate([(0x8100,),(0x88a8,),(0x9100,),(0x88a8,0x8100),(0x8100,0x9100)]):
         packet=dns_packet();tagged=packet[:12]+b''.join(struct.pack('!HH',tag,100+position) for position,tag in enumerate(tags))+packet[12:]
@@ -254,6 +291,32 @@ assert all(row['domain']=='unknown' for row in replay('expired-flow',capture('ex
 alien=next(port for port in range(1,65536) if port not in ports and port!=443)
 assert all(row['domain']=='unknown' for row in replay('wrong-local-tuple',capture('wrong-local-tuple',[(alien,'wrong.audit.test')]))),'unrelated local port supplied a hostname'
 print('PASS two actual held local ports/stdTLS ClientHello fixtures, reversed order, expired and wrong-tuple controls; offline scope explicit',flush=True)
+
+udp_sockets=[]
+try:
+    for client in clients:
+        udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        udp.bind(client.getsockname());udp.connect(client.getpeername());udp_sockets.append(udp)
+    database=root/'transport-tuples.sqlite';file_log=root/'transport-tuples.file.jsonl'
+    fixture=capture('transport-tuples',list(zip(ports,names)))
+    result=subprocess.run([binary,'--no-config','--pid',str(os.getpid()),'--no-descendants','--once','--json','--no-banner','--no-dns','--include-udp','--pcap','--sqlite',str(database),'--log-file',str(file_log),'--log-format','json'],env=dict(env,RANO_PCAP_FILE=str(fixture)),capture_output=True,text=True,timeout=30)
+    (root/'transport-tuples.stdout.jsonl').write_text(result.stdout);(root/'transport-tuples.stderr').write_text(result.stderr)
+    assert result.returncode==0,f'transport tuple replay failed: {result.stderr}'
+    records=list(map(json.loads,result.stdout.splitlines()));summary=next(row['summary'] for row in records if 'summary' in row)
+    for source in [records,list(map(json.loads,file_log.read_text().splitlines()))]:
+        outbound=[row for row in source if row.get('event')=='connect' and row['remote']=='127.0.0.1:443']
+        tcp=[row for row in outbound if row['proto']=='tcp'];udp=[row for row in outbound if row['proto']=='udp']
+        assert len(tcp)==len(udp)==2,'TCP and UDP did not expose the same two real endpoint tuples'
+        assert {row['local'] for row in tcp}=={row['local'] for row in udp},'transport collision fixture did not share the complete endpoints'
+        assert {int(row['local'].rsplit(':',1)[1]):row['domain'] for row in tcp}==expected and all(row['domain_source']=='sni' for row in tcp),'UDP lookup invalidated TCP SNI evidence'
+        assert all(row['domain']=='unknown' and 'domain_source' not in row for row in udp),'connected UDP inherited TCP TLS evidence'
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE proto='udp' AND domain='unknown' AND domain_source IS NULL").fetchone()[0]==2,'durable UDP observations inherited TCP SNI'
+        assert conn.execute("SELECT local_port,domain FROM events WHERE proto='tcp' AND remote_port=443 AND domain_source='sni' ORDER BY local_port").fetchall()==sorted(expected.items()),'durable TCP SNI was invalidated by UDP'
+    assert summary['connects']==summary['sqlite']['observed']==summary['sqlite']['persisted']==6,'protocol attribution changed endpoint counts'
+    print('PASS actual TCP/UDP identical endpoint tuples: per-TCP SNI retained, UDP unresolved, live/file/SQLite agree on six observations',flush=True)
+finally:
+    for udp in udp_sockets:udp.close()
 
 database=root/'late-flow.sqlite';file_log=root/'late-flow.file.jsonl';stdout=open(root/'late-flow.stdout.jsonl','w');stderr=open(root/'late-flow.stderr','w')
 monitor=subprocess.Popen([binary,'--no-config','--pid',str(os.getpid()),'--no-descendants','--no-udp','--no-dns','--no-banner','--json','--pcap','--pcap-interface','lo','--interval-ms','25','--sqlite',str(database),'--log-file',str(file_log),'--log-format','json'],env=env,stdout=stdout,stderr=stderr)

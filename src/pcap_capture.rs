@@ -126,24 +126,12 @@ impl DomainCache {
     }
 
     /// Correlate SNI with the complete tuple and a currently observed inode.
-    /// DNS remains host-IP evidence and is unresolved when names disagree.
+    /// This is a TCP flow: UDP callers must use `lookup_dns` so they neither
+    /// inherit TLS evidence nor invalidate a TCP socket's inode association.
     pub fn lookup(&mut self, flow: FlowKey, inode: u64, not_before: SystemTime) -> DomainEvidence {
         let now = SystemTime::now();
         self.maybe_cleanup(now);
-        let mut evidence = DomainEvidence::default();
-        let dns = self.by_ip.get(&flow.remote_ip);
-        if let Some(names) = dns {
-            evidence.dns_candidate_count = names
-                .values()
-                .filter(|mapping| !is_expired(mapping, now))
-                .count();
-            evidence.dns_candidates = names
-                .iter()
-                .filter(|(_, mapping)| !is_expired(mapping, now))
-                .map(|(name, _)| name.clone())
-                .take(8)
-                .collect();
-        }
+        let mut evidence = self.dns_evidence(flow.remote_ip, now);
         if let Some(record) = self.by_flow.get_mut(&flow) {
             if record.inode.is_some_and(|previous| previous != inode) {
                 // A new kernel socket cannot inherit an earlier association.
@@ -168,6 +156,32 @@ impl DomainCache {
                     return evidence;
                 }
             }
+        }
+        evidence
+    }
+
+    /// DNS is IP-scoped evidence, shared across transport protocols. This path
+    /// must not read or mutate the TCP-only SNI flow cache.
+    pub fn lookup_dns(&mut self, ip: IpAddr) -> DomainEvidence {
+        let now = SystemTime::now();
+        self.maybe_cleanup(now);
+        self.dns_evidence(ip, now)
+    }
+
+    fn dns_evidence(&self, ip: IpAddr, now: SystemTime) -> DomainEvidence {
+        let mut evidence = DomainEvidence::default();
+        let dns = self.by_ip.get(&ip);
+        if let Some(names) = dns {
+            evidence.dns_candidate_count = names
+                .values()
+                .filter(|mapping| !is_expired(mapping, now))
+                .count();
+            evidence.dns_candidates = names
+                .iter()
+                .filter(|(_, mapping)| !is_expired(mapping, now))
+                .map(|(name, _)| name.clone())
+                .take(8)
+                .collect();
         }
         if !evidence.dns_candidates.is_empty() {
             evidence.scope = "host-ip";
@@ -1167,7 +1181,7 @@ fn parse_dns_response(packet: &[u8]) -> Option<DnsResponse> {
         return None;
     }
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
-    if flags & 0x8000 == 0 || flags & 0x020f != 0 {
+    if flags & 0x8000 == 0 || flags & 0x7a0f != 0 {
         return None;
     }
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
@@ -1177,20 +1191,26 @@ fn parse_dns_response(packet: &[u8]) -> Option<DnsResponse> {
     }
 
     let mut offset = 12;
-    let hostname = parse_dns_name(packet, &mut offset, 0)?;
+    let hostname = parse_dns_name(packet, &mut offset, 0)?.to_ascii_lowercase();
     if offset + 4 > packet.len() {
         return None;
     }
+    let question_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
     if !valid_hostname(&hostname)
+        || !matches!(question_type, 1 | 28 | 255)
         || u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) != 1
     {
         return None;
     }
     offset += 4;
 
-    let mut answers = Vec::new();
+    // Preserve RR ownership before following the question's CNAME chain.
+    // Answer sections may contain unrelated names and may arrive in any order;
+    // neither is evidence that every address belongs to the queried hostname.
+    let mut addresses: HashMap<String, Vec<(u16, IpAddr, u32)>> = HashMap::new();
+    let mut aliases: HashMap<String, (String, u32)> = HashMap::new();
     for _ in 0..ancount {
-        let _ = parse_dns_name(packet, &mut offset, 0)?;
+        let owner = parse_dns_name(packet, &mut offset, 0)?.to_ascii_lowercase();
         if offset + 10 > packet.len() {
             return None;
         }
@@ -1202,30 +1222,95 @@ fn parse_dns_response(packet: &[u8]) -> Option<DnsResponse> {
         if offset + rdlen > packet.len() {
             return None;
         }
+        if class != 1 {
+            offset += rdlen;
+            continue;
+        }
         match rtype {
-            1 if class == 1 && rdlen == 4 => {
+            1 => {
+                if rdlen != 4 || !valid_hostname(&owner) {
+                    return None;
+                }
                 let ip = Ipv4Addr::new(
                     packet[offset],
                     packet[offset + 1],
                     packet[offset + 2],
                     packet[offset + 3],
                 );
-                answers.push((IpAddr::V4(ip), ttl));
+                addresses
+                    .entry(owner)
+                    .or_default()
+                    .push((rtype, IpAddr::V4(ip), ttl));
             }
-            28 if class == 1 && rdlen == 16 => {
+            28 => {
+                if rdlen != 16 || !valid_hostname(&owner) {
+                    return None;
+                }
                 let mut bytes = [0u8; 16];
                 bytes.copy_from_slice(&packet[offset..offset + 16]);
-                answers.push((IpAddr::V6(Ipv6Addr::from(bytes)), ttl));
+                addresses.entry(owner).or_default().push((
+                    rtype,
+                    IpAddr::V6(Ipv6Addr::from(bytes)),
+                    ttl,
+                ));
+            }
+            5 => {
+                let mut name_end = offset;
+                let target = parse_dns_name(packet, &mut name_end, 0)?.to_ascii_lowercase();
+                if name_end != offset + rdlen || !valid_hostname(&owner) || !valid_hostname(&target)
+                {
+                    return None;
+                }
+                match aliases.get_mut(&owner) {
+                    Some((previous, previous_ttl)) => {
+                        if *previous != target {
+                            // Conflicting canonical names cannot prove an alias.
+                            return None;
+                        }
+                        *previous_ttl = (*previous_ttl).min(ttl);
+                    }
+                    None => {
+                        aliases.insert(owner, (target, ttl));
+                    }
+                }
             }
             _ => {}
         }
         offset += rdlen;
     }
 
+    let mut canonical = hostname.as_str();
+    let mut chain_ttl = u32::MAX;
+    let mut visited = std::collections::HashSet::new();
+    while let Some((target, ttl)) = aliases.get(canonical) {
+        if !visited.insert(canonical) || addresses.contains_key(canonical) {
+            // CNAME cycles and an alias carrying its own address records are
+            // contradictory evidence, even if one of the addresses looks useful.
+            return None;
+        }
+        chain_ttl = chain_ttl.min(*ttl);
+        canonical = target;
+    }
+
+    let mut answers = BTreeMap::new();
+    for &(rtype, ip, ttl) in addresses.get(canonical)? {
+        if rtype == question_type || question_type == 255 {
+            let ttl = ttl.min(chain_ttl);
+            // An alias-to-address association expires when any link does.
+            // Duplicate addresses must not refresh the shorter observed TTL.
+            answers
+                .entry(ip)
+                .and_modify(|previous: &mut u32| *previous = (*previous).min(ttl))
+                .or_insert(ttl);
+        }
+    }
     if answers.is_empty() {
         None
     } else {
-        Some(DnsResponse { hostname, answers })
+        Some(DnsResponse {
+            hostname,
+            answers: answers.into_iter().collect(),
+        })
     }
 }
 
@@ -1235,6 +1320,7 @@ fn parse_dns_name(packet: &[u8], offset: &mut usize, depth: usize) -> Option<Str
         return None;
     }
     let mut labels = Vec::new();
+    let mut name_len = 0;
     let mut pos = *offset;
     let mut jumped = false;
 
@@ -1258,6 +1344,10 @@ fn parse_dns_name(packet: &[u8], offset: &mut usize, depth: usize) -> Option<Str
             let mut new_offset = ptr;
             let name = parse_dns_name(packet, &mut new_offset, depth + 1)?;
             if !name.is_empty() {
+                name_len += name.len() + usize::from(!labels.is_empty());
+                if name_len > 253 {
+                    return None;
+                }
                 labels.push(name);
             }
             break;
@@ -1276,7 +1366,17 @@ fn parse_dns_name(packet: &[u8], offset: &mut usize, depth: usize) -> Option<Str
         if end > packet.len() {
             return None;
         }
-        labels.push(String::from_utf8_lossy(&packet[pos..end]).to_string());
+        let label = std::str::from_utf8(&packet[pos..end]).ok()?;
+        if label.contains('.') {
+            // A literal dot inside one wire label must not become a separator
+            // and fabricate a different hostname when the labels are joined.
+            return None;
+        }
+        name_len += label.len() + usize::from(!labels.is_empty());
+        if name_len > 253 {
+            return None;
+        }
+        labels.push(label.to_string());
         pos = end;
     }
 
@@ -1972,6 +2072,203 @@ mod tests {
     // ============================================================
 
     #[cfg(feature = "pcap")]
+    fn dns_wire_name(name: &str) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        for label in name.split('.') {
+            encoded.push(u8::try_from(label.len()).unwrap());
+            encoded.extend_from_slice(label.as_bytes());
+        }
+        encoded.push(0);
+        encoded
+    }
+
+    #[cfg(feature = "pcap")]
+    fn dns_response_with_records(
+        question: &str,
+        question_type: u16,
+        records: &[(&str, u16, u32, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut packet = vec![0x12, 0x34, 0x81, 0x80, 0, 1];
+        packet.extend_from_slice(&u16::try_from(records.len()).unwrap().to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0]);
+        packet.extend_from_slice(&dns_wire_name(question));
+        packet.extend_from_slice(&question_type.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        for (owner, rtype, ttl, data) in records {
+            packet.extend_from_slice(&dns_wire_name(owner));
+            packet.extend_from_slice(&rtype.to_be_bytes());
+            packet.extend_from_slice(&1u16.to_be_bytes());
+            packet.extend_from_slice(&ttl.to_be_bytes());
+            packet.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            packet.extend_from_slice(data);
+        }
+        packet
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_does_not_attribute_unrelated_answer_owners() {
+        let unrelated = ("other.test", 1, 300, vec![10, 0, 0, 99]);
+        let packet = dns_response_with_records("queried.test", 1, std::slice::from_ref(&unrelated));
+        assert!(parse_dns_response(&packet).is_none());
+
+        let packet = dns_response_with_records(
+            "queried.test",
+            1,
+            &[unrelated, ("queried.test", 1, 90, vec![10, 0, 0, 1])],
+        );
+        let response = parse_dns_response(&packet).unwrap();
+        assert_eq!(response.hostname, "queried.test");
+        assert_eq!(response.answers, [("10.0.0.1".parse().unwrap(), 90)]);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_follows_unordered_case_insensitive_cname_chain_and_ttl() {
+        let packet = dns_response_with_records(
+            "Alias.Example",
+            1,
+            &[
+                ("FINAL.EXAMPLE", 1, 300, vec![10, 0, 0, 1]),
+                ("unrelated.example", 1, 1, vec![10, 0, 0, 99]),
+                ("middle.example", 5, 40, dns_wire_name("final.example")),
+                ("alias.example", 5, 2, dns_wire_name("MIDDLE.EXAMPLE")),
+            ],
+        );
+        let response = parse_dns_response(&packet).unwrap();
+        assert_eq!(response.hostname, "alias.example");
+        assert_eq!(response.answers, [("10.0.0.1".parse().unwrap(), 2)]);
+
+        let ip = response.answers[0].0;
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.apply_msg(PcapMsg::DnsMapping {
+            ip,
+            hostname: response.hostname,
+            captured_at: SystemTime::now() - Duration::from_secs(3),
+            ttl_seconds: response.answers[0].1,
+            offline: false,
+        });
+        assert!(
+            cache.by_ip.is_empty(),
+            "the expired alias must not be cached"
+        );
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_respects_question_type_and_query_opcode() {
+        let records = [
+            ("answer.test", 1, 300, vec![10, 0, 0, 1]),
+            ("answer.test", 28, 60, Ipv6Addr::LOCALHOST.octets().to_vec()),
+        ];
+        for (qtype, expected) in [(1, "10.0.0.1"), (28, "::1")] {
+            let packet = dns_response_with_records("answer.test", qtype, &records);
+            let response = parse_dns_response(&packet).unwrap();
+            assert_eq!(response.answers.len(), 1);
+            assert_eq!(response.answers[0].0, expected.parse::<IpAddr>().unwrap());
+        }
+        let any = dns_response_with_records("answer.test", 255, &records);
+        assert_eq!(parse_dns_response(&any).unwrap().answers.len(), 2);
+
+        for qtype in [5, 15, 16] {
+            let packet = dns_response_with_records("answer.test", qtype, &records);
+            assert!(parse_dns_response(&packet).is_none());
+        }
+        let mut packet = dns_response_with_records("answer.test", 1, &records);
+        packet[2] |= 0x28; // UPDATE, not an ordinary query response.
+        assert!(parse_dns_response(&packet).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_rejects_ambiguous_cyclic_and_incomplete_cname_paths() {
+        let destination = ("canonical.test", 1, 300, vec![10, 0, 0, 1]);
+        let cases = [
+            vec![
+                ("alias.test", 5, 60, dns_wire_name("canonical.test")),
+                ("alias.test", 5, 60, dns_wire_name("different.test")),
+                destination.clone(),
+            ],
+            vec![
+                ("alias.test", 5, 60, dns_wire_name("middle.test")),
+                ("middle.test", 5, 60, dns_wire_name("alias.test")),
+                destination.clone(),
+            ],
+            vec![
+                ("alias.test", 5, 60, dns_wire_name("canonical.test")),
+                ("alias.test", 1, 60, vec![10, 0, 0, 2]),
+                destination.clone(),
+            ],
+            vec![
+                ("alias.test", 5, 60, dns_wire_name("missing.test")),
+                destination,
+            ],
+        ];
+        for records in cases {
+            let packet = dns_response_with_records("alias.test", 1, &records);
+            assert!(parse_dns_response(&packet).is_none());
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_cname_compression_is_bounded_by_its_rdata() {
+        let canonical_offset = 12 + dns_wire_name("alias.test").len() + 4;
+        let pointer = (0xc000 | u16::try_from(canonical_offset).unwrap())
+            .to_be_bytes()
+            .to_vec();
+        let packet = dns_response_with_records(
+            "alias.test",
+            1,
+            &[
+                ("canonical.test", 1, 300, vec![10, 0, 0, 1]),
+                ("alias.test", 5, 7, pointer.clone()),
+            ],
+        );
+        assert_eq!(
+            parse_dns_response(&packet).unwrap().answers,
+            [("10.0.0.1".parse().unwrap(), 7)]
+        );
+
+        for data in [
+            vec![3, b'a'],
+            [dns_wire_name("canonical.test"), vec![0]].concat(),
+            [pointer, vec![0]].concat(),
+        ] {
+            let packet = dns_response_with_records(
+                "alias.test",
+                1,
+                &[
+                    ("canonical.test", 1, 300, vec![10, 0, 0, 1]),
+                    ("alias.test", 5, 7, data),
+                ],
+            );
+            assert!(parse_dns_response(&packet).is_none());
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_duplicate_records_and_zero_ttl_cannot_extend_evidence() {
+        for alias_ttl in [0, 1, 600] {
+            let packet = dns_response_with_records(
+                "alias.test",
+                1,
+                &[
+                    ("alias.test", 5, 700, dns_wire_name("canonical.test")),
+                    ("alias.test", 5, alias_ttl, dns_wire_name("CANONICAL.TEST")),
+                    ("canonical.test", 1, 60, vec![10, 0, 0, 1]),
+                    ("canonical.test", 1, 300, vec![10, 0, 0, 1]),
+                ],
+            );
+            assert_eq!(
+                parse_dns_response(&packet).unwrap().answers,
+                [("10.0.0.1".parse().unwrap(), alias_ttl.min(60))]
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
     #[test]
     fn dns_response_parse_a_record() {
         // Minimal DNS response with A record for "example.com" -> 93.184.216.34
@@ -2163,6 +2460,30 @@ mod tests {
         let mut offset = 13;
         let result = parse_dns_name(&packet, &mut offset, 0);
         assert_eq!(result, Some("example.com".to_string()));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_name_preserves_wire_label_boundaries_and_limits_expanded_names() {
+        let mut offset = 0;
+        assert!(parse_dns_name(b"\x08api.test\0", &mut offset, 0).is_none());
+
+        let label = "a".repeat(63);
+        let maximum = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        let packet = dns_wire_name(&maximum);
+        let mut offset = 0;
+        assert_eq!(parse_dns_name(&packet, &mut offset, 0), Some(maximum));
+
+        let too_long = format!("{label}.{label}.{label}.{label}");
+        let packet = dns_wire_name(&too_long);
+        let mut offset = 0;
+        assert!(parse_dns_name(&packet, &mut offset, 0).is_none());
+
+        let mut compressed = dns_wire_name(&format!("{label}.{label}.{label}"));
+        let mut offset = compressed.len();
+        compressed.extend_from_slice(&dns_wire_name(&label)[..64]);
+        compressed.extend_from_slice(&[0xc0, 0]);
+        assert!(parse_dns_name(&compressed, &mut offset, 0).is_none());
     }
 
     #[cfg(feature = "pcap")]

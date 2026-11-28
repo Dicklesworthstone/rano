@@ -9,6 +9,13 @@
 > unbounded stream reassembly, encrypted DNS and ECH inner names remain outside
 > the implemented scope. The implementation graph's independent proofs stay open.
 
+> **Attribution refinement (2026-11-28):** DNS address answers must belong to the
+> queried name or its unambiguous CNAME chain. Alias evidence expires at the
+> shortest TTL anywhere in that chain, including the address record. Unrelated
+> answer owners, conflicting or cyclic aliases, and malformed wire names do not
+> establish a hostname. SNI lookup and socket retirement apply only to TCP;
+> connected UDP uses DNS/PTR evidence without reading or changing TCP flow state.
+
 # Pcap Domain Attribution Design
 
 Status: implemented capture contract with historical design sketches for bead rust_agent_network_observer-35w.1.1. Per-flow correlation and capture-health repairs are tracked by reality-check tasks .9/.10; independent verification remains open. Code blocks below illustrate the design and are not substitute source definitions.
