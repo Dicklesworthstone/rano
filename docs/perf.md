@@ -56,8 +56,13 @@ That producer never accepted its listener's backlog and stopped progressing. The
 
 The stats-view regression now waits for all four requested views against held real sockets, then checks durable observations and a healthy graceful summary. Its 20 s watchdog bounds failure; it makes no 1 s rendering or poll-latency claim. Missing-view, missing-summary and nonzero-exit controls must fail.
 
-PTR now uses two background workers, a 64-request queue, at most 66 pending IPs,
-and a 1,024-result positive/negative cache with a 600-second TTL. Expired results
+PTR uses Asupersync's native runtime core with two on-demand blocking workers,
+one scheduler worker, a 64-request queue, at most 66 pending IPs, and a
+1,024-result positive/negative cache with a 600-second TTL. The dependency is
+pinned to the revision in `Cargo.toml`; default service/protocol features and
+the unused platform I/O reactor are disabled. Runtime table/trace allocation
+is explicitly sized for this small worker owner. These choices establish
+resource bounds, not a measured speedup. Expired results
 are pruned per poll; full caches evict their oldest result. A stalled resolver
 can consume worker capacity and leave hostnames unknown, but cannot block the
 poll or grow its scratch queue/cache indefinitely. Summary `ptr` counters expose
@@ -67,6 +72,19 @@ IDs; `--once` can finish with unresolved/pending PTR work. Accurate lifetime
 IP/PID/domain statistics remain proportional to distinct observed values.
 Eviction or expiry of resolver scratch state does not erase a PTR hostname
 already observed on the same held socket while a refresh remains unresolved.
+
+Every lookup has an Asupersync task handle and a completion slot. Nonblocking
+admission never redirects a saturated lookup onto the poll thread. A retired
+job without a result is reported as worker failure, rather than becoming a
+permanently pending entry or a negative DNS result. Shutdown cancels queued
+tasks, closes admission and uses `Runtime::shutdown_timeout` with a 100 ms
+caller wait. The same path runs when the resolver is dropped. It cannot
+interrupt an already running libc resolver call: `shutdown_complete: false`
+means the owning reaper still has unfinished teardown, and `pending` can remain
+nonzero. `cancelled` counts cancelled jobs whose retirement was observed;
+their late results never enter the hostname cache. This does not qualify
+whole-process RSS or real-network lookup latency under arbitrary resolver
+failure; the sustained workload and system-resolver probes below still apply.
 
 Live capture explicitly requests a 65,597-byte snapshot (the supported maximum
 IPv6 payload plus IPv6, Ethernet and two VLAN headers) and an 8 MiB capture

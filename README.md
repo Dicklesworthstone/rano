@@ -264,7 +264,7 @@ rano --once
 
 rano can resolve domains in two modes:
 
-- **PTR (default)**: reverse DNS lookups on two background workers. No elevated privileges required; target process descriptors must still be readable.
+- **PTR (default)**: reverse DNS lookups on Asupersync's bounded blocking pool. No elevated privileges required; target process descriptors must still be readable.
 - **pcap**: uses libpcap to capture DNS responses + TLS SNI. Requires a build with `--features pcap` and root/CAP_NET_RAW for live capture.
   If capture fails, rano logs a warning and falls back to PTR automatically.
 
@@ -273,12 +273,18 @@ PTR lookup never waits on the polling thread. A new endpoint initially has
 held endpoint and correct its original SQLite row, reports and exports. A
 one-poll `--once` run can finish before PTR completes. Queue saturation or an
 unresolved lookup leaves the hostname unknown. The final `ptr` health object
-reports requests, completions, unresolved/deferred work, pending age and cache
-occupancy. Scratch state is limited to 64 queued requests, two workers and 1,024
-cached positive/negative results with a 600-second TTL; accurate lifetime
-statistics still grow with distinct observed identities and names. Pending
-lookups cannot delay shutdown, though a blocked system call may occupy either
-worker until it returns. `--alert-unknown-domain` includes pending PTR results.
+reports requests, completions, unresolved/deferred work, cancelled jobs, pending
+age, cache occupancy and `shutdown_complete`. Scratch state is limited to 64
+queued requests, two resolver workers and 1,024 cached positive/negative results
+with a 600-second TTL. One Asupersync scheduler worker owns the runtime; the
+blocking workers start on demand and the unused I/O reactor is disabled.
+Accurate lifetime statistics still grow with distinct observed identities and
+names. Shutdown cancels queued work and waits at most 100 ms for runtime
+teardown. A blocked system call can outlive that wait; `shutdown_complete: false`
+reports this explicitly while Asupersync retains ownership of unfinished work.
+Worker panics and admission failures appear as failed PTR health, separately
+from an ordinary unresolved DNS answer. `--alert-unknown-domain` includes
+pending PTR results.
 
 Every resolved domain carries a **provenance source** so you can weigh
 attribution confidence:

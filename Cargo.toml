@@ -20,6 +20,9 @@ default = []
 pcap = ["dep:pcap"]
 
 [dependencies]
+# Use only Asupersync's native runtime core for bounded PTR worker ownership.
+# The revision pins its bounded shutdown and blocking admission contracts.
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "a97b22e9cddfbbb40fde3a4d1573045e82e0486d", default-features = false, features = ["slim-runtime-profile"] }
 libc = "0.2.186"
 pcap = { version = "2.4", optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }

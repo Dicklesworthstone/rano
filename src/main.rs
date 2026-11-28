@@ -9,6 +9,11 @@
 #![allow(clippy::manual_map)]
 #![allow(clippy::needless_borrow)]
 
+use asupersync::runtime::config::RuntimeStorageBounds;
+use asupersync::runtime::{
+    BlockingAdmissionPolicy, BlockingPoolHandle, BlockingSpawnErrorKind, BlockingTaskHandle,
+    Runtime, RuntimeBuilder,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,6 +28,7 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 #[cfg(not(target_os = "macos"))]
 use std::net::Ipv6Addr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1867,22 +1873,30 @@ struct PtrHealth {
     deferred: u64,
     expired: u64,
     evicted: u64,
+    cancelled: u64,
     pending: usize,
     cached: usize,
     oldest_pending_ms: u128,
     failed: bool,
+    shutdown_complete: Option<bool>,
 }
 
 struct PtrResult {
-    ip: IpAddr,
-    requested_at: Instant,
     value: Option<String>,
 }
 
+struct PtrRequest {
+    requested_at: Instant,
+    task: BlockingTaskHandle,
+    result: Arc<Mutex<Option<PtrResult>>>,
+    cancel_requested: bool,
+}
+
 struct PtrResolver {
-    requests: SyncSender<(IpAddr, Instant)>,
-    results: Receiver<PtrResult>,
-    pending: HashMap<IpAddr, Instant>,
+    runtime: Option<Runtime>,
+    pool: Option<BlockingPoolHandle>,
+    lookup: Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>,
+    pending: HashMap<IpAddr, PtrRequest>,
     cache: HashMap<IpAddr, DnsCacheEntry>,
     health: PtrHealth,
 }
@@ -1893,50 +1907,44 @@ impl PtrResolver {
     }
 
     fn with_lookup(lookup: impl Fn(IpAddr) -> Option<String> + Send + Sync + 'static) -> Self {
-        let (requests, receive_requests) =
-            mpsc::sync_channel::<(IpAddr, Instant)>(PTR_QUEUE_CAPACITY);
-        let (send_results, results) = mpsc::sync_channel(PTR_QUEUE_CAPACITY);
-        let receive_requests = Arc::new(Mutex::new(receive_requests));
-        let lookup = Arc::new(lookup);
-        for _ in 0..PTR_WORKERS {
-            let receive = Arc::clone(&receive_requests);
-            let send = send_results.clone();
-            let lookup = Arc::clone(&lookup);
-            std::thread::spawn(move || {
-                loop {
-                    // Hold the receiver lock only while receiving, never during
-                    // the potentially blocking system resolver call.
-                    let request = match receive.lock() {
-                        Ok(receiver) => receiver.recv(),
-                        Err(_) => break,
-                    };
-                    let Ok((ip, requested_at)) = request else {
-                        break;
-                    };
-                    let value = if requested_at.elapsed() < PTR_TTL {
-                        lookup(ip)
-                    } else {
-                        None
-                    };
-                    if send
-                        .send(PtrResult {
-                            ip,
-                            requested_at,
-                            value,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
+        // Only the blocking pool performs lookups. Keep the runtime's scheduler
+        // and bookkeeping small, and omit an unused native I/O reactor.
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .blocking_threads(0, PTR_WORKERS)
+            .blocking_admission_policy(BlockingAdmissionPolicy::Bounded {
+                max_queued: NonZeroUsize::new(PTR_QUEUE_CAPACITY)
+                    .expect("PTR queue capacity is nonzero"),
+            })
+            .global_queue_limit(PTR_QUEUE_CAPACITY)
+            .storage_bounds(
+                RuntimeStorageBounds::new(8, 2, 4, 16)
+                    .expect("PTR runtime storage bounds are nonzero"),
+            )
+            .enable_platform_reactor(false)
+            .thread_name_prefix("rano-ptr")
+            .build();
+        let (runtime, pool) = match runtime {
+            Ok(runtime) => {
+                let pool = runtime.blocking_handle();
+                (Some(runtime), pool)
+            }
+            Err(error) => {
+                eprintln!("warning: PTR runtime initialization failed: {error}");
+                (None, None)
+            }
+        };
+        let health = PtrHealth {
+            failed: pool.is_none(),
+            ..PtrHealth::default()
+        };
         Self {
-            requests,
-            results,
+            runtime,
+            pool,
+            lookup: Arc::new(lookup),
             pending: HashMap::new(),
             cache: HashMap::new(),
-            health: PtrHealth::default(),
+            health,
         }
     }
 
@@ -1946,45 +1954,59 @@ impl PtrResolver {
         self.cache
             .retain(|_, entry| now.duration_since(entry.stored_at) < PTR_TTL);
         self.health.expired += (before - self.cache.len()) as u64;
-        loop {
-            match self.results.try_recv() {
-                Ok(result) => {
-                    if self.pending.remove(&result.ip) != Some(result.requested_at) {
-                        continue;
-                    }
-                    self.health.completed += 1;
-                    if now.duration_since(result.requested_at) >= PTR_TTL {
-                        self.health.expired += 1;
-                        continue;
-                    }
-                    if result.value.is_none() {
-                        self.health.unresolved += 1;
-                    }
-                    if self.cache.len() == PTR_CACHE_MAX {
-                        let oldest = self
-                            .cache
-                            .iter()
-                            .min_by_key(|(ip, entry)| (entry.stored_at, **ip))
-                            .map(|(ip, _)| *ip);
-                        if let Some(ip) = oldest {
-                            self.cache.remove(&ip);
-                            self.health.evicted += 1;
-                        }
-                    }
-                    self.cache.insert(
-                        result.ip,
-                        DnsCacheEntry {
-                            value: result.value,
-                            stored_at: now,
-                        },
-                    );
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.health.failed = true;
-                    break;
+        let finished: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(ip, request)| request.task.is_done().then_some(*ip))
+            .collect();
+        for ip in finished {
+            let Some(request) = self.pending.remove(&ip) else {
+                continue;
+            };
+            if request.cancel_requested {
+                // A running libc call can still finish after cancellation. Its
+                // result belongs to the retired request, not a new observation.
+                self.health.cancelled += 1;
+                continue;
+            }
+            // is_done is a retirement barrier: the closure has published its
+            // result and dropped its captures. No result means the worker could
+            // not run the job or the lookup panicked, not an ordinary NXDOMAIN.
+            let Some(result) = request
+                .result
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            else {
+                self.health.failed = true;
+                continue;
+            };
+            self.health.completed += 1;
+            if now.duration_since(request.requested_at) >= PTR_TTL {
+                self.health.expired += 1;
+                continue;
+            }
+            if result.value.is_none() {
+                self.health.unresolved += 1;
+            }
+            if self.cache.len() == PTR_CACHE_MAX {
+                let oldest = self
+                    .cache
+                    .iter()
+                    .min_by_key(|(ip, entry)| (entry.stored_at, **ip))
+                    .map(|(ip, _)| *ip);
+                if let Some(ip) = oldest {
+                    self.cache.remove(&ip);
+                    self.health.evicted += 1;
                 }
             }
+            self.cache.insert(
+                ip,
+                DnsCacheEntry {
+                    value: result.value,
+                    stored_at: now,
+                },
+            );
         }
     }
 
@@ -2001,16 +2023,58 @@ impl PtrResolver {
             self.health.deferred += 1;
             return None;
         }
-        let now = Instant::now();
-        match self.requests.try_send((ip, now)) {
-            Ok(()) => {
-                self.pending.insert(ip, now);
+        let Some(pool) = &self.pool else {
+            return None;
+        };
+        let requested_at = Instant::now();
+        let result = Arc::new(Mutex::new(None));
+        let completed_result = Arc::clone(&result);
+        let lookup = Arc::clone(&self.lookup);
+        match pool.try_spawn(move || {
+            let value = if requested_at.elapsed() < PTR_TTL {
+                lookup(ip)
+            } else {
+                None
+            };
+            *completed_result
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PtrResult { value });
+        }) {
+            Ok(task) => {
+                self.pending.insert(
+                    ip,
+                    PtrRequest {
+                        requested_at,
+                        task,
+                        result,
+                        cancel_requested: false,
+                    },
+                );
                 self.health.requested += 1;
             }
-            Err(TrySendError::Full(_)) => self.health.deferred += 1,
-            Err(TrySendError::Disconnected(_)) => self.health.failed = true,
+            Err(error) if error.kind() == BlockingSpawnErrorKind::Saturated => {
+                self.health.deferred += 1;
+            }
+            Err(_) => self.health.failed = true,
         }
         None
+    }
+
+    fn shutdown(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        self.maintain();
+        for request in self.pending.values_mut() {
+            request.cancel_requested = true;
+            request.task.cancel();
+        }
+        drop(self.pool.take());
+        // libc getnameinfo cannot be interrupted safely. The runtime closes
+        // admission immediately and retains still-running work on its reaper;
+        // false reports incomplete retirement without delaying durable sinks.
+        self.health.shutdown_complete = Some(runtime.shutdown_timeout(Duration::from_millis(100)));
+        self.maintain();
     }
 
     fn health(&self) -> PtrHealth {
@@ -2020,10 +2084,16 @@ impl PtrResolver {
         health.oldest_pending_ms = self
             .pending
             .values()
-            .map(|start| start.elapsed().as_millis())
+            .map(|request| request.requested_at.elapsed().as_millis())
             .max()
             .unwrap_or(0);
         health
+    }
+}
+
+impl Drop for PtrResolver {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -3145,7 +3215,7 @@ fn main() {
     }
 
     if let Some(resolver) = &mut dns_cache {
-        resolver.maintain();
+        resolver.shutdown();
         stats.ptr_health = Some(resolver.health());
     }
     if let Some(writer) = sqlite_writer {
@@ -6201,17 +6271,22 @@ fn summary(
 
 fn format_ptr_health_json(health: &PtrHealth) -> String {
     format!(
-        "{{\"requested\":{},\"completed\":{},\"unresolved\":{},\"deferred\":{},\"expired\":{},\"evicted\":{},\"pending\":{},\"cached\":{},\"oldest_pending_ms\":{},\"failed\":{},\"cache_max\":{},\"queue_capacity\":{},\"workers\":{}}}",
+        "{{\"requested\":{},\"completed\":{},\"unresolved\":{},\"deferred\":{},\"expired\":{},\"evicted\":{},\"cancelled\":{},\"pending\":{},\"cached\":{},\"oldest_pending_ms\":{},\"failed\":{},\"shutdown_complete\":{},\"cache_max\":{},\"queue_capacity\":{},\"workers\":{},\"runtime_workers\":1}}",
         health.requested,
         health.completed,
         health.unresolved,
         health.deferred,
         health.expired,
         health.evicted,
+        health.cancelled,
         health.pending,
         health.cached,
         health.oldest_pending_ms,
         health.failed,
+        health
+            .shutdown_complete
+            .map(|complete| complete.to_string())
+            .unwrap_or_else(|| "null".to_string()),
         PTR_CACHE_MAX,
         PTR_QUEUE_CAPACITY,
         PTR_WORKERS
@@ -12387,17 +12462,28 @@ fn push_json_map_provider(out: &mut String, key: &str, map: &BTreeMap<Provider, 
 
 #[cfg(test)]
 mod tests {
+    fn finish_ptr_requests(resolver: &mut PtrResolver) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !resolver.pending.is_empty() && Instant::now() < deadline {
+            resolver.maintain();
+            std::thread::yield_now();
+        }
+        assert!(resolver.pending.is_empty(), "PTR jobs did not retire");
+        assert!(!resolver.health.failed, "PTR worker failed");
+    }
+
+    struct ReleasePtrWorkers(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl Drop for ReleasePtrWorkers {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
     #[test]
     fn ptr_cache_expires_positive_and_negative_results_and_evicts_oldest() {
-        let (requests, _receive_requests) = mpsc::sync_channel(PTR_QUEUE_CAPACITY);
-        let (send_results, results) = mpsc::sync_channel(PTR_QUEUE_CAPACITY);
-        let mut resolver = PtrResolver {
-            requests,
-            results,
-            pending: HashMap::new(),
-            cache: HashMap::new(),
-            health: PtrHealth::default(),
-        };
+        let mut resolver = PtrResolver::with_lookup(|_| None);
         let now = Instant::now();
         for index in 0..PTR_CACHE_MAX {
             let ip = IpAddr::V4(Ipv4Addr::from(index as u32));
@@ -12410,15 +12496,8 @@ mod tests {
             );
         }
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        resolver.pending.insert(ip, now);
-        send_results
-            .send(PtrResult {
-                ip,
-                requested_at: now,
-                value: None,
-            })
-            .unwrap();
-        resolver.maintain();
+        resolver.resolve(ip);
+        finish_ptr_requests(&mut resolver);
         assert_eq!(resolver.cache.len(), PTR_CACHE_MAX);
         assert!(
             !resolver
@@ -12428,7 +12507,7 @@ mod tests {
         assert_eq!(resolver.health.evicted, 1);
         assert!(resolver.resolve(ip).is_none());
         assert_eq!(
-            resolver.health.requested, 0,
+            resolver.health.requested, 1,
             "negative results must be cached"
         );
         for entry in resolver.cache.values_mut() {
@@ -12438,15 +12517,9 @@ mod tests {
         assert!(resolver.cache.is_empty());
         assert_eq!(resolver.health.expired, PTR_CACHE_MAX as u64);
         let expired = Instant::now() - PTR_TTL;
-        resolver.pending.insert(ip, expired);
-        send_results
-            .send(PtrResult {
-                ip,
-                requested_at: expired,
-                value: Some("stale".to_string()),
-            })
-            .unwrap();
-        resolver.maintain();
+        resolver.resolve(ip);
+        resolver.pending.get_mut(&ip).unwrap().requested_at = expired;
+        finish_ptr_requests(&mut resolver);
         assert!(resolver.cache.is_empty());
         assert!(resolver.pending.is_empty());
         assert_eq!(resolver.health.expired, PTR_CACHE_MAX as u64 + 1);
@@ -12456,6 +12529,7 @@ mod tests {
     fn stalled_ptr_workers_leave_poll_requests_nonblocking_bounded_and_deduplicated() {
         let (started, receive_started) = mpsc::channel();
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let _release_on_drop = ReleasePtrWorkers(Arc::clone(&release));
         let worker_release = Arc::clone(&release);
         let mut resolver = PtrResolver::with_lookup(move |ip| {
             started.send(ip).unwrap();
@@ -12503,6 +12577,128 @@ mod tests {
             Some("resolved-127.0.0.1".to_string())
         );
         assert_eq!(resolver.health.requested, resolver.health.completed);
+    }
+
+    #[test]
+    fn ptr_shutdown_cancels_queued_work_and_bounds_wait_for_running_lookups() {
+        let (started, receive_started) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_on_drop = ReleasePtrWorkers(Arc::clone(&release));
+        let worker_release = Arc::clone(&release);
+        let mut resolver = PtrResolver::with_lookup(move |ip| {
+            started.send(ip).unwrap();
+            let (lock, condition) = &*worker_release;
+            let _guard = condition
+                .wait_while(lock.lock().unwrap(), |released| !*released)
+                .unwrap();
+            Some(format!("retired-{ip}"))
+        });
+        for index in 1..=PTR_WORKERS {
+            resolver.resolve(IpAddr::V4(Ipv4Addr::from(index as u32)));
+            receive_started
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        for index in PTR_WORKERS + 1..=PTR_WORKERS + PTR_QUEUE_CAPACITY {
+            resolver.resolve(IpAddr::V4(Ipv4Addr::from(index as u32)));
+        }
+        assert_eq!(resolver.pending.len(), PTR_WORKERS + PTR_QUEUE_CAPACITY);
+        let started_shutdown = Instant::now();
+        resolver.shutdown();
+        let elapsed = started_shutdown.elapsed();
+        let shutdown_health = resolver.health();
+        // Release the real blocking closures before checking timing, including
+        // on assertion failure, so a failed regression cannot leak test work.
+        drop(release_on_drop);
+        finish_ptr_requests(&mut resolver);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown took {elapsed:?}"
+        );
+        assert_eq!(shutdown_health.shutdown_complete, Some(false));
+        assert_eq!(
+            resolver.health.cancelled as usize,
+            PTR_WORKERS + PTR_QUEUE_CAPACITY
+        );
+        assert_eq!(resolver.health.completed, 0);
+        assert!(
+            resolver.cache.is_empty(),
+            "cancelled results entered the cache"
+        );
+        assert!(
+            receive_started.try_recv().is_err(),
+            "queued lookup ran after shutdown"
+        );
+        let requested = resolver.health.requested;
+        resolver.resolve(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(resolver.health.requested, requested);
+        resolver.shutdown();
+        assert_eq!(resolver.health.shutdown_complete, Some(false));
+    }
+
+    #[test]
+    fn dropping_ptr_resolver_bounds_shutdown_with_a_running_lookup() {
+        let (started, receive_started) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_on_drop = ReleasePtrWorkers(Arc::clone(&release));
+        let worker_release = Arc::clone(&release);
+        let (begin_drop, receive_begin_drop) = mpsc::channel();
+        let (dropped, receive_dropped) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            // Construct and destroy on the same owner thread, as the monitor
+            // does; the external thread supplies only a watchdog and release.
+            let mut resolver = PtrResolver::with_lookup(move |_| {
+                started.send(()).unwrap();
+                let (lock, condition) = &*worker_release;
+                let _guard = condition
+                    .wait_while(lock.lock().unwrap(), |released| !*released)
+                    .unwrap();
+                None
+            });
+            resolver.resolve(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            let _ = receive_begin_drop.recv();
+            drop(resolver);
+            let _ = dropped.send(());
+        });
+        let started = receive_started.recv_timeout(Duration::from_secs(5));
+        let _ = begin_drop.send(());
+        let completed = receive_dropped.recv_timeout(Duration::from_secs(1));
+        // Always release before joining or asserting, so even a regression to
+        // a blocking destructor cannot strand a lookup worker in this test.
+        drop(release_on_drop);
+        owner.join().unwrap();
+        assert!(
+            started.is_ok(),
+            "lookup did not start before destructor check"
+        );
+        assert!(
+            completed.is_ok(),
+            "resolver drop waited on the system lookup"
+        );
+    }
+
+    #[test]
+    fn panicked_ptr_lookup_retires_its_slot_and_reports_failure() {
+        let mut resolver = PtrResolver::with_lookup(|_| panic!("injected PTR lookup panic"));
+        resolver.resolve(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !resolver.pending.is_empty() && Instant::now() < deadline {
+            resolver.maintain();
+            std::thread::yield_now();
+        }
+        assert!(
+            resolver.pending.is_empty(),
+            "panicked job retained a pending slot"
+        );
+        assert!(resolver.health.failed);
+        assert_eq!(resolver.health.completed, 0);
+        assert_eq!(
+            resolver.health.unresolved, 0,
+            "panic was counted as NXDOMAIN"
+        );
+        assert!(resolver.cache.is_empty());
+        resolver.shutdown();
+        assert!(resolver.health.shutdown_complete.is_some());
     }
 
     #[test]
@@ -12567,30 +12763,12 @@ mod tests {
 
     #[test]
     fn ptr_results_correct_unknown_held_flows_without_claiming_capture_provenance() {
-        let (requests, receive_requests) = mpsc::sync_channel(PTR_QUEUE_CAPACITY);
-        let (send_results, results) = mpsc::sync_channel(PTR_QUEUE_CAPACITY);
-        let mut resolver = Some(PtrResolver {
-            requests,
-            results,
-            pending: HashMap::new(),
-            cache: HashMap::new(),
-            health: PtrHealth::default(),
-        });
+        let mut resolver = Some(PtrResolver::with_lookup(|_| Some("localhost".to_string())));
         let mut key = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
         key.remote_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let initial = resolve_observed_domain(&key, None, None, &mut resolver, true, UNIX_EPOCH);
         assert!(initial.hostname.is_none());
-        let (ip, requested_at) = receive_requests
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-        send_results
-            .send(PtrResult {
-                ip,
-                requested_at,
-                value: Some("localhost".to_string()),
-            })
-            .unwrap();
-        resolver.as_mut().unwrap().maintain();
+        finish_ptr_requests(resolver.as_mut().unwrap());
         let later = resolve_observed_domain(&key, None, None, &mut resolver, true, UNIX_EPOCH);
         assert_eq!(later.hostname.as_deref(), Some("localhost"));
         assert_eq!(later.source, Some(pcap_capture::DomainSource::Ptr));
