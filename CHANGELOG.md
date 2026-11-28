@@ -14,6 +14,21 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Protect the SQLite database and its WAL, shared-memory and rollback journals
+  from accidental file-log aliases, including symlinks, hard links and nested
+  log directories. Conflicts fail before log writes or database initialization;
+  SQLite URI paths require an ordinary filesystem path when file logging is enabled.
+- Keep listener and bound-UDP closures out of connection counts, duration
+  statistics, reconstructed peaks and endpoint rankings. Reports retain all
+  observations in event totals, migrate the two connection-count views without
+  rewriting history, and exclude local or unattributed churn from domain diffs.
+- Admit supported IPv6 extension-header DNS and TLS traffic through the real
+  libpcap filter, including VLAN-tagged traffic. Validate IPv6 authentication
+  header framing and the entire TLS ClientHello before accepting SNI, rejecting
+  duplicate names/extensions and malformed trailing data.
+
 ## [v0.2.2] -- 2026-11-21 (GitHub Release)
 
 ### Fixed

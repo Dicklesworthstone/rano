@@ -6596,8 +6596,6 @@ fn open_log_writer(
     let path = if let Some(file) = &args.log_file {
         Some(file.clone())
     } else if let Some(dir) = &args.log_dir {
-        fs::create_dir_all(dir)
-            .map_err(|err| format!("cannot create log directory {}: {}", dir.display(), err))?;
         let ts = now_rfc3339().replace(':', "");
         let ext = match resolved_format {
             LogFormat::Json => "jsonl",
@@ -6613,17 +6611,158 @@ fn open_log_writer(
         return Ok(None);
     };
 
+    // Reject conflicting sinks before creating either file or appending any
+    // startup diagnostics. SQLite also owns its WAL/shared-memory/journal files.
+    validate_monitor_log_destination(args, &path, None)?;
+    if args.log_file.is_none() {
+        if let Some(dir) = &args.log_dir {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("cannot create log directory {}: {}", dir.display(), err))?;
+        }
+    }
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|err| format!("cannot open requested log {}: {}", path.display(), err))?;
+    // Check the descriptor too: a hard link or a changed symlink must not
+    // bypass the pre-open path check. No bytes have been appended yet.
+    validate_monitor_log_destination(args, &path, Some(&file))?;
 
     Ok(Some(Arc::new(LogWriter {
         file: Mutex::new(file),
         format: resolved_format,
         failed: AtomicBool::new(false),
     })))
+}
+
+/// Resolve planned sink names without creating them, including missing parent
+/// directories and dangling symlinks. An invalid SQLite parent remains invalid
+/// for SQLite startup; identifying its name here does not create or open it.
+fn resolve_monitor_sink_path(path: &Path) -> io::Result<PathBuf> {
+    fn resolve(path: &Path, followed: &mut usize) -> io::Result<PathBuf> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if *followed >= 40 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "too many symbolic links in sink path",
+                    ));
+                }
+                *followed += 1;
+                let target = fs::read_link(path)?;
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    path.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                };
+                resolve(&target, followed)
+            }
+            Ok(_) => fs::canonicalize(path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let name = path.file_name().ok_or(error)?;
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                Ok(resolve(parent, followed)?.join(name))
+            }
+            Err(error) => Err(error),
+        }
+    }
+    resolve(path, &mut 0)
+}
+
+fn validate_monitor_log_destination(
+    args: &MonitorArgs,
+    path: &Path,
+    opened: Option<&fs::File>,
+) -> Result<(), String> {
+    if args.no_sqlite || args.sqlite_path.is_empty() || args.sqlite_path == ":memory:" {
+        return Ok(());
+    }
+    // rusqlite enables SQLITE_OPEN_URI. A URI may select a VFS or an escaped
+    // filename, so treating it as a literal path would leave an alias bypass.
+    // Avoid inventing a second SQLite URI parser for this safety boundary.
+    if args.sqlite_path.starts_with("file:") {
+        return Err(
+            "cannot combine file logging with a SQLite URI; use a filesystem path for --sqlite"
+                .to_string(),
+        );
+    }
+    let database = resolve_monitor_sink_path(Path::new(&args.sqlite_path))
+        .map_err(|error| format!("cannot identify SQLite log protection path: {error}"))?;
+    let mut protected = vec![database.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        protected.push(
+            resolve_monitor_sink_path(Path::new(&name))
+                .map_err(|error| format!("cannot identify SQLite journal path: {error}"))?,
+        );
+    }
+    let refused = || {
+        format!(
+            "refusing to use SQLite database or journal files as a log: {}; choose a separate --log-file or --log-dir",
+            path.display()
+        )
+    };
+    let destination = resolve_monitor_sink_path(path)
+        .map_err(|error| format!("cannot resolve requested log {}: {error}", path.display()))?;
+    if protected
+        .iter()
+        .any(|source| destination.starts_with(source))
+    {
+        return Err(refused());
+    }
+    if args.log_file.is_none() {
+        if let Some(directory) = &args.log_dir {
+            let directory = resolve_monitor_sink_path(directory)
+                .map_err(|error| format!("cannot resolve requested log directory: {error}"))?;
+            if protected.iter().any(|source| directory.starts_with(source)) {
+                return Err(refused());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let output = match opened {
+            Some(file) => file.metadata(),
+            None => fs::metadata(path),
+        };
+        match output {
+            Ok(output) => {
+                for source in &protected {
+                    match fs::metadata(source) {
+                        Ok(input) if input.dev() == output.dev() && input.ino() == output.ino() => {
+                            return Err(refused());
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => {
+                            return Err(format!("cannot identify protected SQLite file: {error}"));
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && opened.is_none() => {}
+            Err(error) => return Err(format!("cannot identify requested log: {error}")),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = opened;
+    Ok(())
 }
 
 fn start_sqlite_writer(
@@ -9965,10 +10104,13 @@ fn get_session_domain_counts(
     conn: &Connection,
     run_id: &str,
 ) -> Result<HashMap<String, i64>, String> {
-    let sql =
-        "SELECT COALESCE(domain, 'unknown'), COUNT(*) FROM events WHERE run_id = ? GROUP BY domain";
+    let endpoint = report_endpoint_predicate(conn)?;
+    let sql = format!(
+        "SELECT domain,COUNT(*) FROM events WHERE run_id=? AND domain IS NOT NULL \
+         AND domain NOT IN ('','unknown') AND ({endpoint}) GROUP BY domain"
+    );
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
     let rows = stmt
@@ -11607,6 +11749,50 @@ fn append_report_filter(sql: &mut String, params: &mut Vec<String>, filter: &Rep
     }
 }
 
+/// Identify observed peer-endpoint episodes, rather than every socket close.
+/// Listener and unconnected UDP lifetimes also end with `event='close'`, but
+/// never contributed a connection opening. Prefer explicit socket evidence and
+/// reject a known absent peer. Older schemas can lack that evidence: their
+/// connect/close event names remain usable when no contrary fact is stored.
+fn report_endpoint_predicate(conn: &Connection) -> Result<String, String> {
+    Ok(endpoint_event_predicate(
+        column_exists(conn, "events", "remote_ip")?,
+        column_exists(conn, "events", "remote_port")?,
+        column_exists(conn, "events", "ownership_json")?,
+    ))
+}
+
+fn endpoint_event_predicate(
+    has_remote_ip: bool,
+    has_remote_port: bool,
+    has_ownership: bool,
+) -> String {
+    let legacy_peer = if has_remote_ip {
+        "(remote_ip IS NULL OR remote_ip NOT IN ('0.0.0.0','::'))"
+    } else {
+        "1"
+    };
+    let peer = if has_remote_port {
+        format!(
+            "CASE WHEN remote_port IS NULL THEN {legacy_peer} ELSE typeof(remote_port)='integer' AND remote_port BETWEEN 1 AND 65535 END"
+        )
+    } else {
+        legacy_peer.to_string()
+    };
+    let mut predicate = format!("event IN ('connect','close') AND ({peer})");
+    if has_ownership {
+        // CASE guards json_extract against malformed imported metadata. Such
+        // rows still use the independently stored endpoint evidence above.
+        predicate.push_str(
+            " AND (CASE WHEN json_valid(ownership_json) THEN \
+             COALESCE(json_extract(ownership_json,'$.socket_kind'),'endpoint')='endpoint' \
+             AND COALESCE(json_extract(ownership_json,'$.remote_present'),1)=1 \
+             ELSE 1 END)",
+        );
+    }
+    predicate
+}
+
 fn query_hourly_activity(
     conn: &Connection,
     filter: &ReportFilter,
@@ -11668,9 +11854,8 @@ fn query_observed_peak(
 ) -> Result<(Option<i64>, Option<&'static str>), String> {
     let since = parse_time_filter(&filter.since)?;
     let until = parse_time_filter(&filter.until)?;
-    let mut sql = String::from(
-        "SELECT rano_report_utc(ts),run_id,event FROM events WHERE event IN ('connect','close')",
-    );
+    let endpoint = report_endpoint_predicate(conn)?;
+    let mut sql = format!("SELECT rano_report_utc(ts),run_id,event FROM events WHERE {endpoint}");
     let mut params = Vec::new();
     if let Some(run_id) = &filter.run_id {
         sql.push_str(" AND run_id=?");
@@ -11787,7 +11972,8 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
 
 fn query_summary(conn: &Connection, filter: &ReportFilter) -> Result<SummaryStats, String> {
     let has_duration = column_exists(conn, "events", "duration_ms")?;
-    let (sql, params) = build_summary_query(filter, has_duration);
+    let endpoint = report_endpoint_predicate(conn)?;
+    let (sql, params) = build_summary_query(filter, has_duration, &endpoint);
     let params_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
@@ -11811,13 +11997,19 @@ fn query_summary(conn: &Connection, filter: &ReportFilter) -> Result<SummaryStat
     Ok(summary)
 }
 
-fn build_summary_query(filter: &ReportFilter, has_duration: bool) -> (String, Vec<String>) {
+fn build_summary_query(
+    filter: &ReportFilter,
+    has_duration: bool,
+    endpoint: &str,
+) -> (String, Vec<String>) {
     let duration = if has_duration { "duration_ms" } else { "NULL" };
-    let eligible = format!("event='close' AND typeof({duration})='integer' AND {duration}>=0");
+    let eligible = format!(
+        "({endpoint}) AND event='close' AND typeof({duration})='integer' AND {duration}>=0"
+    );
     let mut sql = format!(
         "SELECT COUNT(*) as total,
-                COALESCE(SUM(CASE WHEN event='connect' THEN 1 ELSE 0 END), 0) as connects,
-                COALESCE(SUM(CASE WHEN event='close' THEN 1 ELSE 0 END), 0) as closes,
+                COALESCE(SUM(CASE WHEN ({endpoint}) AND event='connect' THEN 1 ELSE 0 END), 0) as connects,
+                COALESCE(SUM(CASE WHEN ({endpoint}) AND event='close' THEN 1 ELSE 0 END), 0) as closes,
                 AVG(CASE WHEN {eligible} THEN {duration} END),
                 MAX(CASE WHEN {eligible} THEN {duration} END),
                 COUNT(CASE WHEN {eligible} THEN 1 END)
@@ -11842,7 +12034,8 @@ fn build_summary_query(filter: &ReportFilter, has_duration: bool) -> (String, Ve
 }
 
 fn query_providers(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ProviderStats>, String> {
-    let (sql, params) = build_providers_query(filter);
+    let endpoint = report_endpoint_predicate(conn)?;
+    let (sql, params) = build_providers_query(filter, &endpoint);
     let params_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
@@ -11870,14 +12063,14 @@ fn query_providers(conn: &Connection, filter: &ReportFilter) -> Result<Vec<Provi
     Ok(results)
 }
 
-fn build_providers_query(filter: &ReportFilter) -> (String, Vec<String>) {
-    let mut sql = String::from(
+fn build_providers_query(filter: &ReportFilter, endpoint: &str) -> (String, Vec<String>) {
+    let mut sql = format!(
         "SELECT provider,
                 COUNT(*) as events,
-                SUM(CASE WHEN event='connect' THEN 1 ELSE 0 END) as connects,
-                SUM(CASE WHEN event='close' THEN 1 ELSE 0 END) as closes,
-                COUNT(DISTINCT CASE WHEN event IN ('connect','close') AND domain IS NOT NULL AND domain NOT IN ('','unknown') THEN domain END),
-                COUNT(DISTINCT CASE WHEN event IN ('connect','close') AND remote_ip IS NOT NULL AND remote_ip NOT IN ('','0.0.0.0','::') THEN remote_ip END)
+                SUM(CASE WHEN ({endpoint}) AND event='connect' THEN 1 ELSE 0 END) as connects,
+                SUM(CASE WHEN ({endpoint}) AND event='close' THEN 1 ELSE 0 END) as closes,
+                COUNT(DISTINCT CASE WHEN ({endpoint}) AND domain IS NOT NULL AND domain NOT IN ('','unknown') THEN domain END),
+                COUNT(DISTINCT CASE WHEN ({endpoint}) AND remote_ip IS NOT NULL AND remote_ip NOT IN ('','0.0.0.0','::') THEN remote_ip END)
          FROM events WHERE 1=1",
     );
     let mut params: Vec<String> = Vec::new();
@@ -11908,7 +12101,8 @@ fn query_ancestry_roots(
     if !has_ancestry {
         return Ok(Vec::new());
     }
-    let (sql, params) = build_ancestry_roots_query(filter, top);
+    let endpoint = report_endpoint_predicate(conn)?;
+    let (sql, params) = build_ancestry_roots_query(filter, top, &endpoint);
     let params_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
@@ -11941,14 +12135,18 @@ fn query_ancestry_roots(
     Ok(results)
 }
 
-fn build_ancestry_roots_query(filter: &ReportFilter, top: usize) -> (String, Vec<String>) {
+fn build_ancestry_roots_query(
+    filter: &ReportFilter,
+    top: usize,
+    endpoint: &str,
+) -> (String, Vec<String>) {
     let root_seg = "CASE \
         WHEN instr(ancestry_path, ',') > 0 THEN substr(ancestry_path, 1, instr(ancestry_path, ',') - 1) \
         ELSE ancestry_path END";
     let mut sql = format!(
         "SELECT {root_seg} as root_seg,
-                SUM(CASE WHEN event='connect' THEN 1 ELSE 0 END) as connects
-         FROM events WHERE NULLIF(ancestry_path, '') IS NOT NULL",
+                COUNT(*) as connects
+         FROM events WHERE NULLIF(ancestry_path, '') IS NOT NULL AND ({endpoint}) AND event='connect'",
         root_seg = root_seg
     );
     let mut params: Vec<String> = Vec::new();
@@ -11978,7 +12176,8 @@ fn query_top_domains(
     filter: &ReportFilter,
     top: usize,
 ) -> Result<Vec<DomainStats>, String> {
-    let (sql, params) = build_domains_query(filter, top);
+    let endpoint = report_endpoint_predicate(conn)?;
+    let (sql, params) = build_domains_query(filter, top, &endpoint);
     let params_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
@@ -12004,15 +12203,15 @@ fn query_top_domains(
     Ok(results)
 }
 
-fn build_domains_query(filter: &ReportFilter, top: usize) -> (String, Vec<String>) {
+fn build_domains_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String, Vec<String>) {
     // A mixed group must not promote every event to its strongest source.
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT COALESCE(domain, 'unknown') as domain,
                 COUNT(*) as events,
                 provider,
                 CASE WHEN COUNT(DISTINCT CASE WHEN domain_source IN ('sni','dns','ptr') THEN domain_source ELSE 'none' END)>1 THEN 'mixed'
                      ELSE MAX(CASE WHEN domain_source IN ('sni','dns','ptr') THEN domain_source END) END as source
-         FROM events WHERE domain IS NOT NULL AND domain != ''",
+         FROM events WHERE domain IS NOT NULL AND domain != '' AND ({endpoint})",
     );
     let mut params: Vec<String> = Vec::new();
 
@@ -12041,7 +12240,8 @@ fn query_top_ips(
     filter: &ReportFilter,
     top: usize,
 ) -> Result<Vec<IpStats>, String> {
-    let (sql, params) = build_ips_query(filter, top);
+    let endpoint = report_endpoint_predicate(conn)?;
+    let (sql, params) = build_ips_query(filter, top, &endpoint);
     let params_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
@@ -12066,12 +12266,12 @@ fn query_top_ips(
     Ok(results)
 }
 
-fn build_ips_query(filter: &ReportFilter, top: usize) -> (String, Vec<String>) {
-    let mut sql = String::from(
+fn build_ips_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String, Vec<String>) {
+    let mut sql = format!(
         "SELECT remote_ip,
                 COUNT(*) as events,
                 MIN(CASE WHEN domain IS NOT NULL AND domain!='' AND domain!='unknown' THEN domain END)
-         FROM events WHERE remote_ip IS NOT NULL AND remote_ip NOT IN ('','0.0.0.0','::')",
+         FROM events WHERE remote_ip IS NOT NULL AND remote_ip NOT IN ('','0.0.0.0','::') AND ({endpoint})",
     );
     let mut params: Vec<String> = Vec::new();
 
@@ -12164,7 +12364,8 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "sessions", "last_poll_ts", "TEXT")?;
     ensure_column(conn, "sessions", "active_at_poll", "INTEGER")?;
     ensure_column(conn, "sessions", "poll_valid", "INTEGER")?;
-    conn.execute_batch(
+    let endpoint = endpoint_event_predicate(true, true, true);
+    conn.execute_batch(&format!(
         "
         CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
         CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
@@ -12173,11 +12374,13 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_events_remote_ip ON events(remote_ip);
         CREATE INDEX IF NOT EXISTS idx_events_domain ON events(domain);
         CREATE INDEX IF NOT EXISTS idx_events_ancestry_path ON events(ancestry_path);
-        CREATE VIEW IF NOT EXISTS provider_counts AS
+        SAVEPOINT migrate_connection_views;
+        DROP VIEW IF EXISTS provider_counts;
+        CREATE VIEW provider_counts AS
             SELECT provider,
                    COUNT(*) AS events,
-                   SUM(CASE WHEN event='connect' THEN 1 ELSE 0 END) AS connects,
-                   SUM(CASE WHEN event='close' THEN 1 ELSE 0 END) AS closes
+                   SUM(CASE WHEN ({endpoint}) AND event='connect' THEN 1 ELSE 0 END) AS connects,
+                   SUM(CASE WHEN ({endpoint}) AND event='close' THEN 1 ELSE 0 END) AS closes
             FROM events GROUP BY provider;
         CREATE VIEW IF NOT EXISTS provider_domains AS
             SELECT provider, domain, COUNT(*) AS events
@@ -12211,19 +12414,21 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
                    COUNT(*) AS events
             FROM events
             GROUP BY provider, hour;
-        CREATE VIEW IF NOT EXISTS session_summary AS
+        DROP VIEW IF EXISTS session_summary;
+        CREATE VIEW session_summary AS
             SELECT s.run_id,
                    s.start_ts,
                    s.end_ts,
                    s.patterns,
                    s.domain_mode,
                    COUNT(e.id) AS events,
-                   SUM(CASE WHEN e.event='connect' THEN 1 ELSE 0 END) AS connects,
-                   SUM(CASE WHEN e.event='close' THEN 1 ELSE 0 END) AS closes
+                   SUM(CASE WHEN ({endpoint}) AND e.event='connect' THEN 1 ELSE 0 END) AS connects,
+                   SUM(CASE WHEN ({endpoint}) AND e.event='close' THEN 1 ELSE 0 END) AS closes
             FROM sessions s LEFT JOIN events e ON e.run_id = s.run_id
             GROUP BY s.run_id;
+        RELEASE SAVEPOINT migrate_connection_views;
         ",
-    )?;
+    ))?;
     Ok(())
 }
 
@@ -13772,7 +13977,7 @@ mod tests {
             since: Some("2026-01-01T00:00:00Z".to_string()),
             until: Some("2026-01-02T00:00:00Z".to_string()),
         };
-        let (sql, params) = build_summary_query(&filter, true);
+        let (sql, params) = build_summary_query(&filter, true, "event IN ('connect','close')");
         assert!(sql.contains("run_id = ?"));
         assert!(sql.contains("rano_utc(ts) >= rano_utc(?)"));
         assert!(sql.contains("rano_utc(ts) < rano_utc(?)"));
@@ -13793,7 +13998,7 @@ mod tests {
             since: None,
             until: None,
         };
-        let (sql, params) = build_domains_query(&filter, 5);
+        let (sql, params) = build_domains_query(&filter, 5, "event IN ('connect','close')");
         assert!(sql.contains("run_id = ?"));
         assert!(sql.contains("LIMIT 5"));
         assert_eq!(params, vec!["run-2".to_string()]);
@@ -14331,7 +14536,7 @@ mod tests {
                  INSERT INTO sessions VALUES('same');
                  CREATE TABLE observed_events(run_id TEXT,domain TEXT,comm TEXT,provider TEXT);
                  INSERT INTO observed_events VALUES('same','before.test','claude','anthropic');
-                 CREATE VIEW events AS SELECT run_id,diff_read(domain) AS domain,comm,provider FROM observed_events;",
+                 CREATE VIEW events AS SELECT run_id,'connect' AS event,diff_read(domain) AS domain,comm,provider FROM observed_events;",
             )
             .unwrap();
         let reader = Connection::open(&path).unwrap();
@@ -14887,6 +15092,225 @@ mod tests {
         writer.warning("controlled write failure");
         writer.flush();
         assert!(writer.failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn monitor_log_rejects_database_and_journal_aliases_without_mutation() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("observer.sqlite");
+        let mut conn = Connection::open(&database).unwrap();
+        init_sqlite(&mut conn).unwrap();
+        write_sqlite_batch(
+            &mut conn,
+            &[create_test_event(
+                "2026-01-01T00:00:00Z",
+                "connect",
+                Provider::Anthropic,
+            )],
+        )
+        .unwrap();
+        let journal = directory.path().join("observer.sqlite-journal");
+        fs::write(&journal, b"retained rollback journal sentinel").unwrap();
+        let protected = [
+            database.clone(),
+            directory.path().join("observer.sqlite-wal"),
+            directory.path().join("observer.sqlite-shm"),
+            journal,
+        ];
+        let saved: Vec<_> = protected
+            .iter()
+            .map(|path| fs::read(path).expect("SQLite WAL fixture must exist"))
+            .collect();
+        let source_alias = directory.path().join("source-alias.sqlite");
+        symlink(&database, &source_alias).unwrap();
+
+        for source in &protected {
+            let name = source.file_name().unwrap().to_string_lossy();
+            let symbolic = directory.path().join(format!("{name}.symlink"));
+            let hard = directory.path().join(format!("{name}.hardlink"));
+            symlink(source, &symbolic).unwrap();
+            fs::hard_link(source, &hard).unwrap();
+            for output in [source, &symbolic, &hard] {
+                let args = MonitorArgs {
+                    sqlite_path: source_alias.to_string_lossy().into_owned(),
+                    log_file: Some(output.clone()),
+                    ..MonitorArgs::default()
+                };
+                let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                    .err()
+                    .unwrap_or_else(|| panic!("accepted protected log {}", output.display()));
+                assert!(error.contains("SQLite"), "{error}");
+                for (path, bytes) in protected.iter().zip(&saved) {
+                    assert_eq!(
+                        fs::read(path).unwrap(),
+                        *bytes,
+                        "changed {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        // The opened descriptor is authoritative even if its path no longer
+        // points to it when the post-open identity check runs.
+        let args = MonitorArgs {
+            sqlite_path: database.to_string_lossy().into_owned(),
+            ..MonitorArgs::default()
+        };
+        let file = fs::File::open(&database).unwrap();
+        assert!(
+            validate_monitor_log_destination(
+                &args,
+                &directory.path().join("different.jsonl"),
+                Some(&file)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn monitor_log_rejects_uncreated_sinks_and_dangling_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let missing_parent = directory.path().join("not-created");
+        let database = missing_parent.join("observer.sqlite");
+        let source_alias = directory.path().join("database-alias");
+        symlink(&database, &source_alias).unwrap();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let protected = missing_parent.join(format!("observer.sqlite{suffix}"));
+            let alias = directory.path().join(format!("dangling{suffix}"));
+            symlink(&protected, &alias).unwrap();
+            for output in [&protected, &alias] {
+                let args = MonitorArgs {
+                    sqlite_path: source_alias.to_string_lossy().into_owned(),
+                    log_file: Some(output.clone()),
+                    ..MonitorArgs::default()
+                };
+                let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                    .err()
+                    .unwrap();
+                assert!(error.contains("SQLite"), "{error}");
+                assert!(!protected.exists());
+                assert!(!missing_parent.exists());
+            }
+        }
+        // A log directory must not turn a planned database/journal file into
+        // a directory, either directly or by creating nested log parents.
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let protected = missing_parent.join(format!("observer.sqlite{suffix}"));
+            for log_dir in [protected.clone(), protected.join("nested/logs")] {
+                let args = MonitorArgs {
+                    sqlite_path: database.to_string_lossy().into_owned(),
+                    log_dir: Some(log_dir),
+                    ..MonitorArgs::default()
+                };
+                let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                    .err()
+                    .unwrap();
+                assert!(error.contains("SQLite"), "{error}");
+                assert!(!missing_parent.exists());
+            }
+        }
+
+        // A dangling sidecar link can point outside the database directory.
+        let existing_database = directory.path().join("existing.sqlite");
+        let conn = Connection::open(&existing_database).unwrap();
+        conn.execute("CREATE TABLE retained(value TEXT)", [])
+            .unwrap();
+        let external = missing_parent.join("shared.jsonl");
+        symlink(&external, directory.path().join("existing.sqlite-wal")).unwrap();
+        let args = MonitorArgs {
+            sqlite_path: existing_database.to_string_lossy().into_owned(),
+            log_file: Some(external),
+            ..MonitorArgs::default()
+        };
+        assert!(open_log_writer(&args, "ptr", LogFormat::Json).is_err());
+        assert!(!missing_parent.exists());
+    }
+
+    #[test]
+    fn monitor_log_preserves_distinct_sinks_and_rejects_ambiguous_sqlite_uris() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("observer.sqlite");
+        let log = directory.path().join("events.jsonl");
+        fs::write(&log, b"{\"retained\":true}\n").unwrap();
+        let args = MonitorArgs {
+            sqlite_path: database.to_string_lossy().into_owned(),
+            log_file: Some(log.clone()),
+            ..MonitorArgs::default()
+        };
+        let writer = open_log_writer(&args, "ptr", LogFormat::Json)
+            .unwrap()
+            .unwrap();
+        writer.warning("separate log");
+        writer.flush();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "{\"retained\":true}\n{\"type\":\"warning\",\"message\":\"separate log\"}\n"
+        );
+        assert!(!database.exists(), "validation must not initialize SQLite");
+        for uri in [
+            "file:observer.sqlite",
+            "file:///tmp/observer.sqlite?mode=rwc",
+        ] {
+            let args = MonitorArgs {
+                sqlite_path: uri.to_string(),
+                log_file: Some(log.clone()),
+                ..MonitorArgs::default()
+            };
+            let before = fs::read(&log).unwrap();
+            let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                .err()
+                .unwrap();
+            assert!(error.contains("filesystem path for --sqlite"), "{error}");
+            assert_eq!(fs::read(&log).unwrap(), before);
+        }
+        let args = MonitorArgs {
+            sqlite_path: ":memory:".to_string(),
+            log_dir: Some(directory.path().join("new/nested/logs")),
+            ..MonitorArgs::default()
+        };
+        assert!(
+            open_log_writer(&args, "ptr", LogFormat::Json)
+                .unwrap()
+                .is_some()
+        );
+        let args = MonitorArgs {
+            sqlite_path: log.to_string_lossy().into_owned(),
+            log_file: Some(log),
+            no_sqlite: true,
+            ..MonitorArgs::default()
+        };
+        assert!(
+            open_log_writer(&args, "ptr", LogFormat::Json)
+                .unwrap()
+                .is_some()
+        );
+        let args = MonitorArgs {
+            sqlite_path: "/dev/null/unavailable.sqlite".to_string(),
+            log_file: Some(directory.path().join("degraded-sqlite.jsonl")),
+            ..MonitorArgs::default()
+        };
+        assert!(
+            open_log_writer(&args, "ptr", LogFormat::Json)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -18586,5 +19010,250 @@ mod tests {
         assert_eq!(cmd.owner.as_deref(), Some("custom-owner"));
         assert_eq!(cmd.repo.as_deref(), Some("custom-repo"));
         assert_eq!(cmd.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn report_endpoint_metrics_exclude_listener_bind_and_threshold_lifetimes() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            r#"INSERT INTO events(ts,run_id,event,provider,remote_ip,remote_port,domain,duration_ms,ownership_json,ancestry_path) VALUES
+                ('2026-01-01T00:00:00Z','mixed','listen','anthropic','0.0.0.0',0,NULL,NULL,'{"socket_kind":"listener","remote_present":false}','local:1'),
+                ('2026-01-01T00:00:01Z','mixed','bind','anthropic','::',0,NULL,NULL,'{"socket_kind":"bound_udp","remote_present":false}','local:1'),
+                ('2026-01-01T00:00:02Z','mixed','connect','anthropic','8.8.8.8',443,'peer.test',NULL,'{"socket_kind":"endpoint","remote_present":true}','agent:2'),
+                ('2026-01-01T00:00:03Z','mixed','close','anthropic','0.0.0.0',0,NULL,9000,'{"socket_kind":"listener","remote_present":false}','local:1'),
+                ('2026-01-01T00:00:04Z','mixed','close','anthropic','::',0,NULL,12000,'{"socket_kind":"bound_udp","remote_present":false}','local:1'),
+                ('2026-01-01T00:00:05Z','mixed','close','anthropic','8.8.8.8',443,'peer.test',1000,'{"socket_kind":"endpoint","remote_present":true}','agent:2'),
+                ('2026-01-01T00:00:06Z','mixed','alert','anthropic','0.0.0.0',0,'unknown',NULL,NULL,NULL);"#,
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: Some("mixed".to_string()),
+            since: None,
+            until: None,
+        };
+        let summary = query_summary(&conn, &filter).unwrap();
+        assert_eq!(
+            (summary.total_events, summary.connects, summary.closes),
+            (7, 1, 1)
+        );
+        assert_eq!(summary.peak_active, Some(1));
+        assert_eq!(summary.peak_unavailable, None);
+        assert_eq!(
+            (
+                summary.avg_duration_ms,
+                summary.max_duration_ms,
+                summary.duration_samples
+            ),
+            (Some(1000.0), Some(1000), 1)
+        );
+        let providers = query_providers(&conn, &filter).unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(
+            (
+                providers[0].events,
+                providers[0].connects,
+                providers[0].closes,
+                providers[0].domains,
+                providers[0].ips
+            ),
+            (7, 1, 1, 1, 1)
+        );
+        let domains = query_top_domains(&conn, &filter, 10).unwrap();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(
+            (domains[0].domain.as_str(), domains[0].events),
+            ("peer.test", 2)
+        );
+        let ips = query_top_ips(&conn, &filter, 10).unwrap();
+        assert_eq!(ips.len(), 1);
+        assert_eq!((ips[0].ip.as_str(), ips[0].events), ("8.8.8.8", 2));
+        let roots = query_ancestry_roots(&conn, &filter, 10, true).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!((roots[0].root.as_str(), roots[0].connects), ("agent", 1));
+        let (hourly, unbucketed) = query_hourly_activity(&conn, &filter).unwrap();
+        assert_eq!(unbucketed, 0);
+        assert_eq!(hourly[0].providers["anthropic"], 7);
+
+        let clipped = ReportFilter {
+            run_id: filter.run_id.clone(),
+            since: Some("2026-01-01T00:00:03Z".to_string()),
+            until: Some("2026-01-01T00:00:06Z".to_string()),
+        };
+        let summary = query_summary(&conn, &clipped).unwrap();
+        assert_eq!(
+            (
+                summary.total_events,
+                summary.connects,
+                summary.closes,
+                summary.peak_active,
+                summary.duration_samples
+            ),
+            (3, 0, 1, Some(1), 1)
+        );
+        let only_local = ReportFilter {
+            run_id: filter.run_id,
+            since: Some("2026-01-01T00:00:03Z".to_string()),
+            until: Some("2026-01-01T00:00:05Z".to_string()),
+        };
+        let summary = query_summary(&conn, &only_local).unwrap();
+        assert_eq!(
+            (
+                summary.total_events,
+                summary.connects,
+                summary.closes,
+                summary.duration_samples,
+                summary.avg_duration_ms,
+                summary.peak_active
+            ),
+            (2, 0, 0, 0, None, None)
+        );
+        assert_eq!(
+            summary.peak_unavailable,
+            Some("no_selected_endpoint_events")
+        );
+    }
+
+    #[test]
+    fn report_endpoint_evidence_preserves_legacy_rows_and_rejects_absent_peers() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            r#"INSERT INTO events(id,ts,run_id,event,provider,remote_ip,remote_port,ownership_json) VALUES
+                (1,'2026-01-01T00:00:00Z','r','connect','unknown','1.1.1.1',443,NULL),
+                (2,'2026-01-01T00:00:01Z','r','close','unknown','1.1.1.1',443,'malformed legacy metadata'),
+                (3,'2026-01-01T00:00:02Z','r','close','unknown','1.1.1.1',0,NULL),
+                (4,'2026-01-01T00:00:03Z','r','close','unknown','1.1.1.1',443,'{"remote_present":false}'),
+                (5,'2026-01-01T00:00:04Z','r','close','unknown','1.1.1.1',443,'{"socket_kind":"listener"}'),
+                (6,'2026-01-01T00:00:05Z','r','close','unknown','1.1.1.1',443,'{"socket_kind":"bound_udp"}'),
+                (7,'2026-01-01T00:00:06Z','r','close','unknown',NULL,NULL,NULL),
+                (8,'2026-01-01T00:00:07Z','r','listen','unknown','1.1.1.1',443,'{"socket_kind":"endpoint","remote_present":true}'),
+                (9,'2026-01-01T00:00:08Z','r','alert','unknown','1.1.1.1',443,NULL),
+                (10,'2026-01-01T00:00:09Z','r','close','unknown','1.1.1.1',-1,NULL),
+                (11,'2026-01-01T00:00:10Z','r','close','unknown','1.1.1.1',65536,NULL),
+                (12,'2026-01-01T00:00:11Z','r','close','unknown','::',NULL,NULL),
+                (13,'2026-01-01T00:00:12Z','r','connect','unknown','2001:db8::1',53,'{"socket_kind":"endpoint","remote_present":true}');"#,
+        )
+        .unwrap();
+        let predicate = report_endpoint_predicate(&conn).unwrap();
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT id FROM events WHERE {predicate} ORDER BY id"
+            ))
+            .unwrap();
+        let eligible: Vec<i64> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(eligible, [1, 2, 7, 13]);
+
+        let legacy = Connection::open_in_memory().unwrap();
+        configure_query_connection(&legacy).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE events(ts TEXT,run_id TEXT,event TEXT,provider TEXT,remote_ip TEXT,domain TEXT,duration_ms INTEGER);
+                 INSERT INTO events VALUES
+                    ('2026-01-01T00:00:00Z','legacy','connect','unknown','1.1.1.1','legacy.test',NULL),
+                    ('2026-01-01T00:00:01Z','legacy','close','unknown','0.0.0.0',NULL,9000),
+                    ('2026-01-01T00:00:02Z','legacy','close','unknown','::',NULL,12000),
+                    ('2026-01-01T00:00:03Z','legacy','close','unknown','1.1.1.1','legacy.test',1000);",
+            )
+            .unwrap();
+        let summary = query_summary(
+            &legacy,
+            &ReportFilter {
+                run_id: Some("legacy".to_string()),
+                since: None,
+                until: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                summary.total_events,
+                summary.connects,
+                summary.closes,
+                summary.peak_active,
+                summary.duration_samples,
+                summary.avg_duration_ms
+            ),
+            (4, 1, 1, Some(1), 1, Some(1000.0))
+        );
+    }
+
+    #[test]
+    fn report_endpoint_views_migrate_without_rewriting_observations() {
+        let mut conn = setup_test_db();
+        conn.execute_batch(
+            "DROP VIEW provider_counts;
+             CREATE VIEW provider_counts AS SELECT provider,COUNT(*) AS events,
+                SUM(event='connect') AS connects,SUM(event='close') AS closes FROM events GROUP BY provider;
+             DROP VIEW session_summary;
+             CREATE VIEW session_summary AS SELECT run_id,COUNT(*) AS events,
+                SUM(event='connect') AS connects,SUM(event='close') AS closes FROM events GROUP BY run_id;
+             INSERT INTO sessions(run_id,start_ts) VALUES('mixed','2026-01-01T00:00:00Z');
+             INSERT INTO sessions(run_id,start_ts) VALUES('empty','2026-01-01T00:00:00Z');
+             INSERT INTO events(ts,run_id,event,provider,remote_ip,remote_port) VALUES
+                ('2026-01-01T00:00:00Z','mixed','listen','anthropic','0.0.0.0',0),
+                ('2026-01-01T00:00:01Z','mixed','connect','anthropic','1.1.1.1',443),
+                ('2026-01-01T00:00:02Z','mixed','close','anthropic','0.0.0.0',0),
+                ('2026-01-01T00:00:03Z','mixed','close','anthropic','1.1.1.1',443);",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            init_sqlite(&mut conn).unwrap();
+            for query in [
+                "SELECT events,connects,closes FROM provider_counts WHERE provider='anthropic'",
+                "SELECT events,connects,closes FROM session_summary WHERE run_id='mixed'",
+            ] {
+                let counts: (i64, i64, i64) = conn
+                    .query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .unwrap();
+                assert_eq!(counts, (4, 1, 1));
+            }
+            let empty: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT events,connects,closes FROM session_summary WHERE run_id='empty'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(empty, (0, 0, 0));
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                4
+            );
+        }
+    }
+
+    #[test]
+    fn report_endpoint_domain_diff_ignores_local_and_unattributed_churn() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO events(ts,run_id,event,provider,remote_ip,remote_port,domain,comm) VALUES
+                ('2026-01-01T00:00:00Z','old','connect','anthropic','1.1.1.1',443,'stable.test','agent'),
+                ('2026-01-01T00:00:01Z','old','close','anthropic','1.1.1.1',443,'stable.test','agent'),
+                ('2026-01-01T00:00:02Z','old','connect','anthropic','2.2.2.2',443,'unknown','agent'),
+                ('2026-01-01T01:00:00Z','new','connect','anthropic','1.1.1.1',443,'stable.test','agent'),
+                ('2026-01-01T01:00:01Z','new','close','anthropic','1.1.1.1',443,'stable.test','agent'),
+                ('2026-01-01T01:00:02Z','new','listen','anthropic','0.0.0.0',0,NULL,'local-server'),
+                ('2026-01-01T01:00:03Z','new','close','anthropic','0.0.0.0',0,NULL,'local-server'),
+                ('2026-01-01T01:00:04Z','new','alert','anthropic','0.0.0.0',0,'unknown',NULL),
+                ('2026-01-01T01:00:05Z','new','connect','anthropic','2.2.2.2',443,'unknown','agent'),
+                ('2026-01-01T01:00:06Z','new','close','anthropic','2.2.2.2',443,'unknown','agent'),
+                ('2026-01-01T01:00:07Z','new','connect','anthropic','3.3.3.3',443,'new.test','agent');",
+        )
+        .unwrap();
+        assert_eq!(
+            get_session_domain_counts(&conn, "old").unwrap(),
+            HashMap::from([("stable.test".to_string(), 2)])
+        );
+        let comparison = compute_session_diff(&conn, "old", "new", 0.0).unwrap();
+        assert_eq!(comparison.new_domains, ["new.test"]);
+        assert!(comparison.removed_domains.is_empty());
+        assert!(comparison.changed_domains.is_empty());
+        assert_eq!(comparison.new_processes, ["local-server"]);
+        assert_eq!(comparison.provider_changes["anthropic"], (3, 8));
     }
 }

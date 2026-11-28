@@ -481,6 +481,107 @@ for name in ['normal50', 'abort', 'finalize', 'unavailable_db', 'unavailable_fil
         for connection in accepted: connection.close()
 PY
 
+e2e_section "Monitor log paths cannot overwrite SQLite history or journals"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "sink alias matrix failed; inspect retained captures"
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(sys.argv[2]) / 'sink-alias-matrix'
+root.mkdir()
+database = root / 'history.sqlite'
+conn = sqlite3.connect(database)
+conn.execute('PRAGMA journal_mode=WAL')
+conn.execute('CREATE TABLE retained(value TEXT)')
+conn.execute("INSERT INTO retained VALUES('history must survive')")
+conn.commit()
+journal = root / 'history.sqlite-journal'
+journal.write_bytes(b'retained rollback journal sentinel')
+protected = [database, root / 'history.sqlite-wal', root / 'history.sqlite-shm', journal]
+assert all(path.is_file() for path in protected), 'live WAL fixture is incomplete'
+source_alias = root / 'source-alias.sqlite'
+source_alias.symlink_to(database)
+
+def refuse(label, sqlite_path, output, expected_absent=(), log_flag='--log-file'):
+    saved = {path: path.read_bytes() for path in protected}
+    command = [binary, '--no-config', '--pid', str(os.getpid()), '--no-descendants',
+        '--once', '--no-dns', '--no-banner', '--json', '--sqlite', str(sqlite_path),
+        log_flag, str(output), '--log-format', 'json']
+    result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    (root / f'{label}.stdout').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode != 0, f'{label}: conflicting sinks reported success'
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    assert any(row.get('type') == 'error' and 'SQLite' in row.get('message', '') for row in rows), f'{label}: missing structured actionable error'
+    assert not any('summary' in row for row in rows), f'{label}: monitor ran before rejecting sink conflict'
+    for path, content in saved.items():
+        assert path.read_bytes() == content, f'{label}: modified retained {path.name}'
+    assert all(not path.exists() for path in expected_absent), f'{label}: created protected path before rejecting it'
+
+try:
+    for source in protected:
+        symbolic = root / f'{source.name}.symlink'
+        hard = root / f'{source.name}.hardlink'
+        symbolic.symlink_to(source)
+        os.link(source, hard)
+        for kind, output in [('direct', source), ('symlink', symbolic), ('hardlink', hard)]:
+            refuse(f'{source.name}-{kind}', source_alias, output)
+    fresh = root / 'fresh.sqlite'
+    for suffix in ['', '-wal', '-shm', '-journal']:
+        target = root / f'fresh.sqlite{suffix}'
+        dangling = root / f'fresh-alias{suffix}'
+        dangling.symlink_to(target)
+        for kind, output in [('direct', target), ('dangling', dangling)]:
+            refuse(f'fresh{suffix}-{kind}', fresh, output, [fresh, target])
+    nested = root / 'missing' / 'history.sqlite'
+    refuse('missing-parent', nested, nested, [nested.parent])
+    refuse('log-directory', nested, nested, [nested.parent], '--log-dir')
+    for suffix in ['', '-wal', '-shm', '-journal']:
+        log_dir = nested.parent / f'history.sqlite{suffix}' / 'nested' / 'logs'
+        refuse(f'nested-log-directory{suffix}', nested, log_dir, [nested.parent], '--log-dir')
+    refuse('sqlite-uri', f'file:{database}?mode=rwc', root / 'uri.jsonl', [root / 'uri.jsonl'])
+    assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', 'history integrity was damaged'
+    assert conn.execute('SELECT value FROM retained').fetchone()[0] == 'history must survive', 'retained data changed'
+    assert conn.execute("SELECT count(*) FROM sqlite_master WHERE name='sessions'").fetchone()[0] == 0, 'conflict rejection initialized SQLite'
+finally:
+    conn.close()
+
+# Positive control: separate sinks still capture actual owned endpoints in both.
+server = socket.socket()
+server.bind(('127.0.0.1', 0))
+server.listen()
+client = socket.create_connection(server.getsockname())
+accepted, _ = server.accept()
+try:
+    positive_db = root / 'separate.sqlite'
+    positive_log = root / 'separate.jsonl'
+    result = subprocess.run([binary, '--no-config', '--pid', str(os.getpid()),
+        '--no-descendants', '--once', '--no-dns', '--no-banner', '--json',
+        '--sqlite', str(positive_db), '--log-file', str(positive_log), '--log-format', 'json'],
+        capture_output=True, text=True, timeout=20)
+    (root / 'separate.stdout').write_text(result.stdout)
+    (root / 'separate.stderr').write_text(result.stderr)
+    assert result.returncode == 0, 'separate sinks failed'
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    file_rows = [json.loads(line) for line in positive_log.read_text().splitlines()]
+    summary = next(row['summary'] for row in rows if 'summary' in row)
+    assert summary['sqlite']['observed'] == summary['sqlite']['persisted'] == 2, 'real socket fixture was not captured'
+    assert sum(row.get('event') == 'connect' for row in rows) == sum(row.get('event') == 'connect' for row in file_rows) == 2, 'independent log lost socket events'
+    with sqlite3.connect(positive_db) as database_connection:
+        assert database_connection.execute("SELECT count(*) FROM events WHERE event='connect'").fetchone()[0] == 2, 'separate SQLite sink lost socket events'
+        assert database_connection.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', 'separate SQLite sink damaged'
+finally:
+    client.close()
+    accepted.close()
+    server.close()
+print('  PASS sink aliases: existing/new databases and journals, direct/symbolic/hard links, unchanged history, and real independent sinks')
+PY
+
 # =============================================================================
 # Summary
 # =============================================================================

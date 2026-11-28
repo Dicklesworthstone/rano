@@ -407,6 +407,8 @@ rano report --latest --color always
 
 All report sections use one database read snapshot. JSON schema `meta.version = "2.0"` labels filtered metrics separately from full-session metadata. Durations include only nonnegative integer `duration_ms` values on close rows; absent samples produce `null`, while a measured zero remains zero. Domain/IP counts exclude unknown domains and absent peer addresses. Count ties sort by name, and an IP with several known domains uses the alphabetically first as its display representative.
 
+Connection counts, durations, peaks, endpoint rankings and ancestry connection counts exclude listener and bound-UDP lifetimes, including their `close` rows. Those observations and synthesized alerts remain in total events, provider event totals and hourly activity. Domain comparisons in `diff` likewise use known endpoint hostnames, so local socket or alert activity cannot manufacture a hostname change. Existing `provider_counts` and `session_summary` SQLite views adopt the corrected connection counts when monitoring next opens the database; stored observations are preserved.
+
 `summary.peak_active` reconstructs the stored connect/close ledger in UTC timestamp and event-ID order, carrying earlier history into a selected window. Aggregate reports take the maximum per session; they never add separate observers together. This event-order peak can differ from the monitor's reconciled poll-boundary peak and cannot recover connections missed by polling. Missing opening history, invalid timestamps, absent run identity or event ordering, and windows with no endpoint events produce a typed `peak_unavailable_reason`. Unfiltered reports count malformed-time rows in `unbucketed_events`; time-filtered queries refuse timestamps they cannot order. The filtered connect-close balance is historical arithmetic and can be negative when a window contains only closes.
 
 **Time range formats**
@@ -1156,6 +1158,14 @@ stats_top=5
 no_banner=false
 theme=vivid
 ```
+
+File logging requires a separate destination from the SQLite database and its
+`-wal`, `-shm` and `-journal` files. Monitoring rejects direct paths, symlink or
+hard-link aliases, and log directories nested under those protected paths before
+writing. When using file logging, pass a filesystem path to `--sqlite`; SQLite
+`file:` URIs are rejected because their filename and VFS semantics cannot be
+checked as ordinary paths. `--no-sqlite` and `--sqlite :memory:` do not reserve a
+persistent database path.
 
 ### SQLite Batching Performance
 

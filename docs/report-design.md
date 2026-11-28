@@ -98,7 +98,9 @@ Observed event peak: 89 (max per-session stored episode balance)
 Close durations: avg=45200.000ms max=332000ms samples=1180
 ```
 
-Source: selected `events` rows. Duration aggregates include only nonnegative integer close durations; missing samples are unavailable, distinct from measured zero. Full-session metadata counters do not replace filtered event totals.
+Source: selected `events` rows. Total events include listener/bound-UDP lifetimes and synthesized alerts. Connects, closes, the connect-close balance, peak and duration aggregates describe peer-endpoint episodes only. A listener or unconnected UDP socket emits a `listen` or `bind` opening and a `close` ending; that ending does not consume a connection or supply a connection-duration sample. Duration aggregates include only nonnegative integer endpoint-close durations; missing samples are unavailable, distinct from measured zero. Full-session metadata counters do not replace filtered event totals.
+
+Endpoint classification uses the stored event kind, peer port and socket ownership evidence. Explicit `remote_present=false`, `socket_kind=listener`/`bound_udp`, zero peer ports and invalid non-null ports exclude a row from endpoint metrics. Legacy schemas without ownership/port fields retain their connect/close semantics unless a stored unspecified peer address establishes that no endpoint was observed. Malformed optional ownership JSON falls back to the independent endpoint columns. The `provider_counts` and `session_summary` SQLite views use the same endpoint classification; opening a database for monitoring migrates earlier view definitions without changing its event rows.
 
 The event peak orders endpoint connect/close rows by normalized UTC and then event ID (or SQLite rowid for tables without an ID). Earlier history establishes a window's opening balance. Aggregate reports take the maximum per session, never the sum of independent observers. This is an episode-ledger peak, not the monitor's reconciled poll-boundary peak or a reconstruction of unobserved network activity. Same-timestamp opens before closes can create a transient event-order peak. Unmatched closes, invalid timestamps, missing run identity/order or no selected endpoint events return a null peak and an explicit reason.
 
@@ -113,7 +115,7 @@ google         100      95        5     3
 unknown          0       5        2     2
 ```
 
-Source: filtered event aggregates plus distinct known domains and peer IPs. Empty/unknown domains and absent-peer sentinels are excluded. The displayed table also includes total events.
+Source: filtered event aggregates plus distinct known endpoint domains and peer IPs. Empty/unknown domains and absent-peer sentinels are excluded. The displayed table also includes all stored events, so it retains local socket observations and alerts even though they do not increase its connection counts or endpoint diversity.
 
 ### Top Domains
 
@@ -124,7 +126,7 @@ Top Domains:
   ...
 ```
 
-The actual output is one ranked list of domain/provider pairs, with observed attribution provenance and its event count. It orders by count descending, then domain and provider names, and applies one global `--top` limit.
+The actual output is one ranked list of endpoint domain/provider pairs, with observed attribution provenance and its endpoint-event count. Local-only socket records and synthesized threshold alerts do not enter this ranking. It orders by count descending, then domain and provider names, and applies one global `--top` limit.
 
 Unresolved endpoint rows remain visible as the `unknown` domain group. They do
 not increase the provider breakdown's distinct-known-domain count. Groups
@@ -140,7 +142,7 @@ Top IPs:
   ...
 ```
 
-The actual output is one ranked list of peer IPs across selected providers, ordered by count descending and IP text ascending with a global `--top` limit. For multiple known domains on one IP, the alphabetically first is a deterministic display representative; it is not a claim that all events belong to that domain.
+The actual output is one ranked list of peer IPs from endpoint events across selected providers, ordered by count descending and IP text ascending with a global `--top` limit. For multiple known domains on one IP, the alphabetically first is a deterministic display representative; it is not a claim that all events belong to that domain. Ancestry roots likewise count endpoint connect observations, omitting roots with no selected connection opening.
 
 ### Hourly Activity
 
@@ -323,6 +325,11 @@ and returns zero current activity for an ended session. No report infers
 network episodes missing from polling or supplies packet/TLS payload analysis.
 The initial alert design's proposed `report --alerts` remains a future
 enhancement, not an accepted report option.
+
+Session `diff` domain changes compare only attributed endpoint events. Missing,
+empty and `unknown` hostnames, local socket lifetimes and synthesized threshold
+alerts cannot create a hostname delta. Its process and provider comparisons
+continue to describe all stored event activity, including local sockets.
 
 ## Error Cases
 

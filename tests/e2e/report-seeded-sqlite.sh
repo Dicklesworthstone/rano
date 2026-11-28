@@ -451,7 +451,38 @@ if baseline:
     result=subprocess.run([baseline,'report','--sqlite',str(insights),'--run-id','timeline','--json'],capture_output=True,text=True,timeout=20)
     (root/'insights-baseline.stdout').write_text(result.stdout);(root/'insights-baseline.stderr').write_text(result.stderr)
     assert result.returncode==0 and 'avg_duration_ms' not in json.loads(result.stdout)['summary'] and 'hourly_activity' not in json.loads(result.stdout),'baseline no longer discriminates omitted report capability'
-print('PASS independently seeded UTC hourly/duration/zero/no-close/peak/window/distinct/tie/malformed/minimal-schema report insights; no live-packet peak claimed',flush=True)
+mixed=root/'mixed-socket-lifetimes.sqlite'
+with sqlite3.connect(mixed) as conn:
+    conn.executescript(schema)
+    conn.executemany('INSERT INTO events(ts,run_id,event,provider,remote_ip,remote_port,domain,duration_ms,ownership_json) VALUES(?,?,?,?,?,?,?,?,?)',[
+        ('2026-01-01T00:00:00Z','mixed','listen','anthropic','0.0.0.0',0,None,None,json.dumps({'socket_kind':'listener','remote_present':False})),
+        ('2026-01-01T00:00:01Z','mixed','bind','anthropic','::',0,None,None,json.dumps({'socket_kind':'bound_udp','remote_present':False})),
+        ('2026-01-01T00:00:02Z','mixed','connect','anthropic','1.1.1.1',443,'peer.test',None,json.dumps({'socket_kind':'endpoint','remote_present':True})),
+        ('2026-01-01T00:00:03Z','mixed','close','anthropic','0.0.0.0',0,None,9000,json.dumps({'socket_kind':'listener','remote_present':False})),
+        ('2026-01-01T00:00:04Z','mixed','close','anthropic','::',0,None,12000,json.dumps({'socket_kind':'bound_udp','remote_present':False})),
+        ('2026-01-01T00:00:05Z','mixed','close','anthropic','1.1.1.1',443,'peer.test',1000,json.dumps({'socket_kind':'endpoint','remote_present':True})),
+        ('2026-01-01T00:00:06Z','mixed','alert','anthropic','0.0.0.0',0,'unknown',None,None),
+    ])
+full=insight('mixed-socket-lifetimes',run_id='mixed',db=mixed)
+summary=full['summary']
+assert (summary['total_events'],summary['connects'],summary['closes'],summary['active'],summary['peak_active'])==(7,1,1,0,1),'local closes consume endpoint connections'
+assert (summary['duration_samples'],summary['avg_duration_ms'],summary['max_duration_ms'])==(1,1000,1000),'local socket duration entered endpoint statistics'
+assert full['providers']==[{'provider':'anthropic','events':7,'connects':1,'closes':1,'domains':1,'ips':1}],'provider metrics conflate local sockets and endpoints'
+assert full['top_domains']==[{'domain':'peer.test','events':2,'provider':'anthropic','source':None}],'synthetic threshold alert entered endpoint rankings'
+assert full['hourly_activity']==[{'hour':'2026-01-01T00:00:00Z','providers':{'anthropic':7}}],'raw observation counts lost local socket/alert records'
+clipped=insight('mixed-socket-clipped',['--since','2026-01-01T00:00:03Z','--until','2026-01-01T00:00:06Z'],run_id='mixed',db=mixed)['summary']
+assert (clipped['total_events'],clipped['connects'],clipped['closes'],clipped['peak_active'],clipped['duration_samples'])==(3,0,1,1,1),'window lost earlier endpoint opening or counted local closes'
+only_local=insight('mixed-local-only',['--since','2026-01-01T00:00:03Z','--until','2026-01-01T00:00:05Z'],run_id='mixed',db=mixed)['summary']
+assert (only_local['total_events'],only_local['connects'],only_local['closes'],only_local['duration_samples'])==(2,0,0,0),'local-only window invented endpoint activity'
+assert only_local['peak_active'] is None and only_local['peak_unavailable_reason']=='no_selected_endpoint_events','local-only window was treated as broken endpoint chronology'
+endpoint_baseline=__import__('os').environ.get('RANO_ENDPOINT_BASELINE')
+if endpoint_baseline:
+    result=subprocess.run([endpoint_baseline,'report','--sqlite',str(mixed),'--run-id','mixed','--json'],capture_output=True,text=True,timeout=20)
+    (root/'mixed-baseline.stdout').write_text(result.stdout);(root/'mixed-baseline.stderr').write_text(result.stderr)
+    assert result.returncode==0,result.stderr
+    old=json.loads(result.stdout)['summary']
+    assert (old['closes'],old['active'],old['peak_active'],old['duration_samples'])==(3,-2,None,3),'baseline no longer discriminates local lifetime corruption'
+print('PASS independently seeded UTC hourly/duration/zero/no-close/peak/window/distinct/tie/malformed/minimal-schema and mixed local/endpoint report insights; no live-packet peak claimed',flush=True)
 PY
 
 e2e_section "Report from actual held and churning TCP sockets"
@@ -524,6 +555,63 @@ assert summary['duration_samples']==6 and abs(summary['avg_duration_ms']-sum(dur
 assert report['hourly_activity']==[{'hour':hour,'providers':dict(providers)} for hour,providers in sorted(hours.items())],'live UTC bins differ from independently parsed ledger'
 assert sum(row['events'] for row in report['providers'])==12 and sum(row['ips'] for row in report['providers'])==1,'live provider/IP totals changed'
 print('PASS live sockets: six endpoint opens, six closes, observed ledger peak four, six real durations, UTC bins, healthy lossless writer',flush=True)
+PY
+
+e2e_section "Local socket closes preserve the live endpoint report"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "Mixed live socket report failed"
+import collections,json,os,pathlib,signal,socket,sqlite3,subprocess,sys,time
+binary=sys.argv[1];root=pathlib.Path(sys.argv[2])/'mixed-live-report';root.mkdir();database=root/'events.sqlite'
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);udp.bind(('127.0.0.1',0))
+client=socket.create_connection(listener.getsockname());server,_=listener.accept()
+monitor=None
+def stored():
+    if not database.exists():return collections.Counter()
+    try:
+        with sqlite3.connect(database,timeout=1) as conn:
+            counts=collections.Counter()
+            for event,port,count in conn.execute('SELECT event,remote_port,COUNT(*) FROM events GROUP BY event,remote_port'):
+                counts[(event,port==0)]+=count
+            return counts
+    except sqlite3.OperationalError:return collections.Counter()
+def await_counts(expected):
+    deadline=time.monotonic()+20
+    while time.monotonic()<deadline:
+        assert monitor.poll() is None,'observer exited before mixed socket lifetimes finished'
+        if stored()==expected:return
+        time.sleep(.05)
+    raise AssertionError(f'mixed socket observations never reached {expected}: {stored()}')
+def report(label):
+    result=subprocess.run([binary,'report','--sqlite',str(database),'--latest','--json'],capture_output=True,text=True,timeout=20)
+    (root/f'{label}.stdout').write_text(result.stdout);(root/f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode==0,result.stderr
+    return json.loads(result.stdout)
+with (root/'monitor.stdout').open('w') as stdout,(root/'monitor.stderr').open('w') as stderr:
+    try:
+        monitor=subprocess.Popen([binary,'--no-config','--pid',str(os.getpid()),'--no-descendants','--include-listening','--include-udp','--no-dns','--no-banner','--json',
+            '--interval-ms','50','--stats-interval-ms','0','--db-flush-ms','50','--sqlite',str(database)],stdout=stdout,stderr=stderr)
+        expected=collections.Counter({('listen',True):1,('bind',True):1,('connect',False):2})
+        await_counts(expected)
+        listener.close();udp.close();expected[('close',True)]=2;await_counts(expected)
+        held=report('endpoints-still-held')['summary']
+        assert (held['total_events'],held['connects'],held['closes'],held['active'],held['peak_active'],held['duration_samples'])==(6,2,0,2,2,0),'local closes changed the two still-held endpoint connections'
+        client.close();server.close();expected[('close',False)]=2;await_counts(expected)
+        monitor.send_signal(signal.SIGINT)
+        assert monitor.wait(timeout=20)==0,'mixed observer completed unhealthy'
+    finally:
+        for sock in [listener,udp,client,server]:sock.close()
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGINT);monitor.wait(timeout=20)
+final=report('final');summary=final['summary']
+assert (summary['total_events'],summary['connects'],summary['closes'],summary['active'],summary['peak_active'],summary['duration_samples'])==(8,2,2,0,2,2),'mixed report does not reconcile with real endpoint lifecycle'
+summaries=[row['summary'] for row in map(json.loads,(root/'monitor.stdout').read_text().splitlines()) if isinstance(row.get('summary'),dict)]
+assert len(summaries)==1 and summaries[0]['sqlite_dropped']==0,'mixed history lost durable events'
+with sqlite3.connect(database) as conn:
+    assert conn.execute('SELECT events,connects,closes FROM provider_counts').fetchone()==(8,2,2),'provider view counted local closes'
+    assert conn.execute('SELECT events,connects,closes FROM session_summary').fetchone()==(8,2,2),'session view counted local closes'
+    durations=[row[0] for row in conn.execute("SELECT duration_ms FROM events WHERE event='close' AND remote_port>0")]
+assert len(durations)==2 and summary['max_duration_ms']==max(durations) and abs(summary['avg_duration_ms']-sum(durations)/2)<.000001,'local durations entered live report'
+print('PASS real TCP listener and UDP binding open/close, two held endpoints unaffected, two endpoint closes, eight retained events and matching SQLite views',flush=True)
 PY
 
 e2e_section "Unavailable procfs refuses monitoring before creating sinks"
