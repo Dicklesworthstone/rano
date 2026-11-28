@@ -39,7 +39,8 @@ while True:
         if sys.stdin.readline().strip()=='stop':break
         print(json.dumps({'generated':generated}),flush=True)
 '''
-holder=subprocess.Popen([sys.executable,'-u','-c',code,'claude'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+# Keep the fixture's provider marker independent of the interpreter install path.
+holder=subprocess.Popen(['python3','-u','-c',code,'claude'],executable=sys.executable,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 monitor=None;stdout=open(root/'writer.stdout.jsonl','w');stderr=open(root/'writer.stderr','w')
 def count():
     with sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=5) as conn:return conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]

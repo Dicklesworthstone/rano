@@ -684,14 +684,17 @@ struct RetryWarning {
     window_seconds: f64,
     /// The endpoint (remote IP and port)
     endpoint: (IpAddr, u16),
+    /// Transport and process identity whose observations triggered the warning.
+    proto: Proto,
+    process: ProcessIdentity,
 }
 
-/// Tracks connection attempts per (remote_ip, remote_port, pid) for retry detection
+/// Tracks connection observations by endpoint, transport and stable process identity.
 struct RetryTracker {
-    /// Recent connection timestamps: (remote_ip, remote_port, pid) -> Vec<Instant>
-    recent: HashMap<(IpAddr, u16, u32), Vec<Instant>>,
-    /// Per-source warning cooldown: (remote_ip, remote_port, pid) -> last emit time
-    last_warn: HashMap<(IpAddr, u16, u32), Instant>,
+    /// Recent connection timestamps, separated across PID reuse and TCP/UDP.
+    recent: HashMap<(IpAddr, u16, Proto, ProcessIdentity), Vec<Instant>>,
+    /// Warning cooldowns use the same identity as the detection window.
+    last_warn: HashMap<(IpAddr, u16, Proto, ProcessIdentity), Instant>,
     /// Number of connections that trigger a warning
     threshold: usize,
     /// Time window in milliseconds
@@ -714,12 +717,10 @@ impl RetryTracker {
         &mut self,
         remote_ip: IpAddr,
         remote_port: u16,
-        pid: u32,
+        proto: Proto,
+        process: ProcessIdentity,
     ) -> Option<RetryWarning> {
-        // Bound memory: drop endpoints whose entries fully expired before tracking.
-        self.prune_stale();
-
-        let key = (remote_ip, remote_port, pid);
+        let key = (remote_ip, remote_port, proto, process);
         let now = Instant::now();
         let window = Duration::from_millis(self.window_ms);
 
@@ -729,7 +730,8 @@ impl RetryTracker {
         // Add current timestamp
         timestamps.push(now);
 
-        // Prune entries older than window_ms
+        // Expire this source's window here. The polling loop prunes all sources
+        // once per poll, so a burst of closes does not rescan unrelated streams.
         timestamps.retain(|ts| now.duration_since(*ts) < window);
 
         // Check if count >= threshold, honoring an endpoint-level cooldown equal to
@@ -745,6 +747,8 @@ impl RetryTracker {
                 count: timestamps.len(),
                 window_seconds: self.window_ms as f64 / 1000.0,
                 endpoint: (remote_ip, remote_port),
+                proto,
+                process,
             })
         } else {
             None
@@ -2892,7 +2896,12 @@ fn main() {
                 // Track retry pattern on close events
                 let retry_warning = (key.socket_kind == SocketKind::Connection)
                     .then(|| {
-                        retry_tracker.track_connection(key.remote_ip, key.remote_port, info.pid)
+                        retry_tracker.track_connection(
+                            key.remote_ip,
+                            key.remote_port,
+                            key.proto,
+                            key.process,
+                        )
                     })
                     .flatten();
                 let retry_count = retry_warning.as_ref().map(|w| w.count);
@@ -2903,8 +2912,17 @@ fn main() {
                         let ip_str = key.remote_ip.to_string();
                         let domain_str = info.domain.as_deref().unwrap_or(&ip_str);
                         let msg = format!(
-                            "\u{26A0} Retry pattern: {} connections to {}:{} in {}s",
-                            warning.count, domain_str, key.remote_port, warning.window_seconds
+                            "\u{26A0} Retry pattern: {} {} connections to {}:{} in {}s (pid={} start_time={})",
+                            warning.count,
+                            match warning.proto {
+                                Proto::Tcp => "tcp",
+                                Proto::Udp => "udp",
+                            },
+                            domain_str,
+                            key.remote_port,
+                            warning.window_seconds,
+                            warning.process.pid,
+                            warning.process.start_time
                         );
                         let json = format_json_retry_warning(warning);
                         if args.json {
@@ -3061,7 +3079,7 @@ fn main() {
         if args.once {
             break;
         }
-        std::thread::sleep(Duration::from_millis(args.interval_ms));
+        wait_for_next_poll(Duration::from_millis(args.interval_ms), &RUNNING);
     }
 
     if let Some(resolver) = &mut dns_cache {
@@ -3100,6 +3118,22 @@ fn main() {
             .is_some_and(pcap_capture::CaptureHealth::unhealthy)
     {
         std::process::exit(1);
+    }
+}
+
+/// Keep the configured polling interval while noticing shutdown between short
+/// waits. A signal alone does not end `thread::sleep`: it resumes the remaining
+/// sleep, which would otherwise delay sink finalization by a whole poll interval.
+fn wait_for_next_poll(interval: Duration, running: &AtomicBool) {
+    let started = Instant::now();
+    while running.load(Ordering::SeqCst) {
+        let Some(remaining) = interval.checked_sub(started.elapsed()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -5572,8 +5606,17 @@ fn check_duration_alert(
 
 fn format_json_retry_warning(warning: &RetryWarning) -> String {
     format!(
-        r#"{{"type":"retry_warning","count":{},"endpoint":"{}:{}","window_seconds":{}}}"#,
-        warning.count, warning.endpoint.0, warning.endpoint.1, warning.window_seconds
+        r#"{{"type":"retry_warning","count":{},"endpoint":"{}:{}","window_seconds":{},"proto":"{}","pid":{},"process_start_time":"{}"}}"#,
+        warning.count,
+        warning.endpoint.0,
+        warning.endpoint.1,
+        warning.window_seconds,
+        match warning.proto {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        },
+        warning.process.pid,
+        warning.process.start_time
     )
 }
 
@@ -11869,11 +11912,15 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
             SELECT provider, domain, domain_source, COUNT(*) AS events
             FROM events WHERE domain IS NOT NULL AND domain != 'unknown'
             GROUP BY provider, domain, domain_source;
-        CREATE VIEW IF NOT EXISTS provider_last_hour AS
+        SAVEPOINT migrate_provider_last_hour;
+        DROP VIEW IF EXISTS provider_last_hour;
+        CREATE VIEW provider_last_hour AS
             SELECT provider, COUNT(*) AS events
             FROM events
-            WHERE ts >= datetime('now','-1 hour')
+            WHERE julianday(ts) >= julianday('now','-1 hour')
+              AND julianday(ts) <= julianday('now')
             GROUP BY provider;
+        RELEASE SAVEPOINT migrate_provider_last_hour;
         CREATE VIEW IF NOT EXISTS provider_hourly AS
             SELECT provider,
                    strftime('%Y-%m-%dT%H:00:00Z', ts) AS hour,
@@ -14225,6 +14272,51 @@ mod tests {
     }
 
     #[test]
+    fn provider_last_hour_migrates_legacy_view_and_normalizes_timestamps() {
+        let mut conn = setup_test_db();
+        conn.execute_batch(
+            "DROP VIEW provider_last_hour;
+             CREATE VIEW provider_last_hour AS
+                 SELECT provider,COUNT(*) AS events FROM events
+                 WHERE ts>=datetime('now','-1 hour') GROUP BY provider;
+             INSERT INTO events(ts,event,provider) VALUES
+                 (strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes'),'connect','anthropic'),
+                 (strftime('%Y-%m-%dT%H:%M:%S','now','+5 hours')||'+05:30','connect','openai'),
+                 (datetime('now','-30 minutes'),'connect','google'),
+                 (strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours'),'connect','too_old'),
+                 (strftime('%Y-%m-%dT%H:%M:%SZ','now','+2 hours'),'connect','future'),
+                 ('not-a-timestamp','connect','invalid');",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            init_sqlite(&mut conn).unwrap();
+            let mut statement = conn
+                .prepare("SELECT provider,events FROM provider_last_hour ORDER BY provider")
+                .unwrap();
+            let counts: Vec<(String, i64)> = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                counts,
+                [
+                    ("anthropic".to_string(), 1),
+                    ("google".to_string(), 1),
+                    ("openai".to_string(), 1)
+                ]
+            );
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                6,
+                "updating a view must preserve all historical events"
+            );
+        }
+    }
+
+    #[test]
     fn write_sqlite_batch_handles_empty() {
         let mut conn = setup_test_db();
         let batch: Vec<SqliteEvent> = vec![];
@@ -16183,26 +16275,64 @@ mod tests {
     }
 
     #[test]
+    fn poll_wait_preserves_interval_and_responds_to_shutdown() {
+        let running = Arc::new(AtomicBool::new(true));
+        wait_for_next_poll(Duration::ZERO, &running);
+        let started = Instant::now();
+        let interval = Duration::from_millis(20);
+        wait_for_next_poll(interval, &running);
+        assert!(started.elapsed() >= interval);
+
+        let worker_running = Arc::clone(&running);
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            wait_for_next_poll(Duration::from_secs(60), &worker_running);
+            let _ = finished_tx.send(());
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        running.store(false, Ordering::SeqCst);
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown must interrupt a long poll wait");
+        worker.join().unwrap();
+
+        // A pre-existing shutdown request must also bypass even huge intervals.
+        wait_for_next_poll(Duration::MAX, &running);
+    }
+
+    #[test]
     fn test_retry_detection_triggers_at_threshold() {
         let mut tracker = RetryTracker::new(3, 60000);
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
         let port = 443;
-        let pid = 1234;
+        let process = ProcessIdentity {
+            pid: 1234,
+            start_time: 1,
+        };
 
         // First two connections should not trigger warning
-        let w1 = tracker.track_connection(ip, port, pid);
+        let w1 = tracker.track_connection(ip, port, Proto::Tcp, process);
         assert!(w1.is_none(), "First connection should not trigger warning");
 
-        let w2 = tracker.track_connection(ip, port, pid);
+        let w2 = tracker.track_connection(ip, port, Proto::Tcp, process);
         assert!(w2.is_none(), "Second connection should not trigger warning");
 
         // Third connection (at threshold) should trigger warning
-        let w3 = tracker.track_connection(ip, port, pid);
+        let w3 = tracker.track_connection(ip, port, Proto::Tcp, process);
         assert!(w3.is_some(), "Third connection should trigger warning");
         let warning = w3.unwrap();
         assert_eq!(warning.count, 3);
         assert_eq!(warning.endpoint, (ip, port));
         assert_eq!(warning.window_seconds, 60.0);
+        assert_eq!(warning.proto, Proto::Tcp);
+        assert_eq!(warning.process, process);
+        let json = format_json_retry_warning(&warning);
+        assert!(json.contains("\"proto\":\"tcp\""));
+        assert!(json.contains("\"pid\":1234"));
+        assert!(json.contains("\"process_start_time\":\"1\""));
     }
 
     #[test]
@@ -16211,17 +16341,20 @@ mod tests {
         let mut tracker = RetryTracker::new(3, 100);
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
         let port = 443;
-        let pid = 1234;
+        let process = ProcessIdentity {
+            pid: 1234,
+            start_time: 1,
+        };
 
         // Add two connections
-        tracker.track_connection(ip, port, pid);
-        tracker.track_connection(ip, port, pid);
+        tracker.track_connection(ip, port, Proto::Tcp, process);
+        tracker.track_connection(ip, port, Proto::Tcp, process);
 
         // Wait for window to expire
         std::thread::sleep(std::time::Duration::from_millis(150));
 
         // This should be treated as first connection after expiry
-        let w = tracker.track_connection(ip, port, pid);
+        let w = tracker.track_connection(ip, port, Proto::Tcp, process);
         assert!(
             w.is_none(),
             "Connection after window expiry should not trigger warning"
@@ -16235,26 +16368,32 @@ mod tests {
         let ip2 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
         let port1 = 443;
         let port2 = 80;
-        let pid1 = 1234;
-        let pid2 = 5678;
+        let process1 = ProcessIdentity {
+            pid: 1234,
+            start_time: 1,
+        };
+        let process2 = ProcessIdentity {
+            pid: 5678,
+            start_time: 2,
+        };
 
         // Different IPs should be tracked separately
-        tracker.track_connection(ip1, port1, pid1);
-        tracker.track_connection(ip1, port1, pid1);
-        tracker.track_connection(ip2, port1, pid1);
-        let w = tracker.track_connection(ip2, port1, pid1);
+        tracker.track_connection(ip1, port1, Proto::Tcp, process1);
+        tracker.track_connection(ip1, port1, Proto::Tcp, process1);
+        tracker.track_connection(ip2, port1, Proto::Tcp, process1);
+        let w = tracker.track_connection(ip2, port1, Proto::Tcp, process1);
         assert!(w.is_none(), "Different IPs should not cross-trigger");
 
         // Different ports should be tracked separately
-        tracker.track_connection(ip1, port2, pid1);
-        let w2 = tracker.track_connection(ip1, port1, pid1);
+        tracker.track_connection(ip1, port2, Proto::Tcp, process1);
+        let w2 = tracker.track_connection(ip1, port1, Proto::Tcp, process1);
         assert!(w2.is_some(), "Same IP:port should trigger");
         assert_eq!(w2.unwrap().count, 3);
 
         // Different PIDs should be tracked separately
-        tracker.track_connection(ip1, port1, pid2);
-        tracker.track_connection(ip1, port1, pid2);
-        let w3 = tracker.track_connection(ip1, port1, pid2);
+        tracker.track_connection(ip1, port1, Proto::Tcp, process2);
+        tracker.track_connection(ip1, port1, Proto::Tcp, process2);
+        let w3 = tracker.track_connection(ip1, port1, Proto::Tcp, process2);
         assert!(
             w3.is_some(),
             "Same endpoint with different PID should trigger at threshold"
@@ -16263,48 +16402,126 @@ mod tests {
     }
 
     #[test]
+    fn retry_detection_isolates_reused_process_ids() {
+        let mut tracker = RetryTracker::new(3, 60_000);
+        let first = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
+        let mut reused = first.clone();
+        reused.process.start_time += 1;
+        let track = |tracker: &mut RetryTracker, key: &ConnKey| {
+            tracker.track_connection(key.remote_ip, key.remote_port, key.proto, key.process)
+        };
+
+        assert!(track(&mut tracker, &first).is_none());
+        assert!(track(&mut tracker, &first).is_none());
+        assert!(
+            track(&mut tracker, &reused).is_none(),
+            "a reused PID must not inherit its previous process's retry history"
+        );
+        assert!(track(&mut tracker, &reused).is_none());
+        assert_eq!(track(&mut tracker, &reused).unwrap().count, 3);
+        assert_eq!(
+            track(&mut tracker, &first).unwrap().count,
+            3,
+            "a different process identity must not suppress this process's warning"
+        );
+    }
+
+    #[test]
+    fn retry_detection_isolates_transport_protocols() {
+        let mut tracker = RetryTracker::new(3, 60_000);
+        let tcp = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
+        let mut udp = tcp.clone();
+        udp.proto = Proto::Udp;
+        let track = |tracker: &mut RetryTracker, key: &ConnKey| {
+            tracker.track_connection(key.remote_ip, key.remote_port, key.proto, key.process)
+        };
+
+        assert!(track(&mut tracker, &tcp).is_none());
+        assert!(track(&mut tracker, &tcp).is_none());
+        assert!(
+            track(&mut tracker, &udp).is_none(),
+            "TCP and UDP observations at the same endpoint are separate retry streams"
+        );
+        assert!(track(&mut tracker, &udp).is_none());
+        assert_eq!(track(&mut tracker, &udp).unwrap().count, 3);
+        assert_eq!(
+            track(&mut tracker, &tcp).unwrap().count,
+            3,
+            "UDP warning cooldown must not suppress the TCP warning"
+        );
+    }
+
+    #[test]
     fn retry_cooldown_suppresses_repeated_warnings() {
         let mut tracker = RetryTracker::new(2, 40);
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9));
         let port = 443;
-        let pid = 7;
+        let process = ProcessIdentity {
+            pid: 7,
+            start_time: 1,
+        };
 
-        assert!(tracker.track_connection(ip, port, pid).is_none());
         assert!(
-            tracker.track_connection(ip, port, pid).is_some(),
+            tracker
+                .track_connection(ip, port, Proto::Tcp, process)
+                .is_none()
+        );
+        assert!(
+            tracker
+                .track_connection(ip, port, Proto::Tcp, process)
+                .is_some(),
             "first breach warns"
         );
         // Sustained storm: cooldown equal to window suppresses immediate re-warnings.
         assert!(
-            tracker.track_connection(ip, port, pid).is_none(),
+            tracker
+                .track_connection(ip, port, Proto::Tcp, process)
+                .is_none(),
             "cooldown suppresses"
         );
         assert!(
-            tracker.track_connection(ip, port, pid).is_none(),
+            tracker
+                .track_connection(ip, port, Proto::Tcp, process)
+                .is_none(),
             "cooldown suppresses"
         );
         std::thread::sleep(std::time::Duration::from_millis(60));
         // Cooldown AND detection window have both elapsed: fresh storm re-warns.
-        assert!(tracker.track_connection(ip, port, pid).is_none());
         assert!(
-            tracker.track_connection(ip, port, pid).is_some(),
+            tracker
+                .track_connection(ip, port, Proto::Tcp, process)
+                .is_none()
+        );
+        assert!(
+            tracker
+                .track_connection(ip, port, Proto::Tcp, process)
+                .is_some(),
             "warning re-emits after cooldown elapses"
         );
     }
     #[test]
     fn retry_tracker_bounds_endpoint_map_growth() {
-        // Zero-width window expires every entry immediately: map must stay empty no
-        // matter how many distinct endpoints are tracked (prune_stale wired in).
+        // Zero-width windows expire every timestamp immediately; the periodic
+        // poll cleanup must then remove every inactive source and cooldown.
         let mut tracker = RetryTracker::new(1, 0);
         for i in 0..200u32 {
             let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8));
-            let _ = tracker.track_connection(ip, 80, i);
+            let _ = tracker.track_connection(
+                ip,
+                80,
+                Proto::Tcp,
+                ProcessIdentity {
+                    pid: i,
+                    start_time: 1,
+                },
+            );
         }
         assert!(
             tracker.recent.values().all(Vec::is_empty),
             "expired endpoints must not accumulate timestamps"
         );
         tracker.prune_stale();
+        assert!(tracker.recent.is_empty());
         assert!(
             tracker.last_warn.is_empty(),
             "expired warning cooldowns must not accumulate"
@@ -16313,7 +16530,15 @@ mod tests {
         // Live entries are retained.
         let mut live = RetryTracker::new(1, 60_000);
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 1, 1));
-        let _ = live.track_connection(ip, 443, 1);
+        let _ = live.track_connection(
+            ip,
+            443,
+            Proto::Tcp,
+            ProcessIdentity {
+                pid: 1,
+                start_time: 1,
+            },
+        );
         assert_eq!(live.recent.len(), 1);
     }
 

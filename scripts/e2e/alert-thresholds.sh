@@ -188,7 +188,10 @@ cases = [
 ]
 for name, flags, expected in cases:
     case = root / name; case.mkdir()
-    holder = subprocess.Popen([sys.executable, '-u', '-c', holder_code, 'claude'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    # Keep argv[0] independent of the runtime installation path: a path containing
+    # "codex" would conflict with the intentional Claude marker in this fixture.
+    holder = subprocess.Popen(['python3', '-u', '-c', holder_code, 'claude'], executable=sys.executable,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     json.loads(holder.stdout.readline())
     monitor = None
     try:
@@ -234,6 +237,108 @@ for name, flags, expected in cases:
         if monitor is not None and monitor.poll() is None:
             monitor.send_signal(signal.SIGINT);monitor.wait(timeout=20)
         holder.terminate();holder.wait(timeout=5)
+
+# TCP and UDP may share a port and PID, but must have separate retry histories
+# and cooldowns. Every open/close is acknowledged by actual observer output.
+case = root / 'retry-transports'; case.mkdir()
+listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
+listener.settimeout(5)
+datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+datagram.bind(listener.getsockname())
+holder_code = '''import json,socket,sys
+port=int(sys.argv[1]);current=None
+print(json.dumps({'ready':True}),flush=True)
+for line in sys.stdin:
+ command=line.strip()
+ if command in ('tcp','udp'):
+  current=socket.socket(socket.AF_INET,socket.SOCK_STREAM if command=='tcp' else socket.SOCK_DGRAM)
+  current.connect(('127.0.0.1',port))
+ elif command=='close':
+  current.close();current=None
+'''
+holder = subprocess.Popen(['python3', '-u', '-c', holder_code,
+    str(listener.getsockname()[1]), 'claude'], executable=sys.executable,
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+json.loads(holder.stdout.readline())
+monitor = None
+try:
+    command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants', '--interval-ms', '20',
+        '--json', '--no-banner', '--no-dns', '--include-udp', '--stats-interval-ms', '0',
+        '--sqlite', str(case/'events.sqlite'), '--log-format', 'json', '--log-file', str(case/'file.jsonl'),
+        '--retry-threshold', '3', '--retry-window-ms', '60000']
+    with (case/'stdout.jsonl').open('w') as stdout, (case/'stderr').open('w') as stderr:
+        monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+        for cycle, proto in enumerate(['tcp', 'tcp', 'udp', 'udp', 'udp', 'tcp']):
+            holder.stdin.write(proto+'\n');holder.stdin.flush()
+            accepted = listener.accept()[0] if proto=='tcp' else None
+            try:
+                until(lambda: sum(row.get('event')=='connect' for row in records(case/'stdout.jsonl'))==cycle+1,
+                    monitor, f'{proto} retry connect {cycle+1}')
+                holder.stdin.write('close\n');holder.stdin.flush()
+                until(lambda: sum(row.get('event')=='close' for row in records(case/'stdout.jsonl'))==cycle+1,
+                    monitor, f'{proto} retry close {cycle+1}')
+            finally:
+                if accepted is not None: accepted.close()
+            warnings = [row for row in records(case/'stdout.jsonl') if row.get('type')=='retry_warning']
+            expected = [] if cycle<4 else ['udp'] if cycle==4 else ['udp','tcp']
+            assert [row.get('proto') for row in warnings]==expected, 'retry histories or cooldowns crossed transports'
+        monitor.send_signal(signal.SIGINT);assert monitor.wait(timeout=5)==0
+    output = records(case/'stdout.jsonl')
+    warnings = [row for row in output if row.get('type')=='retry_warning']
+    assert all(row['count']==3 and row['pid']==holder.pid and int(row['process_start_time'])>0 for row in warnings)
+    assert [row for row in records(case/'file.jsonl') if row.get('type')=='retry_warning']==warnings
+    with sqlite3.connect(case/'events.sqlite') as conn:
+        retry_rows = conn.execute("SELECT proto,retry_count FROM events WHERE retry_count IS NOT NULL ORDER BY id").fetchall()
+        count = conn.execute('SELECT count(*) FROM events').fetchone()[0]
+    assert retry_rows==[('udp',3),('tcp',3)], f'incorrect durable retry rows: {retry_rows}'
+    summary = next(row['summary'] for row in reversed(output) if 'summary' in row)
+    assert count==12 and summary['sqlite']['persisted']==12 and summary['sqlite_dropped']==0
+    print('  PASS retry transports: separate TCP/UDP histories/cooldowns, source identity, file and SQLite records')
+finally:
+    if monitor is not None and monitor.poll() is None:
+        monitor.send_signal(signal.SIGTERM)
+        try: monitor.wait(timeout=5)
+        except subprocess.TimeoutExpired: monitor.kill();monitor.wait()
+    holder.terminate();holder.wait(timeout=5)
+    listener.close();datagram.close()
+
+# A long poll interval must not postpone SIGTERM handling or durable finalization.
+case = root / 'shutdown-long-interval'; case.mkdir()
+holder = subprocess.Popen(['python3', '-u', '-c', '''import json,socket,sys
+s=socket.socket();s.bind(('127.0.0.1',0));s.listen()
+c=socket.socket();c.connect(s.getsockname());a,_=s.accept()
+print(json.dumps({'ready':True}),flush=True)
+sys.stdin.read(1)
+''', 'claude'], executable=sys.executable, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+json.loads(holder.stdout.readline())
+monitor = None
+try:
+    command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants', '--interval-ms', '60000',
+        '--json', '--no-banner', '--no-dns', '--stats-interval-ms', '0', '--sqlite', str(case/'events.sqlite'),
+        '--log-format', 'json', '--log-file', str(case/'file.jsonl')]
+    with (case/'stdout.jsonl').open('w') as stdout, (case/'stderr').open('w') as stderr:
+        monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+        until(lambda: sum(row.get('event')=='connect' for row in records(case/'stdout.jsonl'))==2,
+            monitor, 'held connections before long poll wait')
+        time.sleep(0.1)
+        started = time.monotonic()
+        monitor.send_signal(signal.SIGTERM)
+        assert monitor.wait(timeout=5)==0, 'SIGTERM failed to finalize the monitor'
+        elapsed = time.monotonic()-started
+    output = records(case/'stdout.jsonl')
+    summary = next(row['summary'] for row in reversed(output) if 'summary' in row)
+    assert summary['connects']==2 and summary['sqlite']['persisted']==2 and summary['sqlite_dropped']==0
+    assert any('summary' in row for row in records(case/'file.jsonl')), 'file summary was not flushed'
+    with sqlite3.connect(case/'events.sqlite') as conn:
+        assert conn.execute('SELECT count(*) FROM events').fetchone()[0]==2
+        assert conn.execute('SELECT end_ts FROM sessions').fetchone()[0] is not None, 'session was not finalized'
+    print(f'  PASS long interval shutdown: SIGTERM finalized SQLite and file records in {elapsed:.3f}s')
+finally:
+    if monitor is not None and monitor.poll() is None:
+        monitor.send_signal(signal.SIGTERM)
+        try: monitor.wait(timeout=5)
+        except subprocess.TimeoutExpired: monitor.kill();monitor.wait()
+    holder.terminate();holder.wait(timeout=5)
 PY
 
 # Summary
@@ -247,3 +352,5 @@ e2e_info "  - --no-alerts flag disables alerting"
 e2e_info "  - Alert cooldown is configurable"
 e2e_info "  - Multiple domain patterns supported"
 e2e_info "  - Combined alert configuration works"
+e2e_info "  - Retry histories and cooldowns remain independent across TCP/UDP"
+e2e_info "  - SIGTERM promptly finalizes durable sinks during a long poll interval"

@@ -311,7 +311,8 @@ client=socket.create_connection(listener.getsockname());accepted,_=listener.acce
 print(json.dumps({'pid':os.getpid(),'port':listener.getsockname()[1]}),flush=True)
 sys.stdin.read(1)
 '''
-holder=subprocess.Popen([sys.executable,'-u','-c',code,'claude'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+# Keep the fixture's provider marker independent of the interpreter install path.
+holder=subprocess.Popen(['python3','-u','-c',code,'claude'],executable=sys.executable,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 ready=json.loads(holder.stdout.readline());monitor=None;stdout=open(root/'monitor.jsonl','w');stderr=open(root/'monitor.stderr','w')
 name='held-{state}:{active}'
 with sqlite3.connect(pathlib.Path(sys.argv[2])/'test-status.sqlite') as source:

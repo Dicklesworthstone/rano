@@ -622,7 +622,7 @@ As checked on 2026-10-14, the general CI, distribution, release automation and i
 
 ## Retry Detection
 
-rano watches for connection-churn storms (rapid reconnects to the same endpoint from the same PID) and warns once per endpoint per window.
+rano watches for connection-churn storms (rapid reconnects to the same endpoint from the same process) and warns once per source per window. TCP and UDP have separate histories and cooldowns. Process identity includes the kernel start time, so a reused PID cannot inherit an earlier process's retry history.
 
 ```bash
 # Warn when 5+ closes to one endpoint occur within 30 seconds
@@ -635,7 +635,7 @@ rano --pattern claude --retry-threshold 5 --retry-window-ms 30000
 | `--retry-window-ms <ms>` | 60000 | Detection window; also acts as the per-source re-warn cooldown |
 
 - Warnings print as yellow `⚠ Retry pattern:` lines on stderr in pretty mode.
-- In `--json` mode they are emitted as `{"type":"retry_warning","count":N,"endpoint":"ip:port","window_seconds":S}` on stdout, alongside events and alerts.
+- In `--json` mode they are emitted as `{"type":"retry_warning","count":N,"endpoint":"ip:port","window_seconds":S,"proto":"tcp","pid":P,"process_start_time":"T"}` on stdout, alongside events and alerts. Pretty warnings also identify the protocol, PID, and process start time.
 - The triggering close event persists `retry_count` in SQLite (`events.retry_count`) for post-hoc queries.
 
 ---
