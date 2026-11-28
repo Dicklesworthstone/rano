@@ -16,6 +16,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bound SQLite shutdown retries with one five-second deadline shared by queued
+  events, poll metadata and hostname corrections. A full queue can no longer
+  multiply lock waits across the backlog; unfinished transactions roll back,
+  lost rows/metadata remain counted, and finalization is attempted without an
+  extra lock wait after expiry.
 - Protect the SQLite database and its WAL, shared-memory and rollback journals
   from accidental file-log aliases, including symlinks, hard links and nested
   log directories. Conflicts fail before log writes or database initialization;

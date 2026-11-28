@@ -30,6 +30,17 @@ Connection-churn generator driving events through the batched writer at `--inter
 
 The historical rate is workload-specific and does not establish a throughput ceiling. `--db-queue-max` defaults to 10,000; `sqlite_dropped` reconciles queue and write losses. Current summaries also report observed/persisted counts and sink failure. A successful durable measurement requires all those counters to reconcile with actual SQLite rows.
 
+The writer shares one five-second monotonic retry budget across graceful
+shutdown. Starting the budget before queueing the shutdown message prevents a
+full queue of poll/correction messages from accumulating a separate lock timeout
+per message. Busy waits and retry delays use the remaining budget; a transaction
+that exhausts it rolls back completely. Remaining event and metadata messages
+are drained into explicit loss counters, and session finalization is attempted
+without further waiting after expiry. This bounds lock contention and retries,
+not uninterruptible storage I/O or the time an individual SQL operation spends
+already executing. A lock released within the grace period can still allow a
+lossless drain.
+
 The revised benchmark's two batch arms use a counted, accepted workload paced by durable readiness: each pair remains held until its two opens persist, then must produce two persisted closes before the next pair. Generation therefore keeps progressing, and final opens/closes, observed/persisted rows, actual SQLite rows and all loss counters must agree. Retained samples include each open/close operation's completion time. This measures a paced end-to-end workload, not maximum writer capacity or queue-saturation behavior.
 
 ## Memory soak (`scripts/e2e/soak-memory.sh`)

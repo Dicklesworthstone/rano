@@ -1169,6 +1169,15 @@ persistent database path.
 
 ### SQLite Batching Performance
 
+Graceful shutdown gives the SQLite writer one five-second retry budget for its
+entire accepted backlog, including poll metadata and hostname corrections. The
+budget starts before the shutdown message enters the queue. If contention
+outlasts that budget, unfinished batches roll back, unsaved events count as write
+loss, unsaved metadata counts as metadata loss, and the final summary and exit
+status report failure. After expiry, session finalization is still attempted
+without another lock wait. This bounds SQLite contention and application retries; it cannot
+interrupt an operating-system filesystem operation already in progress.
+
 SQLite writes use an async batching system for better performance under high event rates.
 
 **Default settings:**

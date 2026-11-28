@@ -1685,9 +1685,44 @@ struct SqliteCounters {
     metadata_lost: AtomicU64,
     failed: AtomicBool,
     error: Mutex<Option<String>>,
+    shutdown_deadline: Mutex<Option<Instant>>,
 }
 
 impl SqliteCounters {
+    fn begin_shutdown(&self, budget: Duration) {
+        let mut deadline = self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Set this before enqueueing Shutdown: a full queue must not postpone
+        // the budget until every older message has exhausted its own retries.
+        deadline.get_or_insert_with(|| Instant::now() + budget);
+    }
+
+    fn shutdown_remaining(&self) -> Option<Duration> {
+        self.shutdown_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn prepare_write(&self, conn: &Connection) -> Result<(), SqliteWriteFailure> {
+        if let Some(remaining) = self.shutdown_remaining() {
+            if remaining.is_zero() {
+                return Err(SqliteWriteFailure::ShutdownDeadline);
+            }
+            conn.busy_timeout(remaining.min(Duration::from_millis(250)))?;
+        }
+        Ok(())
+    }
+
+    fn retry_pause(&self, delay: Duration) {
+        let delay = self
+            .shutdown_remaining()
+            .map_or(delay, |remaining| remaining.min(delay));
+        std::thread::sleep(delay);
+    }
+
     fn failure(&self, message: String, log_writer: Option<&Arc<LogWriter>>) {
         let first = !self.failed.swap(true, Ordering::Relaxed);
         {
@@ -1803,6 +1838,10 @@ impl SqliteWriter {
     }
 
     fn shutdown(mut self, run_id: String, connects: u64, closes: u64) -> SqliteOutcome {
+        // One grace period covers the entire accepted backlog, including
+        // metadata writes. This bounds SQLite contention/retry waits, not an
+        // uninterruptible kernel filesystem operation.
+        self.counters.begin_shutdown(Duration::from_secs(5));
         if self
             .sender
             .send(SqliteMsg::Shutdown {
@@ -6928,6 +6967,17 @@ fn sqlite_writer_loop(
     flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
 
     if let Some((run_id, connects, closes)) = shutdown {
+        // Even after the retry budget expires, attempt finalization without
+        // another busy wait. A released lock can still permit an honest end
+        // marker; an unavailable sink remains an explicit terminal failure.
+        if let Some(remaining) = counters.shutdown_remaining() {
+            if let Err(err) = conn.busy_timeout(remaining.min(Duration::from_millis(250))) {
+                counters.failure(
+                    format!("sqlite finalization retry policy failed: {}", err),
+                    log_writer.as_ref(),
+                );
+            }
+        }
         if let Err(err) = finalize_session(&mut conn, &run_id, connects, closes) {
             counters.failure(
                 format!("sqlite finalize failed: {}", err),
@@ -6945,6 +6995,13 @@ fn write_domain_update(
 ) {
     let mut failure = String::new();
     for attempt in 0..3 {
+        if let Err(error) = counters.prepare_write(conn) {
+            if !failure.is_empty() {
+                failure.push_str("; ");
+            }
+            failure.push_str(&error.to_string());
+            break;
+        }
         let result = conn.execute("UPDATE events SET domain=?1,domain_source=?2,ownership_json=?3,alert=CASE WHEN ?4 THEN 1 ELSE alert END WHERE run_id=?5 AND observation_id=?6 AND event='connect'",
             params![update.domain.as_deref().unwrap_or("unknown"), update.domain_source, update.ownership_json,
                 update.alert, update.run_id, update.observation_id]);
@@ -6963,7 +7020,7 @@ fn write_domain_update(
                 if !retryable || attempt == 2 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                counters.retry_pause(Duration::from_millis(25 * (attempt + 1)));
             }
         }
     }
@@ -6982,6 +7039,13 @@ fn publish_session_poll(
 ) {
     let mut failure = None;
     for attempt in 0..3 {
+        if let Err(error) = counters.prepare_write(conn) {
+            failure = Some(match failure {
+                Some(previous) => format!("{}; {}", previous, error),
+                None => error.to_string(),
+            });
+            break;
+        }
         let result = conn.execute(
             "UPDATE sessions SET last_poll_ts=?1, active_at_poll=?2, poll_valid=?3, domain_mode=?5 WHERE run_id=?4",
             params![
@@ -7005,7 +7069,7 @@ fn publish_session_poll(
                 if !retryable || attempt == 2 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                counters.retry_pause(Duration::from_millis(25 * (attempt + 1)));
             }
         }
     }
@@ -7028,8 +7092,9 @@ fn flush_sqlite_batch(
     if batch.is_empty() {
         return;
     }
+    let mut previous_error = None;
     for attempt in 0..3 {
-        match write_sqlite_batch(conn, batch) {
+        match write_sqlite_batch_checked(conn, batch, |conn| counters.prepare_write(conn)) {
             Ok(()) => {
                 counters
                     .persisted
@@ -7038,42 +7103,87 @@ fn flush_sqlite_batch(
             }
             Err(err) => {
                 let retriable = matches!(
-                    err.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    &err,
+                    SqliteWriteFailure::Database(error)
+                        if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
                 );
                 if retriable && attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                    previous_error = Some(err.to_string());
+                    counters.retry_pause(Duration::from_millis(25 * (attempt + 1)));
                     continue;
                 }
                 counters
                     .write_lost
                     .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                counters.failure(
+                let message = if matches!(err, SqliteWriteFailure::ShutdownDeadline) {
+                    match previous_error {
+                        Some(previous) => format!(
+                            "sqlite batch write failed during shutdown: {}; {}",
+                            previous, err
+                        ),
+                        None => format!("sqlite batch write failed during shutdown: {}", err),
+                    }
+                } else {
                     format!(
                         "sqlite batch write failed after {} attempt(s): {}",
                         attempt + 1,
                         err
-                    ),
-                    log_writer,
-                );
+                    )
+                };
+                counters.failure(message, log_writer);
                 return;
             }
         }
     }
 }
 
+#[derive(Debug)]
+enum SqliteWriteFailure {
+    Database(rusqlite::Error),
+    ShutdownDeadline,
+}
+
+impl From<rusqlite::Error> for SqliteWriteFailure {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl std::fmt::Display for SqliteWriteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => error.fmt(formatter),
+            Self::ShutdownDeadline => formatter.write_str("sqlite shutdown retry budget exhausted"),
+        }
+    }
+}
+
+#[cfg(test)]
 fn write_sqlite_batch(conn: &mut Connection, batch: &[SqliteEvent]) -> rusqlite::Result<()> {
+    write_sqlite_batch_checked(conn, batch, |_| Ok(()))
+}
+
+fn write_sqlite_batch_checked<E: From<rusqlite::Error>>(
+    conn: &mut Connection,
+    batch: &[SqliteEvent],
+    mut before_write: impl FnMut(&Connection) -> Result<(), E>,
+) -> Result<(), E> {
     if batch.is_empty() {
         return Ok(());
     }
+    before_write(conn)?;
     conn.execute_batch("BEGIN")?;
     for event in batch {
-        if let Err(err) = log_sqlite_event(conn, event) {
+        let result =
+            before_write(conn).and_then(|()| log_sqlite_event(conn, event).map_err(E::from));
+        if let Err(err) = result {
             let _ = conn.execute_batch("ROLLBACK");
             return Err(err);
         }
     }
-    if let Err(err) = conn.execute_batch("COMMIT") {
+    if let Err(err) =
+        before_write(conn).and_then(|()| conn.execute_batch("COMMIT").map_err(E::from))
+    {
         let _ = conn.execute_batch("ROLLBACK");
         return Err(err);
     }
@@ -14986,6 +15096,198 @@ mod tests {
         flush_sqlite_batch(&mut conn, &batch, &recovered, None);
         assert_eq!(recovered.outcome().persisted, 1);
         assert!(!recovered.outcome().failed);
+    }
+
+    #[test]
+    fn sqlite_shutdown_budget_covers_locked_backlog_and_reconciles_losses() {
+        let (_file, path) = NamedTempFile::new().unwrap().keep().unwrap();
+        let args = MonitorArgs {
+            sqlite_path: path.to_string_lossy().into_owned(),
+            db_batch_size: 1,
+            db_queue_max: 32,
+            db_flush_ms: 60_000,
+            ..MonitorArgs::default()
+        };
+        let mut ctx = RunContext::new(&args, "off", None);
+        ctx.run_id = "test-run".to_string();
+        let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+        let mut retained = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+        retained.observation_id = Some("retained".to_string());
+        writer.enqueue(retained);
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while writer.counters.persisted.load(Ordering::Relaxed) != 1 {
+            assert!(
+                Instant::now() < ready_deadline,
+                "initial event did not persist"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for index in 0..8 {
+            let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+            event.observation_id = Some(format!("queued-{index}"));
+            writer.enqueue(event);
+            writer.publish_poll(&ctx.run_id, index + 2, true, SystemTime::now(), "off");
+            writer.correct_domain(SqliteDomainUpdate {
+                run_id: ctx.run_id.clone(),
+                observation_id: "retained".to_string(),
+                domain: Some("late.test".to_string()),
+                domain_source: Some("sni".to_string()),
+                ownership_json: "{}".to_string(),
+                alert: false,
+            });
+        }
+        // Use a short budget to exercise the production drain deterministically.
+        // shutdown must not renew this budget after queue admission blocks.
+        writer.counters.begin_shutdown(Duration::from_millis(100));
+        let started = Instant::now();
+        let outcome = writer.shutdown(ctx.run_id, 9, 0);
+        let elapsed = started.elapsed();
+        let durable: i64 = blocker
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        let ended: Option<String> = blocker
+            .query_row("SELECT end_ts FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown took {elapsed:?}"
+        );
+        assert_eq!(durable, 1);
+        assert_eq!(
+            ended, None,
+            "a locked finalization cannot invent an end marker"
+        );
+        assert_eq!(
+            (
+                outcome.observed,
+                outcome.persisted,
+                outcome.queue_lost,
+                outcome.write_lost,
+                outcome.metadata_lost
+            ),
+            (9, 1, 0, 8, 16)
+        );
+        assert!(outcome.failed);
+        let error = outcome.error.unwrap();
+        assert!(error.contains("database is locked"), "{error}");
+        assert!(error.contains("shutdown retry budget exhausted"), "{error}");
+        assert!(error.contains("sqlite finalize failed"), "{error}");
+    }
+
+    #[test]
+    fn sqlite_shutdown_preserves_backlog_when_contention_clears_in_time() {
+        let (_file, path) = NamedTempFile::new().unwrap().keep().unwrap();
+        let args = MonitorArgs {
+            sqlite_path: path.to_string_lossy().into_owned(),
+            db_batch_size: 2,
+            db_queue_max: 16,
+            ..MonitorArgs::default()
+        };
+        let mut ctx = RunContext::new(&args, "off", None);
+        ctx.run_id = "test-run".to_string();
+        let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for index in 0..4 {
+            let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+            event.observation_id = Some(format!("queued-{index}"));
+            writer.enqueue(event);
+        }
+        writer.publish_poll(&ctx.run_id, 4, true, SystemTime::now(), "off");
+        writer.correct_domain(SqliteDomainUpdate {
+            run_id: ctx.run_id.clone(),
+            observation_id: "queued-0".to_string(),
+            domain: Some("after-lock.test".to_string()),
+            domain_source: Some("sni".to_string()),
+            ownership_json: "{}".to_string(),
+            alert: false,
+        });
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            blocker.execute_batch("ROLLBACK").unwrap();
+        });
+        let outcome = writer.shutdown(ctx.run_id, 4, 0);
+        release.join().unwrap();
+        assert!(!outcome.failed, "{:?}", outcome.error);
+        assert_eq!(
+            (
+                outcome.observed,
+                outcome.persisted,
+                outcome.queue_lost,
+                outcome.write_lost,
+                outcome.metadata_lost
+            ),
+            (4, 4, 0, 0, 0)
+        );
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT domain FROM events WHERE observation_id='queued-0'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "after-lock.test"
+        );
+        assert!(
+            conn.query_row("SELECT end_ts FROM sessions", [], |row| row
+                .get::<_, Option<String>>(0))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn sqlite_shutdown_expiry_inside_a_batch_rolls_back_every_row() {
+        let mut conn = setup_test_db();
+        let counters = Arc::new(SqliteCounters::default());
+        let expires = Arc::clone(&counters);
+        conn.create_scalar_function(
+            "expire_shutdown",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                expires.begin_shutdown(Duration::ZERO);
+                Ok(0i64)
+            },
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER expire_after_insert AFTER INSERT ON events BEGIN SELECT expire_shutdown(); END;").unwrap();
+        let batch = [
+            create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic),
+            create_test_event("2026-01-20T12:00:01Z", "close", Provider::Anthropic),
+        ];
+        counters.observed.store(2, Ordering::Relaxed);
+        flush_sqlite_batch(&mut conn, &batch, &counters, None);
+        let outcome = counters.outcome();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            (outcome.observed, outcome.persisted, outcome.write_lost),
+            (2, 0, 2)
+        );
+        assert!(outcome.failed);
+        assert!(
+            outcome
+                .error
+                .unwrap()
+                .contains("shutdown retry budget exhausted")
+        );
     }
 
     #[test]
