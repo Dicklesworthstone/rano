@@ -2044,6 +2044,8 @@ struct ProcStat {
 struct ProcessSnapshot {
     stat: HashMap<u32, ProcStat>,
     meta: HashMap<u32, PidMeta>,
+    unreadable_arguments: HashSet<u32>,
+    enumeration_error: Option<String>,
 }
 
 struct AncestryEntry {
@@ -2498,10 +2500,38 @@ fn main() {
             owners: inode_owners,
             errors: inode_errors,
             entries,
-        } = scan_sockets(&targets, &snapshot, args.include_udp);
+        } = if let Some(error) = &snapshot.enumeration_error {
+            SocketScan {
+                owners: HashMap::new(),
+                entries: Err(error.clone()),
+                errors: Vec::new(),
+            }
+        } else {
+            scan_sockets(&targets, &snapshot, args.include_udp)
+        };
         let mut unobservable: HashSet<_> = inode_errors.iter().map(|(pid, _)| *pid).collect();
         let mut observation_errors: Vec<_> =
             inode_errors.into_iter().map(|(_, error)| error).collect();
+        let pid_meta = resolve_provider_meta(&monitored_roots, &snapshot);
+        let active_processes = active
+            .keys()
+            .map(|key| (key.process, key.root, key.provider_origin));
+        let selected_processes = monitored_roots.iter().filter_map(|(pid, root)| {
+            Some((
+                snapshot.stat.get(pid)?.identity,
+                *root,
+                pid_meta.get(pid)?.provider_origin,
+            ))
+        });
+        for (pid, error) in unobservable_processes(
+            active_processes.chain(selected_processes),
+            &snapshot,
+            &targets,
+            process_exists,
+        ) {
+            unobservable.insert(pid);
+            observation_errors.push(error);
+        }
         for pid in &args.pids {
             if !snapshot.stat.contains_key(pid)
                 && !excluded.contains(pid)
@@ -2511,9 +2541,22 @@ fn main() {
                 observation_errors.push(format!("cannot observe requested PID {}: process absent, unreadable or changed during poll", pid));
             }
         }
-        let pid_meta = resolve_provider_meta(&monitored_roots, &snapshot);
-
         let mut seen_keys = preserve_unobservable_keys(active.keys(), &unobservable, &snapshot);
+        // A visible co-owner must not open a second episode for a socket whose
+        // previous primary owner is temporarily unobservable.
+        let preserved_sockets: HashSet<_> = seen_keys
+            .iter()
+            .map(|key| {
+                (
+                    key.inode,
+                    key.proto,
+                    key.local_ip,
+                    key.local_port,
+                    key.remote_ip,
+                    key.remote_port,
+                )
+            })
+            .collect();
         let mut table_failed = false;
         let entries = match entries {
             Ok(entries) => entries,
@@ -2542,6 +2585,15 @@ fn main() {
         first_poll = false;
         if table_failed {
             // Missing evidence cannot establish that an earlier socket closed.
+            if let Some(writer) = &sqlite_writer {
+                writer.publish_poll(
+                    &run_ctx.run_id,
+                    stats.active,
+                    false,
+                    poll_started,
+                    domain_label,
+                );
+            }
             break;
         }
         let now = SystemTime::now();
@@ -2550,6 +2602,16 @@ fn main() {
             let Some(kind) = socket_kind(proto, &entry, &args) else {
                 continue;
             };
+            if preserved_sockets.contains(&(
+                entry.inode,
+                proto,
+                entry.local_ip,
+                entry.local_port,
+                entry.remote_ip,
+                entry.remote_port,
+            )) {
+                continue;
+            }
 
             let owners = match inode_owners.get(&entry.inode) {
                 Some(owners) if !owners.is_empty() => owners,
@@ -2559,7 +2621,7 @@ fn main() {
             // Lowest PID is the deterministic primary owner of an inherited/shared fd.
             let identity = owners[0];
             let pid = identity.pid;
-            if !targets.contains(&pid) {
+            if !targets.contains(&pid) || unobservable.contains(&pid) {
                 continue;
             }
             let Some(meta) = pid_meta.get(&pid) else {
@@ -7203,13 +7265,89 @@ fn preserve_unobservable_keys<'a>(
 ) -> HashSet<ConnKey> {
     keys.filter(|key| {
         unobservable.contains(&key.process.pid)
-            && snapshot
-                .stat
-                .get(&key.process.pid)
-                .is_none_or(|stat| stat.identity == key.process)
+            && [Some(key.process), Some(key.root), key.provider_origin]
+                .into_iter()
+                .flatten()
+                .all(|identity| {
+                    snapshot
+                        .stat
+                        .get(&identity.pid)
+                        .is_none_or(|stat| stat.identity == identity)
+                })
     })
     .cloned()
     .collect()
+}
+
+/// Missing process evidence cannot establish that a held socket closed or that
+/// its provider changed. Include pattern-selected processes and the monitored
+/// ancestor path, which can extend above the nearest selected root.
+fn unobservable_processes(
+    identities: impl Iterator<Item = (ProcessIdentity, ProcessIdentity, Option<ProcessIdentity>)>,
+    snapshot: &ProcessSnapshot,
+    targets: &HashSet<u32>,
+    mut exists: impl FnMut(u32) -> bool,
+) -> Vec<(u32, String)> {
+    let mut errors = BTreeMap::new();
+    // A process may own thousands of sockets. Inspect its ancestry once for
+    // each distinct attribution, rather than once per connection.
+    for (process, root, provider_origin) in identities.collect::<HashSet<_>>() {
+        if [Some(process), Some(root), provider_origin]
+            .into_iter()
+            .flatten()
+            .any(|identity| {
+                snapshot
+                    .stat
+                    .get(&identity.pid)
+                    .is_some_and(|stat| stat.identity != identity)
+            })
+        {
+            // A new generation cannot retain an old process's attribution.
+            continue;
+        }
+        let mut current = process.pid;
+        let mut seen = HashSet::new();
+        let mut reached_root = false;
+        let mut reached_origin = provider_origin.is_none();
+        while current != 0 {
+            if !seen.insert(current) {
+                errors.entry(process.pid).or_insert_with(|| {
+                    format!(
+                        "cannot attribute tracked PID {}: cyclic process snapshot; preserving prior socket observations",
+                        process.pid
+                    )
+                });
+                break;
+            }
+            if snapshot.unreadable_arguments.contains(&current) {
+                errors.entry(process.pid).or_insert_with(|| {
+                    format!(
+                        "cannot attribute tracked PID {}: arguments of live PID {} are unreadable; preserving prior socket observations",
+                        process.pid, current
+                    )
+                });
+                break;
+            }
+            let Some(stat) = snapshot.stat.get(&current) else {
+                if exists(current) {
+                    errors.entry(process.pid).or_insert_with(|| {
+                        format!(
+                            "cannot observe tracked PID {}: live PID {} is missing from the process snapshot; preserving prior socket observations",
+                            process.pid, current
+                        )
+                    });
+                }
+                break;
+            };
+            reached_root |= stat.identity == root;
+            reached_origin |= Some(stat.identity) == provider_origin;
+            if reached_root && reached_origin && !targets.contains(&stat.ppid) {
+                break;
+            }
+            current = stat.ppid;
+        }
+    }
+    errors.into_iter().collect()
 }
 
 /// One poll's socket evidence for the target processes: which processes own each
@@ -7237,7 +7375,14 @@ fn scan_sockets(
 
 #[cfg(not(target_os = "macos"))]
 fn process_exists(pid: u32) -> bool {
-    Path::new(&format!("/proc/{}", pid)).exists()
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    // /proc can hide a live process with ENOENT. Signal 0 checks existence
+    // without delivering a signal; only ESRCH establishes that it exited.
+    // SAFETY: pid is a positive process ID and signal 0 changes no process state.
+    let status = unsafe { libc::kill(pid, 0) };
+    status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -7256,7 +7401,7 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
             continue;
         };
         if read_proc_stat(*pid).as_ref() != Some(stat) {
-            if Path::new(&format!("/proc/{}", pid)).exists() {
+            if process_exists(*pid) {
                 errors.push((*pid, format!("PID {} identity/topology changed or became unreadable before fd scan; poll snapshot rejected", pid)));
             }
             continue;
@@ -7278,7 +7423,9 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
                 continue;
             }
             (Ok(ours), Ok(theirs)) if *ours == theirs => {}
-            (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            (_, Err(error)) if error.kind() == io::ErrorKind::NotFound && !process_exists(*pid) => {
+                continue;
+            }
             (Ok(_), Ok(_)) => {
                 errors.push((*pid, format!("PID {} is in another network namespace; this /proc backend cannot observe its endpoints", pid)));
                 continue;
@@ -7299,7 +7446,9 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
         let fd_dir = format!("/proc/{}/fd", pid);
         let entries = match fs::read_dir(&fd_dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !process_exists(*pid) => {
+                continue;
+            }
             Err(error) => {
                 errors.push((*pid, format!("cannot inspect {}: {}", fd_dir, error)));
                 continue;
@@ -7328,7 +7477,7 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
             }
         }
         if read_proc_stat(*pid).as_ref() != Some(stat) {
-            if Path::new(&format!("/proc/{}", pid)).exists() {
+            if process_exists(*pid) {
                 errors.push((*pid, format!("PID {} identity/topology changed or became unreadable during fd scan; socket ownership rejected", pid)));
             }
             continue;
@@ -7354,8 +7503,13 @@ fn canonicalize_inode_owners(map: &mut HashMap<u64, Vec<ProcessIdentity>>) {
 #[cfg(not(target_os = "macos"))]
 fn collect_process_snapshot(matcher: &ProviderMatcher) -> ProcessSnapshot {
     let mut snapshot = ProcessSnapshot::default();
-    for pid in list_pids() {
-        snapshot_process(pid, matcher, &mut snapshot);
+    match list_pids(Path::new("/proc")) {
+        Ok(pids) => {
+            for pid in pids {
+                snapshot_process(pid, matcher, &mut snapshot);
+            }
+        }
+        Err(error) => snapshot.enumeration_error = Some(error),
     }
     snapshot
 }
@@ -7389,12 +7543,20 @@ fn snapshot_process(
     snapshot: &mut ProcessSnapshot,
 ) -> Option<u32> {
     let before = read_proc_stat(pid)?;
-    let argv = read_argv(pid).unwrap_or_default();
+    let argv = read_argv(pid);
     let after = read_proc_stat(pid)?;
     if before != after {
         return None;
     }
-    Some(record_process(after, argv, matcher, snapshot))
+    if argv.is_none() {
+        snapshot.unreadable_arguments.insert(pid);
+    }
+    Some(record_process(
+        after,
+        argv.unwrap_or_default(),
+        matcher,
+        snapshot,
+    ))
 }
 
 /// Adds a process whose identity did not change while its arguments were read;
@@ -7489,18 +7651,25 @@ fn parse_socket_inode(link: &str) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn list_pids() -> Vec<u32> {
+fn list_pids(proc_root: &Path) -> Result<Vec<u32>, String> {
     let mut pids = Vec::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if let Ok(pid) = name.parse::<u32>() {
-                    pids.push(pid);
-                }
+    let unavailable = |error| {
+        format!(
+            "cannot enumerate process table at {}: {}; process snapshot unavailable",
+            proc_root.display(),
+            error
+        )
+    };
+    let entries = fs::read_dir(proc_root).map_err(unavailable)?;
+    for entry in entries {
+        let entry = entry.map_err(unavailable)?;
+        if let Some(name) = entry.file_name().to_str() {
+            if let Ok(pid) = name.parse::<u32>() {
+                pids.push(pid);
             }
         }
     }
-    pids
+    Ok(pids)
 }
 
 fn decode_argv(data: &[u8]) -> Vec<String> {
@@ -7960,18 +8129,29 @@ mod darwin_backend {
     pub(super) fn collect_process_snapshot(matcher: &ProviderMatcher) -> ProcessSnapshot {
         let before = process_table();
         let mut reader = ArgumentReader::new();
-        let arguments: Vec<_> = before
-            .keys()
-            .map(|pid| (*pid, reader.read(*pid).unwrap_or_default()))
-            .collect();
+        let arguments: Vec<_> = before.keys().map(|pid| (*pid, reader.read(*pid))).collect();
         let after = process_table();
         let mut snapshot = ProcessSnapshot::default();
+        if before.is_empty() || after.is_empty() {
+            snapshot.enumeration_error = Some(
+                "cannot enumerate macOS process table; process snapshot unavailable".to_string(),
+            );
+            return snapshot;
+        }
         for (pid, argv) in arguments {
             if let Some(stat) = before
                 .get(&pid)
                 .filter(|stat| after.get(&pid) == Some(stat))
             {
-                record_process(stat.clone(), argv, matcher, &mut snapshot);
+                if argv.is_none() {
+                    snapshot.unreadable_arguments.insert(pid);
+                }
+                record_process(
+                    stat.clone(),
+                    argv.unwrap_or_default(),
+                    matcher,
+                    &mut snapshot,
+                );
             }
         }
         snapshot
@@ -12735,6 +12915,159 @@ mod tests {
             preserve_unobservable_keys(keys.iter(), &inaccessible, &ProcessSnapshot::default())
                 .contains(&key)
         );
+    }
+
+    #[test]
+    fn missing_live_pattern_target_preserves_sockets_but_exit_and_pid_reuse_do_not() {
+        let mut key = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
+        key.process = ProcessIdentity {
+            pid: 30,
+            start_time: 300,
+        };
+        key.root = ProcessIdentity {
+            pid: 10,
+            start_time: 100,
+        };
+        key.provider_origin = Some(key.root);
+        let keys = [key.clone()];
+        let identities = [(key.process, key.root, key.provider_origin); 2];
+        let targets = HashSet::new();
+        let missing_leaf = topology_fixture(&[(10, 0, 100, "claude"), (20, 10, 200, "helper")]);
+        let mut probes = 0;
+        let errors =
+            unobservable_processes(identities.into_iter(), &missing_leaf, &targets, |_| {
+                probes += 1;
+                true
+            });
+        assert_eq!(probes, 1, "shared attribution is checked once per poll");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, 30);
+        assert!(errors[0].1.contains("live PID 30"));
+        let unobservable = errors.iter().map(|(pid, _)| *pid).collect();
+        assert!(
+            preserve_unobservable_keys(keys.iter(), &unobservable, &missing_leaf).contains(&key)
+        );
+        assert!(
+            unobservable_processes(identities.into_iter(), &missing_leaf, &targets, |_| false)
+                .is_empty()
+        );
+
+        let missing_parent =
+            topology_fixture(&[(10, 0, 100, "claude"), (30, 20, 300, "socket-owner")]);
+        let errors =
+            unobservable_processes(identities.into_iter(), &missing_parent, &targets, |_| true);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].1.contains("live PID 20"));
+        let unobservable = errors.iter().map(|(pid, _)| *pid).collect();
+        assert!(
+            preserve_unobservable_keys(keys.iter(), &unobservable, &missing_parent).contains(&key)
+        );
+
+        for reused in [
+            topology_fixture(&[(30, 20, 301, "new-process")]),
+            topology_fixture(&[(10, 0, 101, "new-root"), (30, 20, 300, "owner")]),
+        ] {
+            assert!(
+                unobservable_processes(identities.into_iter(), &reused, &targets, |_| true)
+                    .is_empty()
+            );
+            assert!(
+                preserve_unobservable_keys(keys.iter(), &HashSet::from([30]), &reused).is_empty()
+            );
+        }
+
+        let mut healthy = topology_fixture(&[
+            (10, 0, 100, "claude"),
+            (20, 10, 200, "helper"),
+            (30, 20, 300, "socket-owner"),
+        ]);
+        assert!(
+            unobservable_processes(identities.into_iter(), &healthy, &targets, |_| true).is_empty()
+        );
+        healthy.unreadable_arguments.insert(10);
+        let errors = unobservable_processes(identities.into_iter(), &healthy, &targets, |_| true);
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]
+                .1
+                .contains("arguments of live PID 10 are unreadable")
+        );
+    }
+
+    #[test]
+    fn visibility_checks_include_monitored_provider_path_above_nearest_root() {
+        let mut snapshot = topology_fixture(&[
+            (10, 0, 100, "claude"),
+            (20, 10, 200, "bridge"),
+            (30, 20, 300, "nested-root"),
+            (40, 30, 400, "socket-owner"),
+            (99, 0, 990, "unrelated"),
+        ]);
+        let process = snapshot.stat[&40].identity;
+        let root = snapshot.stat[&30].identity;
+        let origin = snapshot.stat[&10].identity;
+        let targets = HashSet::from([10, 20, 30, 40]);
+        snapshot.unreadable_arguments.insert(20);
+        for provider_origin in [Some(origin), None] {
+            let errors = unobservable_processes(
+                [(process, root, provider_origin)].into_iter(),
+                &snapshot,
+                &targets,
+                |_| true,
+            );
+            assert_eq!(errors.len(), 1);
+            assert!(
+                errors[0]
+                    .1
+                    .contains("arguments of live PID 20 are unreadable")
+            );
+        }
+        snapshot.unreadable_arguments.clear();
+        snapshot.unreadable_arguments.insert(99);
+        assert!(
+            unobservable_processes(
+                [(process, root, Some(origin))].into_iter(),
+                &snapshot,
+                &targets,
+                |_| true,
+            )
+            .is_empty(),
+            "unrelated system processes cannot invalidate tracked attribution"
+        );
+
+        let mut key = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
+        key.process = process;
+        key.root = root;
+        key.provider_origin = Some(origin);
+        snapshot.stat.get_mut(&10).unwrap().identity.start_time += 1;
+        assert!(
+            preserve_unobservable_keys([key].iter(), &HashSet::from([40]), &snapshot).is_empty(),
+            "inaccessible descriptors cannot retain a reused provider identity"
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn process_enumeration_errors_are_not_empty_successful_snapshots() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let error = list_pids(&root.join("absent-proc")).unwrap_err();
+        assert!(error.contains("cannot enumerate process table"));
+        fs::write(root.join("not-a-directory"), "fixture").unwrap();
+        assert!(list_pids(&root.join("not-a-directory")).is_err());
+        fs::create_dir(root.join("123")).unwrap();
+        fs::create_dir(root.join("456")).unwrap();
+        fs::create_dir(root.join("self")).unwrap();
+        let mut pids = list_pids(&root).unwrap();
+        pids.sort_unstable();
+        assert_eq!(pids, [123, 456]);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn existence_probe_accepts_only_individual_positive_process_ids() {
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
     }
 
     use super::*;

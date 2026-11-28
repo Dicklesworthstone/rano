@@ -452,6 +452,151 @@ assert next(row['summary'] for row in map(json.loads,result.stdout.splitlines())
 print('  PASS absent target: visible structured error, unhealthy summary and nonzero exit',flush=True)
 PY
 
+e2e_section "Live socket preservation during process snapshot failures"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY'
+import json,os,pathlib,select,signal,sqlite3,subprocess,sys,tempfile,time
+binary=str(pathlib.Path(sys.argv[1]).resolve())
+root=pathlib.Path(tempfile.mkdtemp(prefix='snapshot-failures-',dir=sys.argv[2]))
+source=root/'proc_fault.c'
+source.write_text(r'''
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int (*next_open)(const char *, int, ...);
+static int (*next_open64)(const char *, int, ...);
+static DIR *(*next_opendir)(const char *);
+__attribute__((constructor)) static void initialize(void) {
+    next_open=dlsym(RTLD_NEXT,"open");
+    next_open64=dlsym(RTLD_NEXT,"open64");
+    next_opendir=dlsym(RTLD_NEXT,"opendir");
+}
+static int blocked(const char *path) {
+    const char *target=getenv("RANO_TEST_BLOCK_PATH");
+    const char *active=getenv("RANO_TEST_FAULT_ACTIVE");
+    const char *probe=getenv("RANO_TEST_FAULT_PROBE");
+    if (!target || !active || strcmp(path,target) || access(active,F_OK)) return 0;
+    if (probe) {
+        int fd=syscall(SYS_openat,AT_FDCWD,probe,O_WRONLY|O_CREAT|O_APPEND,0600);
+        if (fd>=0) { syscall(SYS_write,fd,"x",1); syscall(SYS_close,fd); }
+    }
+    errno=EACCES;
+    return 1;
+}
+int open(const char *path,int flags,...) {
+    va_list args; va_start(args,flags); mode_t mode=0;
+    if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) mode=va_arg(args,mode_t);
+    va_end(args);
+    return blocked(path) ? -1 : next_open(path,flags,mode);
+}
+int open64(const char *path,int flags,...) {
+    va_list args; va_start(args,flags); mode_t mode=0;
+    if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) mode=va_arg(args,mode_t);
+    va_end(args);
+    return blocked(path) ? -1 : next_open64(path,flags,mode);
+}
+DIR *opendir(const char *path) { return blocked(path) ? NULL : next_opendir(path); }
+''')
+library=root/'proc_fault.so'
+subprocess.run([os.environ.get('CC','cc'),'-shared','-fPIC','-O2','-Wall','-Wextra',str(source),'-ldl','-o',str(library)],check=True)
+holder_code='''import json,os,socket,sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());peer,_=server.accept();server.close()
+child=None
+if 'shared-stat' in sys.argv[-3]:
+    reader,writer=os.pipe();child=os.fork()
+    if child==0:
+        os.close(writer);os.read(reader,1);client.close();peer.close();os._exit(0)
+    os.close(reader)
+print(json.dumps({'pid':os.getpid()}),flush=True)
+sys.stdin.readline();client.close();peer.close()
+if child is not None:os.write(writer,b'x');os.close(writer);os.waitpid(child,0)
+print('closed',flush=True);sys.stdin.readline()
+'''
+def exercise(executable,kind,validate=True):
+    case=root/(('candidate-' if validate else 'baseline-')+kind);case.mkdir()
+    marker='rano-snapshot-'+case.name+'-'+str(os.getpid())
+    holder=subprocess.Popen([sys.executable,'-u','-c',holder_code,kind,marker,'claude'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    monitor=None
+    try:
+        assert select.select([holder.stdout],[],[],10)[0], 'socket holder failed to become ready'
+        ready=json.loads(holder.stdout.readline());database=case/'events.sqlite'
+        active=case/'fault-active';probe=case/'fault-probe'
+        field='stat' if kind=='shared-stat' else kind
+        blocked='/proc' if kind=='enumeration' else f"/proc/{ready['pid']}/{field}"
+        environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_BLOCK_PATH=blocked,
+                         RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe))
+        with open(case/'stdout.jsonl','w') as output,open(case/'stderr','w') as errors:
+            monitor=subprocess.Popen([executable,'--no-config','--pattern',marker,'--no-descendants',
+                '--no-dns','--no-udp','--no-banner','--json','--interval-ms','25',
+                '--db-flush-ms','10','--db-batch-size','1','--sqlite',str(database)],
+                env=environment,stdout=output,stderr=errors)
+        def events():
+            with sqlite3.connect(database,timeout=1) as connection:
+                return list(connection.execute('SELECT event,provider FROM events ORDER BY id'))
+        def poll():
+            with sqlite3.connect(database,timeout=1) as connection:
+                return connection.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+        def wait_until(predicate,description,seconds=10):
+            deadline=time.monotonic()+seconds
+            while time.monotonic()<deadline:
+                try:
+                    if predicate():return
+                except sqlite3.OperationalError:pass
+                time.sleep(.025)
+            raise AssertionError(description+'; stderr='+ (case/'stderr').read_text())
+        wait_until(lambda: events()==[('connect','anthropic')]*2 and poll()[1:]==(2,1),
+                   'two healthy real endpoints were not captured')
+        active.write_text('deny only the selected process lookup')
+        required_probes=1 if kind=='enumeration' else 4
+        wait_until(lambda: probe.exists() and probe.stat().st_size>=required_probes,
+                   'independent libc fault did not reach the observer')
+        if not validate:
+            wait_until(lambda: len(events())>2,'baseline did not exhibit the expected false close/reclassification')
+            return events()
+        if kind=='enumeration':
+            wait_until(lambda: monitor.poll() is not None,'global process enumeration failure silently continued')
+            assert events()==[('connect','anthropic')]*2, 'enumeration failure fabricated socket closes'
+            assert poll()[1:]==(2,0), 'fatal incomplete snapshot was not published as unhealthy'
+        else:
+            wait_until(lambda: poll()[2]==0,'partial process snapshot was reported healthy')
+            assert events()==[('connect','anthropic')]*2, 'unreadable live process fabricated closes or provider changes'
+            fault_poll=poll()[0]
+            active.rename(case/'fault-disabled')
+            wait_until(lambda: poll()[0]!=fault_poll,'process snapshot did not resume after recovery')
+            assert events()==[('connect','anthropic')]*2, 'snapshot recovery duplicated a held socket'
+            holder.stdin.write('close\n');holder.stdin.flush()
+            assert select.select([holder.stdout],[],[],10)[0] and holder.stdout.readline().strip()=='closed', 'holder did not close sockets'
+            wait_until(lambda: events()==[('connect','anthropic')]*2+[('close','anthropic')]*2,
+                       'genuine socket closes were not observed after recovery')
+            monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+        assert monitor.returncode!=0,'incomplete observation session exited successfully'
+        objects=[json.loads(line) for line in (case/'stdout.jsonl').read_text().splitlines()]
+        summary=next(row['summary'] for row in objects if 'summary' in row)
+        expected_closes=0 if kind=='enumeration' else 2
+        assert summary['connects']==2 and summary['closes']==expected_closes and summary['observation_errors']>0, 'summary concealed snapshot loss or invented traffic'
+        print(f'  PASS {kind}: held endpoints preserved, visible health failure, genuine closes retained',flush=True)
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=10)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        if holder.poll() is None:holder.terminate();holder.wait(timeout=5)
+for kind in ('stat','cmdline','enumeration','shared-stat'):exercise(binary,kind)
+baseline=os.environ.get('RANO_SNAPSHOT_BASELINE')
+if baseline:
+    rows=exercise(str(pathlib.Path(baseline).resolve()),'stat',False)
+    assert any(event=='close' for event,_ in rows), 'baseline did not produce the discriminating false close'
+    print('  PASS negative control: baseline fabricated closes for the same held sockets',flush=True)
+print('  Snapshot-failure evidence retained at '+str(root),flush=True)
+PY
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E process ancestry tests passed"
