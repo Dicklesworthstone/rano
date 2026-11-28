@@ -30,7 +30,18 @@ const TLS_SNI_PORT: u16 = 443;
 const MAX_DNS_PTR_DEPTH: usize = 6;
 // Each `vlan` changes subsequent BPF decoding offsets. Nest the branches so
 // untagged, one-tag and two-tag packets each use the matching transport offsets.
-const CAPTURE_FILTER: &str = "(udp port 53 or tcp port 53 or tcp port 443) or (vlan and ((udp port 53 or tcp port 53 or tcp port 443) or (vlan and (udp port 53 or tcp port 53 or tcp port 443))))";
+// libpcap's IPv6 `port` primitive does not traverse extension headers. Admit
+// packets starting a supported extension at each VLAN depth; the bounded IPv6
+// parser still rejects incomplete fragments and enforces DNS/TLS ports before
+// extracting evidence. Ordinary unrelated TCP/UDP remains kernel-filtered.
+const CAPTURE_FILTER: &str = concat!(
+    "(udp port 53 or tcp port 53 or tcp port 443 or ",
+    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))) ",
+    "or (vlan and ((udp port 53 or tcp port 53 or tcp port 443 or ",
+    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))) ",
+    "or (vlan and (udp port 53 or tcp port 53 or tcp port 443 or ",
+    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))))))"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainSource {
@@ -1084,6 +1095,11 @@ fn parse_ipv6_packet(data: &[u8], offset: usize) -> Option<TransportPacket<'_>> 
                 // Payload Len is in 4-byte units, minus 2
                 let payload_len = data[current_offset + 1];
                 let len_bytes = (payload_len as usize + 2) * 4;
+                // AH has 12 bytes of fixed fields, and RFC 4302 requires its
+                // complete IPv6 length (including ICV padding) to align to 8.
+                if len_bytes < 12 || !len_bytes.is_multiple_of(8) {
+                    return None;
+                }
                 current_offset += len_bytes;
                 if current_offset > data.len() {
                     return None;
@@ -1388,11 +1404,11 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     if payload.len() < 5 {
         return None;
     }
-    if payload[0] != 0x16 {
+    if payload[0] != 0x16 || payload[1] != 3 || !(1..=3).contains(&payload[2]) {
         return None;
     }
     let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    if record_len < 4 || payload.len() < 5 + record_len {
+    if !(4..=16_384).contains(&record_len) || payload.len() < 5 + record_len {
         return None;
     }
     if payload.len() < 9 {
@@ -1412,6 +1428,9 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     if payload.len() < pos + 2 + 32 {
         return None;
     }
+    if payload[pos] != 3 || !(1..=3).contains(&payload[pos + 1]) {
+        return None;
+    }
     pos += 2 + 32;
 
     if payload.len() <= pos {
@@ -1419,7 +1438,7 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     }
     let session_len = payload[pos] as usize;
     pos += 1;
-    if payload.len() < pos + session_len {
+    if session_len > 32 || payload.len() < pos + session_len {
         return None;
     }
     pos += session_len;
@@ -1429,7 +1448,7 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     }
     let cipher_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
     pos += 2;
-    if payload.len() < pos + cipher_len {
+    if cipher_len < 2 || !cipher_len.is_multiple_of(2) || payload.len() < pos + cipher_len {
         return None;
     }
     pos += cipher_len;
@@ -1439,7 +1458,10 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     }
     let comp_len = payload[pos] as usize;
     pos += 1;
-    if payload.len() < pos + comp_len {
+    if comp_len == 0 || payload.len() < pos + comp_len {
+        return None;
+    }
+    if !payload[pos..pos + comp_len].contains(&0) {
         return None;
     }
     pos += comp_len;
@@ -1449,11 +1471,15 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     }
     let ext_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
     pos += 2;
-    if payload.len() < pos + ext_len {
+    if payload.len() != pos + ext_len {
         return None;
     }
     let end = pos + ext_len;
-    while pos + 4 <= end {
+    let mut hostname = None;
+    while pos < end {
+        if pos + 4 > end {
+            return None;
+        }
         let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
         let len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
         pos += 4;
@@ -1461,38 +1487,29 @@ fn parse_tls_sni(payload: &[u8]) -> Option<String> {
             return None;
         }
         if ext_type == 0x0000 {
-            if len < 2 {
+            if hostname.is_some() || len < 5 {
                 return None;
             }
             let list_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-            pos += 2;
-            if list_len + 2 != len || pos + list_len > end {
+            let name_type = payload[pos + 2];
+            let name_len = u16::from_be_bytes([payload[pos + 3], payload[pos + 4]]) as usize;
+            // Only host_name has a defined ServerName encoding. Require one
+            // complete entry, rather than choosing the first of duplicate or
+            // conflicting names or guessing the layout of unknown name types.
+            if list_len + 2 != len || name_type != 0 || name_len + 3 != list_len {
                 return None;
             }
-            let list_end = pos + list_len;
-            while pos + 3 <= list_end {
-                let name_type = payload[pos];
-                pos += 1;
-                let name_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-                pos += 2;
-                if pos + name_len > list_end {
-                    return None;
-                }
-                if name_type == 0 {
-                    let name_bytes = &payload[pos..pos + name_len];
-                    if let Ok(hostname) = std::str::from_utf8(name_bytes) {
-                        if valid_hostname(hostname) {
-                            return Some(hostname.to_string());
-                        }
-                    }
-                }
-                pos += name_len;
+            let name = std::str::from_utf8(&payload[pos + 5..pos + len]).ok()?;
+            if !valid_hostname(name) {
+                return None;
             }
-            return None;
+            hostname = Some(name.to_string());
         }
         pos += len;
     }
-    None
+    // A good-looking early SNI is not evidence if later extension framing is
+    // malformed. Publish only after validating the entire ClientHello body.
+    hostname
 }
 
 #[cfg(test)]
@@ -2566,6 +2583,115 @@ mod tests {
         assert!(result.is_none());
     }
 
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_sni_rejects_duplicate_names_and_extensions() {
+        let first = build_tls_client_hello("first.test")[52..].to_vec();
+        let second = build_tls_client_hello("second.test")[52..].to_vec();
+        for duplicate in [&first, &second] {
+            let mut extensions = first.clone();
+            extensions.extend_from_slice(duplicate);
+            assert!(parse_tls_sni(&client_hello_with_extensions(&extensions)).is_none());
+
+            let mut repeated_name = first.clone();
+            repeated_name.extend_from_slice(&duplicate[6..]);
+            let extension_len = (repeated_name.len() - 4) as u16;
+            let list_len = (repeated_name.len() - 6) as u16;
+            repeated_name[2..4].copy_from_slice(&extension_len.to_be_bytes());
+            repeated_name[4..6].copy_from_slice(&list_len.to_be_bytes());
+            assert!(parse_tls_sni(&client_hello_with_extensions(&repeated_name)).is_none());
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_sni_validates_every_extension_and_name_list_byte_before_accepting() {
+        let sni = build_tls_client_hello("complete.test")[52..].to_vec();
+        // A well-framed unknown extension may appear before or after SNI.
+        let opaque_extension = [0x12, 0x34, 0, 2, 0xaa, 0xbb];
+        for extensions in [
+            [&opaque_extension[..], &sni].concat(),
+            [&sni[..], &opaque_extension].concat(),
+        ] {
+            assert_eq!(
+                parse_tls_sni(&client_hello_with_extensions(&extensions)).as_deref(),
+                Some("complete.test")
+            );
+        }
+        for tail in [vec![0], vec![0, 1, 0], vec![0, 1, 0, 3, 42]] {
+            let mut extensions = sni.clone();
+            extensions.extend_from_slice(&tail);
+            assert!(parse_tls_sni(&client_hello_with_extensions(&extensions)).is_none());
+
+            let mut malformed_list = sni.clone();
+            malformed_list.extend_from_slice(&tail);
+            let extension_len = (malformed_list.len() - 4) as u16;
+            let list_len = (malformed_list.len() - 6) as u16;
+            malformed_list[2..4].copy_from_slice(&extension_len.to_be_bytes());
+            malformed_list[4..6].copy_from_slice(&list_len.to_be_bytes());
+            assert!(parse_tls_sni(&client_hello_with_extensions(&malformed_list)).is_none());
+        }
+
+        let mut trailing = client_hello_with_extensions(&sni);
+        trailing.push(0);
+        fix_test_client_hello_lengths(&mut trailing);
+        assert!(parse_tls_sni(&trailing).is_none());
+
+        let mut unsupported_type = sni;
+        unsupported_type[6] = 1;
+        assert!(parse_tls_sni(&client_hello_with_extensions(&unsupported_type)).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_sni_rejects_invalid_client_hello_vectors_and_versions() {
+        let valid = build_tls_client_hello("framing.test");
+        let mut invalid = Vec::new();
+        for (start, end, replacement) in [
+            (43, 44, [vec![33], vec![0; 33]].concat()),
+            (44, 48, vec![0, 0]),
+            (44, 48, vec![0, 1, 0]),
+            (48, 50, vec![0]),
+            (48, 50, vec![1, 1]),
+        ] {
+            let mut hello = valid.clone();
+            hello.splice(start..end, replacement);
+            fix_test_client_hello_lengths(&mut hello);
+            invalid.push(hello);
+        }
+        for (offset, version) in [(1, [1, 3]), (1, [3, 4]), (9, [0, 0]), (9, [3, 4])] {
+            let mut hello = valid.clone();
+            hello[offset..offset + 2].copy_from_slice(&version);
+            invalid.push(hello);
+        }
+        for hello in invalid {
+            assert!(parse_tls_sni(&hello).is_none());
+        }
+
+        // Another complete TLS record in the same TCP segment does not belong
+        // to the ClientHello and must not invalidate its otherwise valid SNI.
+        let mut coalesced = valid;
+        coalesced.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+        assert_eq!(parse_tls_sni(&coalesced).as_deref(), Some("framing.test"));
+    }
+
+    #[cfg(feature = "pcap")]
+    fn client_hello_with_extensions(extensions: &[u8]) -> Vec<u8> {
+        let mut hello = build_tls_client_hello_no_sni();
+        hello[50..52].copy_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello.extend_from_slice(extensions);
+        fix_test_client_hello_lengths(&mut hello);
+        hello
+    }
+
+    #[cfg(feature = "pcap")]
+    fn fix_test_client_hello_lengths(hello: &mut [u8]) {
+        let record_len = (hello.len() - 5) as u16;
+        let handshake_len = (hello.len() - 9) as u32;
+        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
+        hello[6..9].copy_from_slice(&handshake_len.to_be_bytes()[1..]);
+    }
+
     // ============================================================
     // Transport packet parsing tests (requires pcap feature)
     // ============================================================
@@ -2897,6 +3023,132 @@ mod tests {
         let tp = result.unwrap();
         assert!(matches!(tp.proto, TransportProto::Udp));
         assert_eq!(tp.dst_port, 53);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn capture_filter_admits_supported_ipv6_extension_chains_at_each_vlan_depth() {
+        let capture = pcap::Capture::dead(pcap::Linktype::ETHERNET).unwrap();
+        let filter = capture.compile(CAPTURE_FILTER, true).unwrap();
+        for headers in [
+            vec![],
+            vec![0],
+            vec![43],
+            vec![44],
+            vec![51],
+            vec![60],
+            vec![0, 43, 60],
+            vec![0, 44],
+            vec![0, 51, 60],
+        ] {
+            for (proto, transport) in [
+                (17, build_test_udp_packet_ipv4()[34..].to_vec()),
+                (6, build_test_tcp_packet_ipv4()[34..].to_vec()),
+            ] {
+                let packet = build_ipv6_transport_packet(&headers, proto, &transport);
+                for tags in [vec![], vec![0x8100u16], vec![0x88a8, 0x8100]] {
+                    let mut tagged = packet[..12].to_vec();
+                    for tag in &tags {
+                        tagged.extend_from_slice(&tag.to_be_bytes());
+                        tagged.extend_from_slice(&100u16.to_be_bytes());
+                    }
+                    tagged.extend_from_slice(&packet[12..]);
+                    assert!(
+                        filter.filter(&tagged),
+                        "libpcap filtered supported IPv6 headers {headers:?}, protocol {proto}, tags {tags:?} before parsing"
+                    );
+                    let parsed = parse_transport_packet(&tagged).unwrap();
+                    assert_eq!(parsed.dst_port, if proto == 6 { 443 } else { 53 });
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn ipv6_filter_admission_does_not_turn_other_ports_or_fragments_into_evidence() {
+        let capture = pcap::Capture::dead(pcap::Linktype::ETHERNET).unwrap();
+        let filter = capture.compile(CAPTURE_FILTER, true).unwrap();
+        let dns = build_test_stacked_vlan_packet(&[]);
+        let mut other_port = dns[34..].to_vec();
+        other_port[..2].copy_from_slice(&40000u16.to_be_bytes());
+        other_port[2..4].copy_from_slice(&40001u16.to_be_bytes());
+        assert!(!filter.filter(&build_ipv6_transport_packet(&[], 17, &other_port)));
+
+        // Variable extension offsets require a wider BPF admission path, but
+        // transport selection still happens before any hostname is extracted.
+        let extended = build_ipv6_transport_packet(&[0, 60], 17, &other_port);
+        assert!(filter.filter(&extended));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let counters = CaptureCounters::default();
+        handle_transport_packet(
+            parse_transport_packet(&extended).unwrap(),
+            SystemTime::now(),
+            &sender,
+            &AtomicBool::new(false),
+            &counters,
+        );
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(counters.snapshot().mappings, 0);
+
+        let mut fragmented = build_ipv6_transport_packet(&[44], 17, &dns[34..]);
+        for field in [1u16, 8, 9] {
+            fragmented[56..58].copy_from_slice(&field.to_be_bytes());
+            assert!(filter.filter(&fragmented));
+            assert!(parse_transport_packet(&fragmented).is_none());
+        }
+        let excessive = build_ipv6_transport_packet(&[60; 11], 17, &dns[34..]);
+        assert!(filter.filter(&excessive));
+        assert!(parse_transport_packet(&excessive).is_none());
+        let unsupported = build_ipv6_transport_packet(&[], 50, &other_port);
+        assert!(!filter.filter(&unsupported));
+        assert!(parse_transport_packet(&unsupported).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    fn build_ipv6_transport_packet(headers: &[u8], proto: u8, transport: &[u8]) -> Vec<u8> {
+        let mut payload = transport.to_vec();
+        let mut next_header = proto;
+        for header in headers.iter().rev() {
+            let mut extension = vec![next_header, if *header == 51 { 4 } else { 0 }];
+            extension.resize(if *header == 51 { 24 } else { 8 }, 0);
+            extension.extend_from_slice(&payload);
+            payload = extension;
+            next_header = *header;
+        }
+        let mut packet = vec![0; 14 + 40];
+        packet[12..14].copy_from_slice(&[0x86, 0xdd]);
+        packet[14] = 0x60;
+        packet[18..20].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet[20] = next_header;
+        packet[21] = 64;
+        packet[22..38].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        packet[38..54].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        packet.extend_from_slice(&payload);
+        packet
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn ipv6_authentication_headers_require_fixed_fields_and_eight_byte_alignment() {
+        let transport = build_test_udp_packet_ipv4()[34..].to_vec();
+        let valid = build_ipv6_transport_packet(&[51], 17, &transport);
+        assert_eq!(parse_transport_packet(&valid).unwrap().dst_port, 53);
+        let capture = pcap::Capture::dead(pcap::Linktype::ETHERNET).unwrap();
+        let filter = capture.compile(CAPTURE_FILTER, true).unwrap();
+        for size in [8usize, 12, 20] {
+            let mut packet = valid[..54].to_vec();
+            let mut header = vec![17, (size / 4 - 2) as u8];
+            header.resize(size, 0);
+            packet.extend_from_slice(&header);
+            packet.extend_from_slice(&transport);
+            packet[18..20].copy_from_slice(&((size + transport.len()) as u16).to_be_bytes());
+            assert!(filter.filter(&packet));
+            assert!(
+                parse_transport_packet(&packet).is_none(),
+                "accepted invalid IPv6 AH length {size}"
+            );
+        }
     }
 
     #[cfg(feature = "pcap")]

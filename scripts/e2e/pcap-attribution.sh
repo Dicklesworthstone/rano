@@ -15,7 +15,7 @@ fi
 
 e2e_section "Actual libpcap replay, loss, frame and fallback checks"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "pcap attribution/health proof failed"
-import json,os,pathlib,select,signal,socket,sqlite3,struct,subprocess,sys,tempfile,time
+import json,os,pathlib,select,signal,socket,sqlite3,ssl,struct,subprocess,sys,tempfile,time
 binary=str(pathlib.Path(sys.argv[1]).resolve());root=pathlib.Path(tempfile.mkdtemp(prefix='pcap-attribution-',dir=sys.argv[2]))
 print(f'retained fixtures={root}',flush=True)
 holder_code=r'''
@@ -43,6 +43,36 @@ def dns_answer_packet(question,records):
     for owner,kind,ttl,data in records:
         dns+=dns_name(owner)+struct.pack('!HHIH',kind,1,ttl,len(data))+data
     return dns_frame(dns)
+def ipv6_frame(transport,protocol,headers=(),tags=()):
+    for kind in reversed(headers):
+        size=24 if kind==51 else 8
+        transport=bytes([protocol,4 if kind==51 else 0])+bytes(size-2)+transport
+        protocol=kind
+    ip=struct.pack('!IHBB16s16s',6<<28,len(transport),protocol,64,socket.inet_pton(socket.AF_INET6,'::1'),socket.inet_pton(socket.AF_INET6,'::1'))
+    ethernet=bytes(12)+b''.join(struct.pack('!HH',tag,100) for tag in tags)+bytes.fromhex('86dd')
+    return ethernet+ip+transport
+def tls_frame(payload,ipv6=False,headers=()):
+    tcp=struct.pack('!HHIIBBHHH',40001,443,1,0,0x50,0x18,65535,0,0)+payload
+    if ipv6:return ipv6_frame(tcp,6,headers)
+    ip=struct.pack('!BBHHHBBH4s4s',0x45,0,20+len(tcp),1,0x4000,64,6,0,socket.inet_aton('127.0.0.1'),socket.inet_aton('127.0.0.1'))
+    return bytes.fromhex('00112233445566778899aabb0800')+ip+tcp
+def standard_client_hello(name):
+    output=ssl.MemoryBIO();session=ssl.create_default_context().wrap_bio(ssl.MemoryBIO(),output,server_hostname=name)
+    try:session.do_handshake()
+    except ssl.SSLWantReadError:pass
+    return output.read()
+def client_hello_extensions(hello):
+    body=hello[9:9+int.from_bytes(hello[6:9],'big')]
+    pos=34;pos+=1+body[pos]
+    pos+=2+int.from_bytes(body[pos:pos+2],'big')
+    pos+=1+body[pos]
+    length=int.from_bytes(body[pos:pos+2],'big');start=pos+2
+    assert start+length==len(body),'standard TLS fixture has unexpected extension framing'
+    return body[:pos],body[start:]
+def replace_client_hello_extensions(hello,extensions,tail=b''):
+    prefix,_=client_hello_extensions(hello)
+    body=prefix+struct.pack('!H',len(extensions))+extensions+tail
+    return hello[:3]+struct.pack('!H',len(body)+4)+b'\x01'+len(body).to_bytes(3,'big')+body
 def capture(name,packets,link=1,tail=b'',age=0):
     path=root/name
     with path.open('wb') as output:
@@ -52,10 +82,10 @@ def capture(name,packets,link=1,tail=b'',age=0):
             output.write(struct.pack('<IIII',seconds,micros,len(packet),len(packet)));output.write(packet)
         output.write(tail)
     return path
-def run(label,arguments,fixture=None,success=True,live_target=True,ptr=False):
+def run(label,arguments,fixture=None,success=True,live_target=True,ptr=False,executable=binary):
     env=dict(os.environ);env.pop('RANO_PCAP_FILE',None)
     if fixture is not None:env['RANO_PCAP_FILE']=str(fixture)
-    args=[binary,'--no-config','--no-descendants','--json','--no-banner','--stats-interval-ms','0','--pcap',*arguments]
+    args=[executable,'--no-config','--no-descendants','--json','--no-banner','--stats-interval-ms','0','--pcap',*arguments]
     if ptr:args+=['--interval-ms','50']
     else:args.append('--once')
     if not ptr:args.append('--no-dns')
@@ -129,6 +159,80 @@ try:
         connects=[row for row in records if row.get('event')=='connect']
         assert summary['pcap']['mappings']==summary['pcap']['drained']==1 and len(connects)==2 and all(row['domain']=='fixture.test' and row['domain_source']=='dns' for row in connects),f'supported VLAN tags {tags} were filtered out before parsing'
     print('PASS actual libpcap filter admits supported single/stacked802.1Q/802.1ad/9100 VLAN DNS frames',flush=True)
+
+    extension_fixture=None
+    for index,(headers,tags) in enumerate([
+        ((),()),((0,),()),((43,),()),((44,),()),((51,),()),((60,),()),
+        ((0,43,60),(0x8100,)),((0,51,60),(0x88a8,0x8100)),
+    ]):
+        fixture=capture(f'ipv6-extensions-{index}.pcap',[ipv6_frame(dns_packet()[34:],17,headers,tags)])
+        _,records,summary=run(f'ipv6-extensions-{index}',['--no-sqlite'],fixture)
+        connects=[row for row in records if row.get('event')=='connect']
+        health=summary['pcap']
+        assert health['packets']==health['mappings']==health['delivered']==health['drained']==1 and not health['unhealthy'],f'IPv6 chain {headers}, tags {tags} never reached the DNS parser'
+        assert len(connects)==2 and all(row['domain']=='fixture.test' and row['domain_source']=='dns' for row in connects),'IPv6-transport DNS did not attribute both real held socket endpoints'
+        if headers==(0,):extension_fixture=fixture
+    dns=dns_packet()[42:]
+    tcp_dns=struct.pack('!HHIIBBHHH',53,53000,1,0,0x50,0x18,65535,0,0)+struct.pack('!H',len(dns))+dns
+    _,records,summary=run('ipv6-tcp-dns',['--no-sqlite'],capture('ipv6-tcp-dns.pcap',[ipv6_frame(tcp_dns,6,(0,60))]))
+    assert summary['pcap']['mappings']==1 and len([row for row in records if row.get('event')=='connect' and row['domain']=='fixture.test'])==2,'extended-header TCP DNS was filtered or lost'
+    print('PASS real libpcap IPv6 UDP/TCP DNS through supported extension headers, chained headers and VLANs attributes both held endpoints',flush=True)
+
+    other_port=struct.pack('!HH',40000,40001)+dns_packet()[38:]
+    fragment=bytearray(ipv6_frame(dns_packet()[34:],17,(44,)));fragment[56:58]=struct.pack('!H',1)
+    def malformed_ah(size):
+        return ipv6_frame(bytes([17,size//4-2])+bytes(size-2)+dns_packet()[34:],51)
+    for label,packet,expected_packets in [
+        ('ipv6-other-port',ipv6_frame(other_port,17),0),
+        ('ipv6-extended-other-port',ipv6_frame(other_port,17,(0,60)),1),
+        ('ipv6-partial-fragment',bytes(fragment),1),
+        ('ipv6-deep-extensions',ipv6_frame(dns_packet()[34:],17,(60,)*11),1),
+        ('ipv6-truncated',ipv6_frame(dns_packet()[34:],17,(0,))[:-1],1),
+        ('ipv6-unsupported-header',ipv6_frame(dns_packet()[34:],50),0),
+        ('ipv6-ah-missing-fixed-fields',malformed_ah(8),1),
+        ('ipv6-ah-unaligned',malformed_ah(12),1),
+    ]:
+        _,records,summary=run(label,['--no-sqlite'],capture(f'{label}.pcap',[packet]))
+        assert summary['pcap']['packets']==expected_packets and summary['pcap']['mappings']==0,f'{label} bypassed capture/parser scope'
+        connects=[row for row in records if row.get('event')=='connect']
+        assert len(connects)==2 and all(row['domain']=='unknown' for row in connects),f'{label} invented hostname evidence'
+    print('PASS IPv6 wider admission cannot turn unrelated ports, partial/truncated frames, excessive chains or unsupported headers into hostname evidence',flush=True)
+
+    hello=standard_client_hello('complete.audit.test');_,extensions=client_hello_extensions(hello)
+    pos=0;sni=None
+    while pos<len(extensions):
+        kind,length=struct.unpack_from('!HH',extensions,pos)
+        if kind==0:sni=extensions[pos:pos+4+length]
+        pos+=4+length
+    assert sni is not None,'standard TLS fixture did not contain SNI'
+    duplicate_name=sni[6:]+sni[6:]
+    duplicate_list=struct.pack('!HHH',0,2+len(duplicate_name),len(duplicate_name))+duplicate_name
+    malformed_hellos={
+        'duplicate-sni-extension':replace_client_hello_extensions(hello,extensions+sni),
+        'duplicate-sni-name':replace_client_hello_extensions(hello,duplicate_list),
+        'truncated-later-extension':replace_client_hello_extensions(hello,extensions+b'\x00\x10\x00'),
+        'trailing-handshake-byte':replace_client_hello_extensions(hello,extensions,b'\x00'),
+    }
+    for label,packet in [('valid-standard-tls',tls_frame(hello)),('ipv6-extended-standard-tls',tls_frame(hello,True,(0,60)))]:
+        _,_,summary=run(label,['--no-sqlite'],capture(f'{label}.pcap',[packet]))
+        assert summary['pcap']['mappings']==summary['pcap']['drained']==1,'standard TLS ClientHello was not parsed into one flow mapping'
+    malformed_fixture=None
+    for label,malformed in malformed_hellos.items():
+        fixture=capture(f'{label}.pcap',[tls_frame(malformed)])
+        _,_,summary=run(label,['--no-sqlite'],fixture)
+        assert summary['pcap']['packets']==1 and summary['pcap']['mappings']==0,f'{label} supplied a misleading SNI mapping'
+        if label=='duplicate-sni-extension':malformed_fixture=fixture
+    print('PASS independently generated standard TLS ClientHello maps through IPv4/extended IPv6; duplicate SNI/names and malformed trailing framing produce no mappings',flush=True)
+
+    capture_baseline=os.environ.get('RANO_PCAP_CAPTURE_BASELINE')
+    if capture_baseline:
+        _,old_records,old_summary=run('baseline-ipv6-extension',['--no-sqlite'],extension_fixture,executable=capture_baseline)
+        assert old_summary['pcap']['packets']==old_summary['pcap']['mappings']==0,'declared baseline did not reproduce IPv6 filter loss'
+        old_connects=[row for row in old_records if row.get('event')=='connect']
+        assert len(old_connects)==2 and all(row['domain']=='unknown' for row in old_connects),'baseline negative lacked actual socket observations'
+        _,_,old_summary=run('baseline-malformed-tls',['--no-sqlite'],malformed_fixture,executable=capture_baseline)
+        assert old_summary['pcap']['packets']==old_summary['pcap']['mappings']==1,'declared baseline did not reproduce malformed SNI acceptance'
+        print('PASS same-fixture compiled baseline loses extended-header DNS and accepts malformed duplicate SNI; candidate reverses both outcomes',flush=True)
 
     ambiguous=capture('ambiguous-dns.pcap',[dns_packet('a.fixture.test'),dns_packet('b.fixture.test')])
     _,records,_=run('ambiguous-dns',['--no-sqlite'],ambiguous)

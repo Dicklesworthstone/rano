@@ -16,6 +16,14 @@
 > establish a hostname. SNI lookup and socket retirement apply only to TCP;
 > connected UDP uses DNS/PTR evidence without reading or changing TCP flow state.
 
+> **Capture completeness refinement (2026-11-28):** IPv6 packets starting a
+> supported extension header are admitted at all supported VLAN depths, then
+> checked by the bounded transport parser. Plain libpcap port filters otherwise
+> discard these packets before parsing. A hostname is accepted from TLS only
+> after the entire ClientHello extension block is checked; duplicate SNI
+> extensions/names, malformed trailing data and invalid vector framing do not
+> create flow evidence.
+
 # Pcap Domain Attribution Design
 
 Status: implemented capture contract with historical design sketches for bead rust_agent_network_observer-35w.1.1. Per-flow correlation and capture-health repairs are tracked by reality-check tasks .9/.10; independent verification remains open. Code blocks below illustrate the design and are not substitute source definitions.
@@ -202,6 +210,15 @@ TLS ClientHello (first packet of TLS handshake):
 5. Insert by complete local/remote tuple and capture time. Older reordered
    messages cannot replace newer evidence; equal-time conflicts stay ambiguous.
 
+The extractor checks TLS record/legacy ClientHello versions, plaintext record
+size, session-ID/cipher/compression vectors, and exact extension/name-list
+boundaries. It requires a single supported `host_name` and rejects repeated SNI
+extensions, including identical duplicates. Unknown well-framed extensions may
+appear before or after SNI, and later TLS records in the same TCP segment do not
+invalidate the first complete ClientHello. This validates the extraction
+boundary; it does not authenticate the peer or establish that a TLS handshake
+succeeded. Unknown server-name types and segmented ClientHellos remain unresolved.
+
 ### Minimal Parsing Approach
 
 ```rust
@@ -347,6 +364,15 @@ extraction requires a complete visible ClientHello transport payload.
 
 1. **BPF filter**: DNS/TLS transport filters have separate untagged, one-VLAN
    and two-VLAN branches; a port-only filter would hide supported tagged frames.
+   IPv6 packets beginning with Hop-by-Hop, Routing, Fragment, Authentication or
+   Destination Options are also admitted at each depth because libpcap's `port`
+   primitive does not traverse extension headers. The parser retains its
+   bounded header traversal, complete/atomic-fragment checks, and DNS/TLS port
+   selection. IPv6 Authentication Headers must include their fixed fields and
+   have the eight-byte alignment required by RFC 4302. This admits some
+   unrelated extension-bearing traffic to the
+   parser; it does not broaden which ports can supply hostname evidence. Plain
+   unrelated TCP/UDP and unsupported top-level IPv6 headers remain filtered.
 2. **Minimal parsing**: Extract hostname, full tuple, capture time and DNS TTL
 3. **Bounded cache**: Prevent unbounded memory growth
 4. **Lazy eviction**: Amortize cleanup cost
