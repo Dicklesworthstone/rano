@@ -2597,6 +2597,7 @@ fn main() {
             active_processes.chain(selected_processes),
             &snapshot,
             &targets,
+            (!args.exclude_patterns.is_empty()).then_some(&excluded),
             process_exists,
         ) {
             unobservable.insert(pid);
@@ -2636,20 +2637,18 @@ fn main() {
                 Vec::new()
             }
         };
-        for error in observation_errors {
-            stats.observation_errors += 1;
-            if reported_observation_errors.insert(error.clone()) {
-                if args.json {
-                    eprintln!(
-                        "{{\"type\":\"observation_error\",\"message\":\"{}\"}}",
-                        escape_json(&error)
-                    );
-                } else {
-                    eprintln!("warning: {}", error);
-                }
-                if let Some(writer) = &log_writer {
-                    writer.warning(&error);
-                }
+        stats.observation_errors += observation_errors.len() as u64;
+        for error in new_observation_errors(&mut reported_observation_errors, observation_errors) {
+            if args.json {
+                eprintln!(
+                    "{{\"type\":\"observation_error\",\"message\":\"{}\"}}",
+                    escape_json(&error)
+                );
+            } else {
+                eprintln!("warning: {}", error);
+            }
+            if let Some(writer) = &log_writer {
+                writer.warning(&error);
             }
         }
         first_poll = false;
@@ -7333,6 +7332,23 @@ fn monitored_roots(
     result
 }
 
+/// Report each continuous failure once, re-arming it after a recovered poll.
+/// Retain only current diagnostics, not every PID/fd error in a long session.
+fn new_observation_errors(previous: &mut HashSet<String>, errors: Vec<String>) -> Vec<String> {
+    let mut current = HashSet::new();
+    let mut newly_reported = Vec::new();
+    for error in errors {
+        let is_new = !previous.contains(&error);
+        if current.insert(error.clone()) && is_new {
+            newly_reported.push(error);
+        }
+    }
+    // Replacing the set also releases an unusually large previous poll's
+    // allocation. An empty healthy poll must reset diagnostic suppression.
+    *previous = current;
+    newly_reported
+}
+
 fn preserve_unobservable_keys<'a>(
     keys: impl Iterator<Item = &'a ConnKey>,
     unobservable: &HashSet<u32>,
@@ -7357,16 +7373,25 @@ fn preserve_unobservable_keys<'a>(
 /// Missing process evidence cannot establish that a held socket closed or that
 /// its provider changed. Include pattern-selected processes and the monitored
 /// ancestor path, which can extend above the nearest selected root.
+/// With exclusion patterns, every ancestor can affect selection; `exclusions`
+/// contains the PIDs already excluded by readable evidence. `None` means no
+/// exclusion patterns are configured, so unmonitored ancestors are irrelevant.
 fn unobservable_processes(
     identities: impl Iterator<Item = (ProcessIdentity, ProcessIdentity, Option<ProcessIdentity>)>,
     snapshot: &ProcessSnapshot,
     targets: &HashSet<u32>,
+    exclusions: Option<&HashSet<u32>>,
     mut exists: impl FnMut(u32) -> bool,
 ) -> Vec<(u32, String)> {
     let mut errors = BTreeMap::new();
     // A process may own thousands of sockets. Inspect its ancestry once for
     // each distinct attribution, rather than once per connection.
     for (process, root, provider_origin) in identities.collect::<HashSet<_>>() {
+        if exclusions.is_some_and(|excluded| excluded.contains(&process.pid)) {
+            // A definite exclusion takes effect even if a more distant
+            // ancestor is unreadable; it must not preserve an active episode.
+            continue;
+        }
         if [Some(process), Some(root), provider_origin]
             .into_iter()
             .flatten()
@@ -7416,7 +7441,11 @@ fn unobservable_processes(
             };
             reached_root |= stat.identity == root;
             reached_origin |= Some(stat.identity) == provider_origin;
-            if reached_root && reached_origin && !targets.contains(&stat.ppid) {
+            if exclusions.is_none()
+                && reached_root
+                && reached_origin
+                && !targets.contains(&stat.ppid)
+            {
                 break;
             }
             current = stat.ppid;
@@ -13073,6 +13102,49 @@ mod tests {
     }
 
     #[test]
+    fn observation_diagnostics_report_recurrence_after_partial_and_complete_recovery() {
+        let mut previous = HashSet::new();
+        let process = "cannot inspect /proc/42/fd".to_string();
+        let table = "cannot read TCP socket table".to_string();
+        assert_eq!(
+            new_observation_errors(
+                &mut previous,
+                vec![process.clone(), process.clone(), table.clone()]
+            ),
+            vec![process.clone(), table.clone()]
+        );
+        assert!(
+            new_observation_errors(&mut previous, vec![process.clone(), table.clone()]).is_empty()
+        );
+        assert!(new_observation_errors(&mut previous, vec![process.clone()]).is_empty());
+        assert_eq!(
+            new_observation_errors(&mut previous, vec![process.clone(), table.clone()]),
+            vec![table]
+        );
+        assert!(new_observation_errors(&mut previous, Vec::new()).is_empty());
+        assert!(previous.is_empty());
+        assert_eq!(
+            new_observation_errors(&mut previous, vec![process.clone()]),
+            vec![process]
+        );
+    }
+
+    #[test]
+    fn observation_diagnostics_do_not_retain_lifetime_process_churn() {
+        let mut previous = HashSet::new();
+        for pid in 1..=10_000 {
+            let error = format!("cannot inspect /proc/{pid}/fd");
+            assert_eq!(
+                new_observation_errors(&mut previous, vec![error.clone()]),
+                vec![error.clone()]
+            );
+            assert_eq!(previous, HashSet::from([error]));
+        }
+        assert!(new_observation_errors(&mut previous, Vec::new()).is_empty());
+        assert!(previous.is_empty());
+    }
+
+    #[test]
     fn incomplete_owner_scan_preserves_existing_episode_but_pid_reuse_does_not() {
         let event = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic);
         let key = event.key;
@@ -13112,11 +13184,16 @@ mod tests {
         let targets = HashSet::new();
         let missing_leaf = topology_fixture(&[(10, 0, 100, "claude"), (20, 10, 200, "helper")]);
         let mut probes = 0;
-        let errors =
-            unobservable_processes(identities.into_iter(), &missing_leaf, &targets, |_| {
+        let errors = unobservable_processes(
+            identities.into_iter(),
+            &missing_leaf,
+            &targets,
+            None,
+            |_| {
                 probes += 1;
                 true
-            });
+            },
+        );
         assert_eq!(probes, 1, "shared attribution is checked once per poll");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].0, 30);
@@ -13126,14 +13203,25 @@ mod tests {
             preserve_unobservable_keys(keys.iter(), &unobservable, &missing_leaf).contains(&key)
         );
         assert!(
-            unobservable_processes(identities.into_iter(), &missing_leaf, &targets, |_| false)
-                .is_empty()
+            unobservable_processes(
+                identities.into_iter(),
+                &missing_leaf,
+                &targets,
+                None,
+                |_| false
+            )
+            .is_empty()
         );
 
         let missing_parent =
             topology_fixture(&[(10, 0, 100, "claude"), (30, 20, 300, "socket-owner")]);
-        let errors =
-            unobservable_processes(identities.into_iter(), &missing_parent, &targets, |_| true);
+        let errors = unobservable_processes(
+            identities.into_iter(),
+            &missing_parent,
+            &targets,
+            None,
+            |_| true,
+        );
         assert_eq!(errors.len(), 1);
         assert!(errors[0].1.contains("live PID 20"));
         let unobservable = errors.iter().map(|(pid, _)| *pid).collect();
@@ -13146,7 +13234,7 @@ mod tests {
             topology_fixture(&[(10, 0, 101, "new-root"), (30, 20, 300, "owner")]),
         ] {
             assert!(
-                unobservable_processes(identities.into_iter(), &reused, &targets, |_| true)
+                unobservable_processes(identities.into_iter(), &reused, &targets, None, |_| true)
                     .is_empty()
             );
             assert!(
@@ -13160,10 +13248,12 @@ mod tests {
             (30, 20, 300, "socket-owner"),
         ]);
         assert!(
-            unobservable_processes(identities.into_iter(), &healthy, &targets, |_| true).is_empty()
+            unobservable_processes(identities.into_iter(), &healthy, &targets, None, |_| true)
+                .is_empty()
         );
         healthy.unreadable_arguments.insert(10);
-        let errors = unobservable_processes(identities.into_iter(), &healthy, &targets, |_| true);
+        let errors =
+            unobservable_processes(identities.into_iter(), &healthy, &targets, None, |_| true);
         assert_eq!(errors.len(), 1);
         assert!(
             errors[0]
@@ -13191,6 +13281,7 @@ mod tests {
                 [(process, root, provider_origin)].into_iter(),
                 &snapshot,
                 &targets,
+                None,
                 |_| true,
             );
             assert_eq!(errors.len(), 1);
@@ -13207,6 +13298,7 @@ mod tests {
                 [(process, root, Some(origin))].into_iter(),
                 &snapshot,
                 &targets,
+                None,
                 |_| true,
             )
             .is_empty(),
@@ -13238,6 +13330,114 @@ mod tests {
         let mut pids = list_pids(&root).unwrap();
         pids.sort_unstable();
         assert_eq!(pids, [123, 456]);
+    }
+
+    #[test]
+    fn exclusions_require_readable_unmonitored_ancestors_without_affecting_unrelated_processes() {
+        let mut snapshot = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (10, 1, 100, "wrapper"),
+            (20, 10, 200, "codex"),
+            (99, 0, 990, "unrelated"),
+        ]);
+        let patterns = ["skip-this-tree".to_string()];
+        let parent = snapshot.meta.get_mut(&10).unwrap();
+        parent.argv = vec!["wrapper".to_string(), patterns[0].clone()];
+        parent.cmdline = parent.argv.join(" ");
+        let excluded = excluded_processes(&patterns, &snapshot);
+        assert!(excluded.contains(&20));
+        assert!(find_root_pids(&[], &excluded, &[20], &snapshot).is_empty());
+
+        // The parent remains alive, but its argv cannot prove the exclusion.
+        let parent = snapshot.meta.get_mut(&10).unwrap();
+        parent.argv.clear();
+        parent.cmdline.clear();
+        snapshot.unreadable_arguments.insert(10);
+        let excluded = excluded_processes(&patterns, &snapshot);
+        assert!(!excluded.contains(&20));
+        assert_eq!(find_root_pids(&[], &excluded, &[20], &snapshot), [20]);
+        let process = snapshot.stat[&20].identity;
+        let identities = [(process, process, Some(process))];
+        let targets = HashSet::from([20]);
+        assert!(
+            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
+                .is_empty(),
+            "without exclusions the unmonitored parent is irrelevant"
+        );
+        let errors = unobservable_processes(
+            identities.into_iter(),
+            &snapshot,
+            &targets,
+            Some(&excluded),
+            |_| true,
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, 20);
+        assert!(
+            errors[0]
+                .1
+                .contains("arguments of live PID 10 are unreadable")
+        );
+
+        // Readable nonmatching ancestry is sufficient. An unrelated unreadable
+        // system process must not invalidate this selected process.
+        snapshot.unreadable_arguments.clear();
+        snapshot.unreadable_arguments.insert(99);
+        assert!(
+            unobservable_processes(
+                identities.into_iter(),
+                &snapshot,
+                &targets,
+                Some(&excluded),
+                |_| true,
+            )
+            .is_empty()
+        );
+
+        // A missing stat record also breaks the exclusion path even when the
+        // selected leaf is its own monitored root and provider origin.
+        snapshot.stat.remove(&10);
+        let errors = unobservable_processes(
+            identities.into_iter(),
+            &snapshot,
+            &targets,
+            Some(&excluded),
+            |_| true,
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].1.contains("live PID 10 is missing"));
+    }
+
+    #[test]
+    fn definite_exclusion_closes_prior_episode_despite_unreadable_higher_ancestor() {
+        let mut snapshot = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (10, 1, 100, "skip-this-tree"),
+            (20, 10, 200, "codex"),
+        ]);
+        snapshot.unreadable_arguments.insert(1);
+        let excluded = excluded_processes(&["skip-this-tree".to_string()], &snapshot);
+        assert!(excluded.contains(&20));
+        let mut key = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::OpenAI).key;
+        key.process = snapshot.stat[&20].identity;
+        key.root = key.process;
+        key.provider_origin = Some(key.process);
+        let errors = unobservable_processes(
+            [(key.process, key.root, key.provider_origin)].into_iter(),
+            &snapshot,
+            &HashSet::new(),
+            Some(&excluded),
+            |_| true,
+        );
+        assert!(
+            errors.is_empty(),
+            "known exclusion must not become uncertain"
+        );
+        let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
+        assert!(
+            preserve_unobservable_keys([key].iter(), &unobservable, &snapshot).is_empty(),
+            "a definite exclusion must not preserve the old included episode"
+        );
     }
 
     #[test]

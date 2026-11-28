@@ -477,31 +477,50 @@ __attribute__((constructor)) static void initialize(void) {
     next_open64=dlsym(RTLD_NEXT,"open64");
     next_opendir=dlsym(RTLD_NEXT,"opendir");
 }
-static int blocked(const char *path) {
-    const char *target=getenv("RANO_TEST_BLOCK_PATH");
-    const char *active=getenv("RANO_TEST_FAULT_ACTIVE");
-    const char *probe=getenv("RANO_TEST_FAULT_PROBE");
-    if (!target || !active || strcmp(path,target) || access(active,F_OK)) return 0;
+static void record_probe(const char *probe) {
     if (probe) {
         int fd=syscall(SYS_openat,AT_FDCWD,probe,O_WRONLY|O_CREAT|O_APPEND,0600);
         if (fd>=0) { syscall(SYS_write,fd,"x",1); syscall(SYS_close,fd); }
     }
+}
+static int blocked(const char *path) {
+    const char *target=getenv("RANO_TEST_BLOCK_PATH");
+    const char *active=getenv("RANO_TEST_FAULT_ACTIVE");
+    if (!target || !active || strcmp(path,target) || access(active,F_OK)) return 0;
+    record_probe(getenv("RANO_TEST_FAULT_PROBE"));
     errno=EACCES;
     return 1;
+}
+static void recovered(const char *path) {
+    const char *target=getenv("RANO_TEST_BLOCK_PATH");
+    const char *active=getenv("RANO_TEST_FAULT_ACTIVE");
+    if (target && active && !strcmp(path,target) && access(active,F_OK))
+        record_probe(getenv("RANO_TEST_RECOVERY_PROBE"));
 }
 int open(const char *path,int flags,...) {
     va_list args; va_start(args,flags); mode_t mode=0;
     if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) mode=va_arg(args,mode_t);
     va_end(args);
-    return blocked(path) ? -1 : next_open(path,flags,mode);
+    if (blocked(path)) return -1;
+    int result=next_open(path,flags,mode);
+    if (result>=0) recovered(path);
+    return result;
 }
 int open64(const char *path,int flags,...) {
     va_list args; va_start(args,flags); mode_t mode=0;
     if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) mode=va_arg(args,mode_t);
     va_end(args);
-    return blocked(path) ? -1 : next_open64(path,flags,mode);
+    if (blocked(path)) return -1;
+    int result=next_open64(path,flags,mode);
+    if (result>=0) recovered(path);
+    return result;
 }
-DIR *opendir(const char *path) { return blocked(path) ? NULL : next_opendir(path); }
+DIR *opendir(const char *path) {
+    if (blocked(path)) return NULL;
+    DIR *result=next_opendir(path);
+    if (result) recovered(path);
+    return result;
+}
 ''')
 library=root/'proc_fault.so'
 subprocess.run([os.environ.get('CC','cc'),'-shared','-fPIC','-O2','-Wall','-Wextra',str(source),'-ldl','-o',str(library)],check=True)
@@ -519,23 +538,27 @@ sys.stdin.readline();client.close();peer.close()
 if child is not None:os.write(writer,b'x');os.close(writer);os.waitpid(child,0)
 print('closed',flush=True);sys.stdin.readline()
 '''
-def exercise(executable,kind,validate=True):
-    case=root/(('candidate-' if validate else 'baseline-')+kind);case.mkdir()
+def exercise(executable,kind,validate=True,warning_baseline=False):
+    role='warning-baseline-' if warning_baseline else ('candidate-' if validate else 'baseline-')
+    case=root/(role+kind);case.mkdir()
     marker='rano-snapshot-'+case.name+'-'+str(os.getpid())
     holder=subprocess.Popen([sys.executable,'-u','-c',holder_code,kind,marker,'claude'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     monitor=None
     try:
         assert select.select([holder.stdout],[],[],10)[0], 'socket holder failed to become ready'
         ready=json.loads(holder.stdout.readline());database=case/'events.sqlite'
-        active=case/'fault-active';probe=case/'fault-probe'
+        active=case/'fault-active';probe=case/'fault-probe';recovery=case/'recovery-probe'
+        file_log=case/'events.jsonl'
         field='stat' if kind=='shared-stat' else kind
         blocked='/proc' if kind=='enumeration' else f"/proc/{ready['pid']}/{field}"
         environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_BLOCK_PATH=blocked,
-                         RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe))
+                         RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe),
+                         RANO_TEST_RECOVERY_PROBE=str(recovery))
         with open(case/'stdout.jsonl','w') as output,open(case/'stderr','w') as errors:
             monitor=subprocess.Popen([executable,'--no-config','--pattern',marker,'--no-descendants',
                 '--no-dns','--no-udp','--no-banner','--json','--interval-ms','25',
-                '--db-flush-ms','10','--db-batch-size','1','--sqlite',str(database)],
+                '--db-flush-ms','10','--db-batch-size','1','--sqlite',str(database),
+                '--log-file',str(file_log),'--log-format','json'],
                 env=environment,stdout=output,stderr=errors)
         def events():
             with sqlite3.connect(database,timeout=1) as connection:
@@ -551,6 +574,31 @@ def exercise(executable,kind,validate=True):
                 except sqlite3.OperationalError:pass
                 time.sleep(.025)
             raise AssertionError(description+'; stderr='+ (case/'stderr').read_text())
+        diagnostic_prefix=(f"cannot attribute tracked PID {ready['pid']}: arguments of live PID {ready['pid']}"
+            if kind=='cmdline' else f"cannot observe tracked PID {ready['pid']}: live PID {ready['pid']}")
+        def messages(path,record_type):
+            result=[]
+            # The monitor is still writing. Only parse complete records.
+            for line in path.read_text().splitlines(keepends=True):
+                if not line.endswith('\n') or not line.startswith('{'):continue
+                row=json.loads(line)
+                if row.get('type')==record_type and row.get('message','').startswith(diagnostic_prefix):
+                    result.append(row['message'])
+            return result
+        def warning_counts():
+            return (len(messages(case/'stderr','observation_error')),len(messages(file_log,'warning')))
+        def recover(label):
+            fault_poll=poll()[0]
+            before=recovery.stat().st_size if recovery.exists() else 0
+            active.rename(case/label)
+            # Successful argv reads occur once per poll; stat is read before
+            # and after snapshot/fd collection. Require more than one poll's
+            # reads so a single in-flight failure cannot count as recovery.
+            required=2 if kind=='cmdline' else 8
+            wait_until(lambda: recovery.exists() and recovery.stat().st_size>=before+required
+                       and poll()[0]!=fault_poll,'process snapshot did not resume after recovery')
+            assert events()==[('connect','anthropic')]*2, 'snapshot recovery duplicated a held socket'
+            assert poll()[1:]==(2,0), 'recovery erased sticky observation health or held endpoints'
         wait_until(lambda: events()==[('connect','anthropic')]*2 and poll()[1:]==(2,1),
                    'two healthy real endpoints were not captured')
         active.write_text('deny only the selected process lookup')
@@ -567,10 +615,24 @@ def exercise(executable,kind,validate=True):
         else:
             wait_until(lambda: poll()[2]==0,'partial process snapshot was reported healthy')
             assert events()==[('connect','anthropic')]*2, 'unreadable live process fabricated closes or provider changes'
-            fault_poll=poll()[0]
-            active.rename(case/'fault-disabled')
-            wait_until(lambda: poll()[0]!=fault_poll,'process snapshot did not resume after recovery')
-            assert events()==[('connect','anthropic')]*2, 'snapshot recovery duplicated a held socket'
+            wait_until(lambda: warning_counts()==(1,1),'first failure warning missing or repeated within one episode')
+            first_message=messages(case/'stderr','observation_error')[0]
+            assert messages(file_log,'warning')==[first_message], 'file warning differs from stderr'
+            recover('fault-disabled-first')
+            assert warning_counts()==(1,1), 'first episode warning was emitted more than once'
+
+            second_fault_poll=poll()[0];before=probe.stat().st_size
+            active.write_text('repeat the same selected process lookup failure')
+            wait_until(lambda: probe.stat().st_size>=before+required_probes
+                       and poll()[0]!=second_fault_poll,'repeated fault did not complete new observer polls')
+            assert events()==[('connect','anthropic')]*2, 'recurring fault changed held socket episodes'
+            assert poll()[1:]==(2,0), 'recurring fault concealed sticky observation health'
+            expected_warnings=1 if warning_baseline else 2
+            wait_until(lambda: warning_counts()==(expected_warnings,expected_warnings),
+                       'same failure after recovery was not reported once in each episode')
+            recover('fault-disabled-second')
+            assert messages(case/'stderr','observation_error')==[first_message]*expected_warnings, 'stderr recurrence warning mismatch'
+            assert messages(file_log,'warning')==[first_message]*expected_warnings, 'file recurrence warning mismatch'
             holder.stdin.write('close\n');holder.stdin.flush()
             assert select.select([holder.stdout],[],[],10)[0] and holder.stdout.readline().strip()=='closed', 'holder did not close sockets'
             wait_until(lambda: events()==[('connect','anthropic')]*2+[('close','anthropic')]*2,
@@ -581,7 +643,9 @@ def exercise(executable,kind,validate=True):
         summary=next(row['summary'] for row in objects if 'summary' in row)
         expected_closes=0 if kind=='enumeration' else 2
         assert summary['connects']==2 and summary['closes']==expected_closes and summary['observation_errors']>0, 'summary concealed snapshot loss or invented traffic'
-        print(f'  PASS {kind}: held endpoints preserved, visible health failure, genuine closes retained',flush=True)
+        if kind!='enumeration':
+            assert warning_counts()==(expected_warnings,expected_warnings), 'shutdown changed recurrence warning counts'
+        print(f'  PASS {case.name}: held endpoints preserved, visible health failure, genuine closes retained',flush=True)
     finally:
         if monitor is not None and monitor.poll() is None:
             monitor.send_signal(signal.SIGTERM)
@@ -594,7 +658,102 @@ if baseline:
     rows=exercise(str(pathlib.Path(baseline).resolve()),'stat',False)
     assert any(event=='close' for event,_ in rows), 'baseline did not produce the discriminating false close'
     print('  PASS negative control: baseline fabricated closes for the same held sockets',flush=True)
+warning_baseline=os.environ.get('RANO_WARNING_BASELINE')
+if warning_baseline:
+    exercise(str(pathlib.Path(warning_baseline).resolve()),'stat',warning_baseline=True)
+    print('  PASS negative control: baseline preserved sockets but permanently suppressed the recurring warning',flush=True)
 print('  Snapshot-failure evidence retained at '+str(root),flush=True)
+
+# Exclusions can depend on an ancestor outside the monitored provider/root.
+# Reuse the independent libc shim above, with its fault active before a poll.
+import base64
+exclusion_root=root/'exclusion-chain';exclusion_root.mkdir()
+exclusion_marker='rano-excluded-wrapper-'+str(os.getpid())
+exclusion_leaf_code=r'''
+import json,os,socket,sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());peer,_=server.accept();server.close()
+print(json.dumps({'pid':os.getpid(),'parent':os.getppid(),'inodes':[
+    os.readlink('/proc/self/fd/'+str(sock.fileno()))[8:-1] for sock in (client,peer)]}),flush=True)
+sys.stdin.readline();client.close();peer.close()
+'''
+exclusion_parent_code=r'''
+import base64,subprocess,sys
+child=subprocess.Popen([sys.executable,'-u','-c',base64.b64decode(sys.argv[1]).decode(),'codex'],
+    stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+print(child.stdout.readline(),end='',flush=True)
+sys.stdin.readline();child.stdin.write('close\n');child.stdin.flush();child.wait(timeout=5)
+'''
+exclusion_parent=subprocess.Popen([sys.executable,'-u','-c',exclusion_parent_code,
+    base64.b64encode(exclusion_leaf_code.encode()).decode(),exclusion_marker],
+    stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,start_new_session=True)
+try:
+    assert select.select([exclusion_parent.stdout],[],[],10)[0], 'exclusion fixture not ready'
+    exclusion_ready=json.loads(exclusion_parent.stdout.readline())
+    assert exclusion_ready['parent']==exclusion_parent.pid, 'fixture ancestry differs'
+    def exclusion_case(executable,label,exclude,fault,expected,uncertain):
+        case=exclusion_root/label;case.mkdir()
+        active=case/'fault-active';probe=case/'fault-probe'
+        if fault:active.write_text('deny only the unmonitored ancestor lookup')
+        environment=dict(os.environ,LD_PRELOAD=str(library),
+            RANO_TEST_BLOCK_PATH=f"/proc/{exclusion_parent.pid}/{fault or 'cmdline'}",
+            RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe))
+        database=case/'events.sqlite';file_log=case/'events.jsonl'
+        command=[executable,'--no-config','--pid',str(exclusion_ready['pid']),
+            '--no-descendants','--once','--json','--no-banner','--no-dns','--no-udp',
+            '--sqlite',str(database),'--log-file',str(file_log),'--log-format','json']
+        if exclude is not None:command+=['--exclude-pattern',exclude]
+        result=subprocess.run(command,env=environment,capture_output=True,text=True,timeout=25)
+        (case/'stdout.jsonl').write_text(result.stdout);(case/'stderr').write_text(result.stderr)
+        if fault:
+            assert probe.exists() and probe.stat().st_size>0, f'{label}: fault was never exercised'
+        objects=[json.loads(line) for line in result.stdout.splitlines()]
+        events=[row for row in objects if 'event' in row]
+        summary=next(row['summary'] for row in objects if 'summary' in row)
+        assert len(events)==expected, f'{label}: exclusion admitted {len(events)} endpoints, expected {expected}'
+        assert all(row['event']=='connect' and row['pid']==exclusion_ready['pid'] for row in events), f'{label}: wrong process/event'
+        assert summary['connects']==expected and summary['closes']==0, f'{label}: summary invented traffic'
+        assert (summary['observation_errors']>0)==uncertain, f'{label}: uncertainty health mismatch'
+        assert (result.returncode!=0)==uncertain, f'{label}: exit status concealed uncertainty: {result.stderr}'
+        with sqlite3.connect(database) as connection:
+            durable=list(connection.execute('SELECT event,pid,ownership_json FROM events ORDER BY id'))
+            poll=connection.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()
+        assert len(durable)==expected and poll==(expected,0 if uncertain else 1), f'{label}: durable selection/health differs'
+        assert all(event=='connect' and pid==exclusion_ready['pid'] for event,pid,_ in durable), f'{label}: durable owner differs'
+        logged=[row for row in map(json.loads,file_log.read_text().splitlines()) if 'event' in row]
+        assert logged==events, f'{label}: excluded data leaked into file output'
+        if expected:
+            kernel={os.readlink(path)[8:-1] for path in pathlib.Path(f"/proc/{exclusion_ready['pid']}/fd").iterdir()
+                if os.readlink(path).startswith('socket:[')}
+            assert kernel==set(exclusion_ready['inodes']), f'{label}: held fixture changed'
+            assert {json.loads(row['ownership_json'])['inode'] for row in events}==kernel, f'{label}: observed endpoints differ'
+            assert {json.loads(metadata)['inode'] for _,_,metadata in durable}==kernel, f'{label}: durable endpoints differ'
+        if uncertain:
+            diagnostics=[json.loads(line) for line in result.stderr.splitlines() if line.startswith('{')]
+            assert any(row.get('type')=='observation_error' and str(exclusion_parent.pid) in row.get('message','')
+                for row in diagnostics), f'{label}: missing ancestor diagnostic'
+        print(f'  PASS {label}: {expected} held endpoints, exclusion and observation health agree across sinks',flush=True)
+
+    exclusion_case(binary,'healthy-excluded',exclusion_marker,None,0,False)
+    for fault in ('cmdline','stat'):
+        exclusion_case(binary,'uncertain-'+fault,exclusion_marker,fault,0,True)
+        exclusion_case(binary,'no-exclusion-'+fault,None,fault,2,False)
+    exclusion_case(binary,'healthy-nonmatching',exclusion_marker+'-not-present',None,2,False)
+    exclusion_baseline=os.environ.get('RANO_EXCLUSION_BASELINE')
+    if exclusion_baseline:
+        for fault in ('cmdline','stat'):
+            exclusion_case(str(pathlib.Path(exclusion_baseline).resolve()),
+                'baseline-leak-'+fault,exclusion_marker,fault,2,False)
+        print('  PASS negative control: baseline leaked excluded child endpoints under both ancestor faults',flush=True)
+finally:
+    try:
+        if exclusion_parent.poll() is None:
+            exclusion_parent.stdin.write('close\n');exclusion_parent.stdin.flush()
+            exclusion_parent.wait(timeout=5)
+    finally:
+        try:os.killpg(exclusion_parent.pid,signal.SIGTERM)
+        except ProcessLookupError:pass
+print('  Exclusion-chain evidence retained at '+str(exclusion_root),flush=True)
 PY
 
 # Summary
