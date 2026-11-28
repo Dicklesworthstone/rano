@@ -582,6 +582,153 @@ finally:
 print('  PASS sink aliases: existing/new databases and journals, direct/symbolic/hard links, unchanged history, and real independent sinks')
 PY
 
+# BEGIN STDOUT_FAILURE_REGRESSION
+e2e_section "Failed stdout preserves observed events and finalizes durable sinks"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "stdout failure matrix failed; inspect retained captures"
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(sys.argv[2]) / 'stdout-failure-matrix'
+root.mkdir()
+holder_code = '''import json,socket,sys
+server=socket.socket()
+server.bind(('127.0.0.1',0))
+server.listen()
+client=socket.create_connection(server.getsockname())
+accepted,_=server.accept()
+print(json.dumps({'endpoints':[[*sock.getsockname(),*sock.getpeername()] for sock in [client,accepted]]}),flush=True)
+sys.stdin.read(1)
+client.close()
+accepted.close()
+server.close()
+'''
+holder = subprocess.Popen([sys.executable, '-u', '-c', holder_code],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+try:
+    manifest = json.loads(holder.stdout.readline())
+    (root / 'holder.json').write_text(json.dumps({'pid': holder.pid, **manifest}))
+    expected = {(holder.pid, 'tcp', *endpoint) for endpoint in manifest['endpoints']}
+    assert len(expected) == 2, 'holder did not establish two distinct TCP endpoints'
+
+    cases = [
+        ('healthy', 'capture', ['--json', '--once'], 2),
+        ('full-json', 'full', ['--json'], 2),
+        ('full-pretty', 'full', [], 2),
+        ('full-closed-stderr', 'full', ['--json'], 2),
+        ('full-pretty-alert-closed-stderr', 'full', ['--alert-unknown-domain', '--alert-bell'], 2),
+        ('pipe-json', 'pipe', ['--json'], 2),
+        ('pipe-pretty', 'pipe', [], 2),
+        ('full-banner', 'full', [], 0),
+        ('full-stats-provider', 'full', ['--summary-only', '--stats-view', 'provider'], 2),
+        ('full-stats-domain', 'full', ['--summary-only', '--stats-view', 'domain'], 2),
+        ('full-summary-json', 'full', ['--summary-only', '--json', '--once'], 2),
+        ('full-summary-pretty', 'full', ['--summary-only', '--once'], 2),
+        ('full-file-summary', 'capture', ['--summary-only', '--json', '--once'], 2),
+    ]
+    for name, destination, options, expected_count in cases:
+        assert holder.poll() is None, f'{name}: socket holder exited early'
+        case = root / name
+        case.mkdir()
+        database = case / 'events.sqlite'
+        log = case / 'file.jsonl'
+        summary_only = '--summary-only' in options
+        final_stdout_failure = name.startswith('full-summary-')
+        file_failure = name == 'full-file-summary'
+        alert_case = name == 'full-pretty-alert-closed-stderr'
+        closed_stderr = name == 'full-closed-stderr' or alert_case
+        command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
+            '--interval-ms', '20', '--stats-interval-ms', '1' if name.startswith('full-stats-') else '0',
+            '--sqlite', str(database), '--log-file', '/dev/full' if file_failure else str(log),
+            '--log-format', 'json', '--db-batch-size', '200', '--db-flush-ms', '60000',
+            '--db-queue-max', '1000', '--color', 'never', *options]
+        if name != 'full-banner':
+            command.append('--no-banner')
+        if file_failure or closed_stderr:
+            # Avoid startup notes: exercise the first file error on the summary,
+            # or a closed diagnostic stream when stdout itself first fails.
+            command.extend(['--domain-mode', 'ptr'])
+        else:
+            command.append('--no-dns')
+        if destination == 'pipe':
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            output = os.fdopen(write_fd, 'wb', buffering=0)
+        else:
+            output = open('/dev/full', 'wb', buffering=0) if destination == 'full' else (case / 'stdout.jsonl').open('wb')
+        if closed_stderr:
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            errors = os.fdopen(write_fd, 'wb', buffering=0)
+            (case / 'stderr').write_text('stderr deliberately closed before stdout failure\n')
+        else:
+            errors = (case / 'stderr').open('w')
+        with output, errors as stderr:
+            result = subprocess.run(command, stdout=output, stderr=stderr, timeout=15)
+        (case / 'exit_code').write_text(str(result.returncode))
+        diagnostic = (case / 'stderr').read_text()
+        assert 'panicked' not in diagnostic, f'{name}: output failure panicked before graceful shutdown'
+        if destination == 'capture':
+            assert result.returncode == (1 if file_failure else 0), f'{name}: incorrect exit status'
+        else:
+            assert result.returncode == 1, f'{name}: output failure did not return a controlled nonzero status'
+            if not closed_stderr:
+                assert diagnostic.count('stdout write failed:') == 1, f'{name}: missing or repeated actionable stdout error'
+
+        with sqlite3.connect(database) as conn:
+            rows = conn.execute('SELECT pid,proto,local_ip,local_port,remote_ip,remote_port FROM events WHERE event="connect"').fetchall()
+            assert len(rows) == expected_count, f'{name}: lost endpoints already observed in the failing poll: {rows}'
+            assert set(rows) == (expected if expected_count else set()), f'{name}: wrong endpoint ownership'
+            assert conn.execute('SELECT count(*) FROM events').fetchone()[0] == expected_count, f'{name}: extra events'
+            sessions = conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchall()
+            assert len(sessions) == 1 and sessions[0][0], f'{name}: session was not finalized'
+            assert sessions[0][1:] == (expected_count, 0), f'{name}: session counters lost observed endpoints'
+            persisted_alerts = conn.execute('SELECT count(*) FROM events WHERE alert=1').fetchone()[0]
+            assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', f'{name}: SQLite integrity failed'
+        source = case / 'stdout.jsonl' if file_failure else log
+        raw = source.read_bytes()
+        assert raw.endswith(b'\n'), f'{name}: incomplete final log record'
+        records = [json.loads(line) for line in raw.splitlines()]
+        summaries = [row['summary'] for row in records if 'summary' in row]
+        assert len(summaries) == 1, f'{name}: missing or duplicate summary'
+        summary = summaries[0]
+        assert summary['connects'] == summary['active'] == summary['peak_active'] == expected_count, f'{name}: incorrect final monitoring counters'
+        accounting = summary['sqlite']
+        assert accounting['observed'] == accounting['persisted'] == expected_count, f'{name}: final SQLite accounting lost observed events'
+        assert not accounting['failed'] and all(accounting[key] == 0 for key in ['queue_lost', 'write_lost', 'metadata_lost']), f'{name}: healthy SQLite sink reported loss'
+        assert summary['log_failed'] == file_failure, f'{name}: file-first summary failure was hidden'
+        assert summary['stdout_failed'] == (destination != 'capture' and not final_stdout_failure), f'{name}: summary misreported previously observed stdout failure'
+        if alert_case:
+            # PTR starts unresolved: require a real alert so both the pretty
+            # diagnostic and bell writes execute against the closed pipe.
+            alerts = [row for row in records if row.get('type') == 'alert']
+            assert alerts and all(row.get('kind') == 'unknown_domain' for row in alerts), f'{name}: fixture did not emit the required unknown-domain alert'
+            assert summary['alerts'] == len(alerts) == persisted_alerts, f'{name}: alert accounting or durable flags were lost'
+        if not file_failure:
+            event_count = sum(row.get('event') == 'connect' for row in records)
+            assert event_count == (0 if summary_only else expected_count), f'{name}: file stream lost already observed events'
+        errors = [row for row in records if row.get('type') == 'stdout_error']
+        if final_stdout_failure:
+            assert len(errors) == 1 and errors[0] == records[-1], f'{name}: first summary output failure lacks a distinct trailing record'
+            assert errors[0]['stdout_failed'] is True and 'stdout write failed:' in errors[0]['message'], f'{name}: late stdout error is not actionable'
+        else:
+            assert not errors, f'{name}: duplicate or invented late stdout error'
+        print(f'  PASS {name}: endpoints={expected_count} finalized=yes stdout_failed={destination != "capture"} exit={result.returncode}')
+finally:
+    if holder.poll() is None:
+        holder.stdin.write('q')
+        holder.stdin.flush()
+    holder.wait(timeout=5)
+    holder.stdin.close()
+    holder.stdout.close()
+PY
+# END STDOUT_FAILURE_REGRESSION
+
 # =============================================================================
 # Summary
 # =============================================================================

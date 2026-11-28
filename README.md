@@ -1198,6 +1198,15 @@ SQLite writes use an async batching system for better performance under high eve
 
 If the queue fills, events are dropped with a warning. The final JSON summary reports `sqlite.observed`, `persisted`, `queue_lost`, and `write_lost`; after shutdown, observed events equal persisted events plus both loss counts. Synthesized alert rows are included. `sqlite_dropped` includes queue and failed-batch losses. Any loss, database startup/finalization failure, or requested file creation/write failure produces a nonzero exit status. Database degradation remains visible in the final summary even when monitoring continues.
 
+A failed stdout destination, including a closed pipe, requests graceful shutdown.
+Events already observed in the current poll finish their normal file logging and
+SQLite accounting before the writer drains and the session finalizes. The final
+summary includes `stdout_failed`, and an output failure returns a nonzero exit
+status. If stdout first fails while printing the final summary, an available file
+log receives a separate `stdout_error` record after its single summary. File logs
+are finalized first so stdout can still report a file error discovered while
+writing the summary.
+
 ### Provider Configuration (`rano.toml`)
 
 Customize provider pattern matching without recompiling. rano searches for config at:

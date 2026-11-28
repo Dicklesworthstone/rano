@@ -33,13 +33,74 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod config_validation;
 mod pcap_capture;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static MONITOR_STDOUT: MonitorStdout = MonitorStdout::new();
+
+struct MonitorStdout {
+    failed: AtomicBool,
+    error: OnceLock<String>,
+}
+
+impl MonitorStdout {
+    const fn new() -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            error: OnceLock::new(),
+        }
+    }
+
+    fn write_line(
+        &self,
+        writer: &mut impl Write,
+        running: &AtomicBool,
+        message: std::fmt::Arguments<'_>,
+    ) -> io::Result<()> {
+        if self.failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Err(error) = writeln!(writer, "{message}") {
+            let _ = self.error.set(error.to_string());
+            self.failed.store(true, Ordering::Relaxed);
+            running.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+// Diagnostic pipes can close together with stdout. Their failure must not
+// interrupt accounting for the current poll or finalizing durable sinks.
+fn write_monitor_diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+fn write_monitor_stdout(message: std::fmt::Arguments<'_>) {
+    if let Err(error) = MONITOR_STDOUT.write_line(&mut io::stdout().lock(), &RUNNING, message) {
+        write_monitor_diagnostic(format_args!(
+            "error: stdout write failed: {error}; stopping monitoring and finalizing durable sinks"
+        ));
+    }
+}
+
+// A failed display stops the next poll, but callers finish accounting for and
+// queuing every event already observed in the current poll before sink shutdown.
+macro_rules! monitor_println {
+    ($($arg:tt)*) => {
+        write_monitor_stdout(format_args!($($arg)*))
+    };
+}
+
+macro_rules! monitor_eprintln {
+    ($($arg:tt)*) => {
+        write_monitor_diagnostic(format_args!($($arg)*))
+    };
+}
 
 const SQLITE_QUEUE_CAPACITY: usize = 10_000;
 const SQLITE_BATCH_SIZE: usize = 200;
@@ -1148,6 +1209,7 @@ struct Stats {
     sqlite_enabled: bool,
     sqlite_outcome: SqliteOutcome,
     log_failed: bool,
+    stdout_failed: bool,
     observation_errors: u64,
     capture_health: Option<pcap_capture::CaptureHealth>,
     ptr_health: Option<PtrHealth>,
@@ -1451,7 +1513,7 @@ impl LogWriter {
 
     fn record_failure(&self, error: &str) {
         if !self.failed.swap(true, Ordering::Relaxed) {
-            eprintln!("error: {}", error);
+            monitor_eprintln!("error: {}", error);
         }
     }
 
@@ -1740,7 +1802,7 @@ impl SqliteCounters {
             }
         }
         if first {
-            eprintln!("error: {}", message);
+            monitor_eprintln!("error: {}", message);
             if let Some(writer) = log_writer {
                 writer.warning(&message);
             }
@@ -1889,7 +1951,7 @@ impl SqliteWriter {
                 "warning: sqlite queue full, dropped {} events (total {})",
                 state.dropped_since_warn, total
             );
-            eprintln!("{}", msg);
+            monitor_eprintln!("{}", msg);
             if let Some(writer) = self.log_writer.as_ref() {
                 writer.warning(&msg);
             }
@@ -1969,7 +2031,7 @@ impl PtrResolver {
                 (Some(runtime), pool)
             }
             Err(error) => {
-                eprintln!("warning: PTR runtime initialization failed: {error}");
+                monitor_eprintln!("warning: PTR runtime initialization failed: {error}");
                 (None, None)
             }
         };
@@ -2484,9 +2546,9 @@ fn main() {
     let log_writer = match open_log_writer(&args, &domain_label, resolved_log_format) {
         Ok(writer) => writer,
         Err(err) => {
-            eprintln!("error: {}", err);
+            monitor_eprintln!("error: {}", err);
             if args.json {
-                println!(
+                monitor_println!(
                     "{{\"type\":\"error\",\"message\":\"{}\"}}",
                     escape_json(&err)
                 );
@@ -2495,7 +2557,7 @@ fn main() {
         }
     };
     for warning in &args.warnings {
-        eprintln!("{}", warning);
+        monitor_eprintln!("{}", warning);
         if let Some(writer) = &log_writer {
             writer.warning(warning);
         }
@@ -2510,7 +2572,7 @@ fn main() {
         match start_sqlite_writer(&args, run_ctx.clone(), log_writer.clone()) {
             Ok(writer) => Some(writer),
             Err(err) => {
-                eprintln!("error: {}", err);
+                monitor_eprintln!("error: {}", err);
                 if let Some(writer) = &log_writer {
                     writer.warning(&err);
                 }
@@ -2528,7 +2590,7 @@ fn main() {
         // invisible. Emit them on stderr so degradation is never silent; stdout stays a
         // pure event stream.
         for line in suppressed_banner_note_lines(&domain_notes, args.json) {
-            eprintln!("{}", line);
+            monitor_eprintln!("{}", line);
         }
         if let Some(writer) = &log_writer {
             for note in &domain_notes {
@@ -2575,12 +2637,12 @@ fn main() {
                     }
                 );
                 if args.json {
-                    eprintln!(
+                    monitor_eprintln!(
                         "{{\"type\":\"warning\",\"message\":\"{}\"}}",
                         escape_json(&message)
                     );
                 } else {
-                    eprintln!("warning: {}", message);
+                    monitor_eprintln!("warning: {}", message);
                 }
                 if let Some(writer) = &log_writer {
                     writer.warning(&message);
@@ -2679,12 +2741,12 @@ fn main() {
         stats.observation_errors += observation_errors.len() as u64;
         for error in new_observation_errors(&mut reported_observation_errors, observation_errors) {
             if args.json {
-                eprintln!(
+                monitor_eprintln!(
                     "{{\"type\":\"observation_error\",\"message\":\"{}\"}}",
                     escape_json(&error)
                 );
             } else {
-                eprintln!("warning: {}", error);
+                monitor_eprintln!("warning: {}", error);
             }
             if let Some(writer) = &log_writer {
                 writer.warning(&error);
@@ -3098,14 +3160,14 @@ fn main() {
                         if args.json {
                             // JSON retry warnings join alert/event objects on stdout so
                             // machine consumers read one stream; stderr stays human-only.
-                            println!("{}", json);
+                            monitor_println!("{}", json);
                         } else {
                             let styled_msg = if style.color {
                                 format!("\x1b[33m{}\x1b[0m", msg)
                             } else {
                                 msg.clone()
                             };
-                            eprintln!("{}", styled_msg);
+                            monitor_eprintln!("{}", styled_msg);
                         }
                         if let Some(ref writer) = log_writer {
                             writer.write_record(&json, &msg);
@@ -3281,6 +3343,7 @@ fn main() {
     );
     if stats.sqlite_outcome.failed
         || stats.log_failed
+        || stats.stdout_failed
         || stats.observation_errors > 0
         || stats
             .capture_health
@@ -5211,17 +5274,17 @@ fn banner(
     );
 
     if args.json {
-        eprintln!("{}", strip_ansi(&line));
+        monitor_eprintln!("{}", strip_ansi(&line));
     } else {
-        println!("{}", line);
+        monitor_println!("{}", line);
     }
 
     for note in notes {
         let warning = format!("warning: {}", note);
         if args.json {
-            eprintln!("{}", warning);
+            monitor_eprintln!("{}", warning);
         } else {
-            println!(
+            monitor_println!(
                 "{}",
                 paint(
                     &warning,
@@ -5341,16 +5404,16 @@ fn emit_alert(
     let line = format_pretty_alert(&ts, kind, severity, conn_key, conn_info, style);
 
     if json_mode {
-        println!("{}", json);
+        monitor_println!("{}", json);
     } else {
-        eprintln!("{}", line);
+        monitor_eprintln!("{}", line);
     }
     if let Some(writer) = log_writer {
         writer.write_record(&json, &line);
     }
 
     if bell {
-        eprint!("\x07"); // Bell character
+        let _ = write!(io::stderr().lock(), "\x07"); // Bell character
     }
 }
 
@@ -5845,7 +5908,7 @@ fn emit_event(
             duration_ms,
             ownership_json,
         );
-        println!("{}", line);
+        monitor_println!("{}", line);
     }
 
     let line_plain = format_pretty_event(
@@ -5879,7 +5942,7 @@ fn emit_event(
     );
 
     if !json_mode {
-        println!("{}", line_colored);
+        monitor_println!("{}", line_colored);
     }
 
     if let Some(writer) = log_writer {
@@ -6081,10 +6144,13 @@ fn summary(
     if let Some(writer) = log_writer {
         writer.flush();
         stats.log_failed = writer.failed.load(Ordering::Relaxed);
+    }
+    stats.stdout_failed = MONITOR_STDOUT.failed.load(Ordering::Relaxed);
+    if let Some(writer) = log_writer {
         writer.write_record(
             &format_json_summary(stats, domain_mode, alert_count, suppressed_count),
             &format!(
-                "summary connects={} closes={} active={} peak_active={} sqlite_dropped={} alerts={} suppressed={} sqlite_observed={} sqlite_persisted={} sqlite_queue_lost={} sqlite_write_lost={} sqlite_metadata_lost={} sqlite_failed={} log_failed={} listens={} binds={} observation_errors={} socket_active={} socket_closes={} capture_health={} ptr_health={}",
+                "summary connects={} closes={} active={} peak_active={} sqlite_dropped={} alerts={} suppressed={} sqlite_observed={} sqlite_persisted={} sqlite_queue_lost={} sqlite_write_lost={} sqlite_metadata_lost={} sqlite_failed={} log_failed={} stdout_failed={} listens={} binds={} observation_errors={} socket_active={} socket_closes={} capture_health={} ptr_health={}",
                 stats.connects,
                 stats.closes,
                 stats.active,
@@ -6095,7 +6161,7 @@ fn summary(
                 stats.sqlite_outcome.observed, stats.sqlite_outcome.persisted,
                 stats.sqlite_outcome.queue_lost, stats.sqlite_outcome.write_lost,
                 stats.sqlite_outcome.metadata_lost,
-                stats.sqlite_outcome.failed, stats.log_failed, stats.listens, stats.binds, stats.observation_errors, stats.socket_active, stats.socket_closes,
+                stats.sqlite_outcome.failed, stats.log_failed, stats.stdout_failed, stats.listens, stats.binds, stats.observation_errors, stats.socket_active, stats.socket_closes,
                 stats.capture_health.as_ref().map(format_capture_health_json).unwrap_or_else(|| "null".to_string()),
                 stats.ptr_health.as_ref().map(format_ptr_health_json).unwrap_or_else(|| "null".to_string())
             ),
@@ -6103,17 +6169,63 @@ fn summary(
         writer.flush();
         stats.log_failed = writer.failed.load(Ordering::Relaxed);
     }
+    print_summary(
+        stats,
+        json_mode,
+        stats_top,
+        style,
+        domain_mode,
+        alert_count,
+        suppressed_count,
+    );
+    let failed_before_summary = stats.stdout_failed;
+    stats.stdout_failed = MONITOR_STDOUT.failed.load(Ordering::Relaxed);
+    if stats.stdout_failed && !failed_before_summary {
+        // File-first ordering lets stdout report a file error first encountered
+        // while writing the summary. Conversely, a new stdout summary failure
+        // needs a distinct trailing file record, not a second summary.
+        if let Some(writer) = log_writer {
+            let message = format!(
+                "stdout write failed: {}",
+                MONITOR_STDOUT
+                    .error
+                    .get()
+                    .map(String::as_str)
+                    .unwrap_or("unknown output error")
+            );
+            writer.write_record(
+                &format!(
+                    "{{\"type\":\"stdout_error\",\"stdout_failed\":true,\"message\":\"{}\"}}",
+                    escape_json(&message)
+                ),
+                &format!("error: {message}"),
+            );
+            writer.flush();
+            stats.log_failed = writer.failed.load(Ordering::Relaxed);
+        }
+    }
+}
+
+fn print_summary(
+    stats: &Stats,
+    json_mode: bool,
+    stats_top: usize,
+    style: OutputStyle,
+    domain_mode: &str,
+    alert_count: u64,
+    suppressed_count: u64,
+) {
     if json_mode {
         let line = format_json_summary(stats, domain_mode, alert_count, suppressed_count);
-        println!("{}", line);
+        monitor_println!("{}", line);
         return;
     }
 
-    println!(
+    monitor_println!(
         "{}",
         paint("Summary", style.accent(), true, false, style.color)
     );
-    println!(
+    monitor_println!(
         "  {} {}",
         paint(
             "connects",
@@ -6130,7 +6242,7 @@ fn summary(
             style.color
         )
     );
-    println!(
+    monitor_println!(
         "  {} {}",
         paint(
             "closes",
@@ -6147,7 +6259,7 @@ fn summary(
             style.color
         )
     );
-    println!(
+    monitor_println!(
         "  {} {} (peak={})",
         paint(
             "active",
@@ -6166,7 +6278,7 @@ fn summary(
         stats.peak_active
     );
     if stats.sqlite_dropped > 0 {
-        println!(
+        monitor_println!(
             "  {} {}",
             paint(
                 "sqlite_dropped",
@@ -6185,7 +6297,7 @@ fn summary(
         );
     }
     if stats.sqlite_enabled {
-        println!(
+        monitor_println!(
             "  sqlite observed={} persisted={} queue_lost={} write_lost={} metadata_lost={} failed={}",
             stats.sqlite_outcome.observed,
             stats.sqlite_outcome.persisted,
@@ -6196,17 +6308,19 @@ fn summary(
         );
     }
     if stats.log_failed {
-        println!("  file log failed");
+        monitor_println!("  file log failed");
     }
     if let Some(health) = &stats.capture_health {
-        println!("  pcap {}", format_capture_health_json(health));
+        monitor_println!("  pcap {}", format_capture_health_json(health));
     }
     if let Some(health) = &stats.ptr_health {
-        println!("  ptr {}", format_ptr_health_json(health));
+        monitor_println!("  ptr {}", format_ptr_health_json(health));
     }
-    println!(
+    monitor_println!(
         "  listens={} binds={} observation_errors={}",
-        stats.listens, stats.binds, stats.observation_errors
+        stats.listens,
+        stats.binds,
+        stats.observation_errors
     );
 
     if alert_count > 0 || suppressed_count > 0 {
@@ -6215,7 +6329,7 @@ fn summary(
         } else {
             alert_count.to_string()
         };
-        println!(
+        monitor_println!(
             "  {} {}",
             paint(
                 "alerts",
@@ -6239,7 +6353,7 @@ fn summary(
             .duration_ms_total
             .checked_div(stats.duration_ms_samples)
             .unwrap_or(0);
-        println!(
+        monitor_println!(
             "  {} {}ms (max={}ms)",
             paint(
                 "avg_duration",
@@ -6260,7 +6374,7 @@ fn summary(
     }
 
     if !stats.per_provider.is_empty() {
-        println!(
+        monitor_println!(
             "{}",
             paint("  Providers", style.accent(), true, false, style.color)
         );
@@ -6272,37 +6386,37 @@ fn summary(
                 false,
                 style.color,
             );
-            println!("    {} {}", count, name);
+            monitor_println!("    {} {}", count, name);
         }
     }
 
     if !stats.per_domain.is_empty() {
-        println!(
+        monitor_println!(
             "{}",
             paint("  Top Domains", style.accent(), true, false, style.color)
         );
         for (name, count) in top_n_string(&stats.per_domain, stats_top) {
-            println!("    {} {}", count, name);
+            monitor_println!("    {} {}", count, name);
         }
     }
 
     if !stats.per_ip.is_empty() {
-        println!(
+        monitor_println!(
             "{}",
             paint("  Top IPs", style.accent(), true, false, style.color)
         );
         for (ip, count) in top_n_string(&stats.per_ip, stats_top) {
-            println!("    {} {}", count, ip);
+            monitor_println!("    {} {}", count, ip);
         }
     }
 
     if !stats.per_comm.is_empty() {
-        println!(
+        monitor_println!(
             "{}",
             paint("  Top Processes", style.accent(), true, false, style.color)
         );
         for (comm, count) in top_n_string(&stats.per_comm, stats_top) {
-            println!("    {} {}", count, comm);
+            monitor_println!("    {} {}", count, comm);
         }
     }
 }
@@ -6392,6 +6506,7 @@ fn format_json_summary(
     }
     out.push('}');
     out.push_str(&format!(",\"log_failed\":{}", stats.log_failed));
+    out.push_str(&format!(",\"stdout_failed\":{}", stats.stdout_failed));
     if let Some(health) = &stats.capture_health {
         out.push_str(",\"pcap\":");
         out.push_str(&format_capture_health_json(health));
@@ -6476,7 +6591,7 @@ fn print_provider_stats(stats: &Stats, width: usize, style: OutputStyle) {
         Provider::Google,
         Provider::Unknown,
     ];
-    println!(
+    monitor_println!(
         "{}",
         paint(
             "Live Stats [provider]",
@@ -6534,12 +6649,17 @@ fn print_provider_stats(stats: &Stats, width: usize, style: OutputStyle) {
             .get(&provider)
             .map(|s| s.len())
             .unwrap_or(0);
-        println!(
+        monitor_println!(
             "  {}{:<10} | {} {} (domains={}, ips={})",
-            symbol, label, bar, count, domains, ips
+            symbol,
+            label,
+            bar,
+            count,
+            domains,
+            ips
         );
     }
-    println!(
+    monitor_println!(
         "  active={} peak={} avg_dur={}ms",
         stats.active,
         stats.peak_active,
@@ -6557,7 +6677,7 @@ fn print_stats_list(
     style: OutputStyle,
     label_width: usize,
 ) {
-    println!(
+    monitor_println!(
         "{}",
         paint(
             &format!("Live Stats [{}]", title),
@@ -6568,7 +6688,7 @@ fn print_stats_list(
         )
     );
     if items.is_empty() {
-        println!("  (no data)");
+        monitor_println!("  (no data)");
         return;
     }
     let max = items
@@ -6580,7 +6700,7 @@ fn print_stats_list(
     for (label, count) in items {
         let bar = render_stats_bar(*count, max, width, style);
         let label = truncate_ascii(label, label_width);
-        println!("  {:>6} {} {}", count, bar, label);
+        monitor_println!("  {:>6} {} {}", count, bar, label);
     }
 }
 
@@ -13767,6 +13887,69 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn monitor_stdout_keeps_final_output_after_normal_shutdown() {
+        let stdout = MonitorStdout::new();
+        let running = AtomicBool::new(true);
+        let mut bytes = Vec::new();
+        stdout
+            .write_line(&mut bytes, &running, format_args!("event {}", 7))
+            .unwrap();
+        assert!(running.load(Ordering::SeqCst));
+        running.store(false, Ordering::SeqCst);
+        stdout
+            .write_line(&mut bytes, &running, format_args!("summary"))
+            .unwrap();
+        assert_eq!(bytes, b"event 7\nsummary\n");
+        assert!(!stdout.failed.load(Ordering::Relaxed));
+        assert!(stdout.error.get().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn monitor_stdout_broken_pipe_stops_polling_and_suppresses_further_writes() {
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let stdout = MonitorStdout::new();
+        let running = AtomicBool::new(true);
+        let error = stdout
+            .write_line(&mut writer, &running, format_args!("observed event"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(stdout.failed.load(Ordering::Relaxed));
+        assert_eq!(stdout.error.get(), Some(&error.to_string()));
+
+        let mut remaining_output = Vec::new();
+        stdout
+            .write_line(&mut remaining_output, &running, format_args!("summary"))
+            .unwrap();
+        assert!(remaining_output.is_empty());
+        let healthy_stdout = MonitorStdout::new();
+        healthy_stdout
+            .write_line(
+                &mut remaining_output,
+                &running,
+                format_args!("durable summary"),
+            )
+            .unwrap();
+        assert_eq!(remaining_output, b"durable summary\n");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn monitor_stdout_full_device_stops_polling_without_panicking() {
+        let mut full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let stdout = MonitorStdout::new();
+        let running = AtomicBool::new(true);
+        let error = stdout
+            .write_line(&mut full, &running, format_args!("observed event"))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(stdout.failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn file_records_honor_format_independently_of_stdout() {
         let style = OutputStyle {
             color: false,
@@ -16246,6 +16429,7 @@ mod tests {
             sqlite_enabled: false,
             sqlite_outcome: SqliteOutcome::default(),
             log_failed: false,
+            stdout_failed: false,
             observation_errors: 0,
             capture_health: None,
             ptr_health: None,

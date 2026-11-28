@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Stop monitoring gracefully when stdout fails or its pipe consumer exits.
+  Finish the current poll's persistence accounting, drain SQLite and finalize
+  the session instead of panicking before observed events reach durable sinks.
+  Report stdout failures in summaries and return a nonzero exit status.
 - Bound SQLite shutdown retries with one five-second deadline shared by queued
   events, poll metadata and hostname corrections. A full queue can no longer
   multiply lock waits across the backlog; unfinished transactions roll back,
