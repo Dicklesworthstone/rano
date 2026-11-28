@@ -417,6 +417,9 @@ Dates are checked against the Gregorian calendar. Timestamps accept a known nume
 
 Compare two monitoring sessions and highlight behavioral changes.
 
+Session resolution and all domain, process, and provider counts share one database
+snapshot, so an active monitor can keep writing while the comparison remains consistent.
+
 ```bash
 # Compare two run IDs
 rano diff --old "abc123" --new "def456"
@@ -904,6 +907,11 @@ rano export --format csv --sqlite /path/to/observer.sqlite > export.csv
 | `--fields <list>` | Override default field list (comma-separated) |
 | `--no-header` | Omit CSV header row |
 | `--output <path>` / `-o <path>` | Write to a file instead of stdout; replaces an existing destination |
+
+File exports protect the input SQLite database and its WAL, shared-memory, and
+rollback-journal files, including symbolic-link and hard-link aliases. Choose a
+separate destination for shell redirection too: the shell opens `>` targets before
+rano starts.
 
 ### Output Fields
 

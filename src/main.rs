@@ -9043,6 +9043,10 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     let providers = normalize_providers(&args.providers)?;
     let domain_patterns = normalize_domain_patterns(&args.domain_patterns)?;
 
+    let snapshot = conn
+        .transaction()
+        .map_err(|error| format!("Failed to start export snapshot: {error}"))?;
+    let conn = &snapshot;
     let filter = ExportFilter {
         run_id: args
             .run_id
@@ -9059,14 +9063,6 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
 
     setup_signal_handler();
 
-    let mut writer = open_export_output(&args.output)?;
-    if args.format == ExportFormat::Csv && !args.no_header {
-        let header = format_csv_header(&fields);
-        writer
-            .write_all(header.as_bytes())
-            .map_err(|e| format!("Write error: {}", e))?;
-    }
-
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Query error: {}", e))?;
@@ -9075,6 +9071,14 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     let mut rows = stmt
         .query(params_refs.as_slice())
         .map_err(|e| format!("Query error: {}", e))?;
+
+    let mut writer = open_export_output(&args.output, path)?;
+    if args.format == ExportFormat::Csv && !args.no_header {
+        let header = format_csv_header(&fields);
+        writer
+            .write_all(header.as_bytes())
+            .map_err(|e| format!("Write error: {}", e))?;
+    }
 
     let mut row_count: usize = 0;
     while let Some(row) = rows
@@ -9318,14 +9322,107 @@ fn glob_to_sql_like(pattern: &str) -> String {
     out
 }
 
-fn open_export_output(path: &Option<PathBuf>) -> Result<Box<dyn Write>, String> {
-    if let Some(output_path) = path {
-        let file = fs::File::create(output_path)
-            .map_err(|e| format!("Failed to create output file: {}", e))?;
-        Ok(Box::new(BufWriter::new(file)))
-    } else {
-        Ok(Box::new(BufWriter::new(std::io::stdout())))
+/// Resolve a destination even when the final file does not yet exist. In
+/// particular, a dangling symlink must not create a new SQLite sidecar before
+/// the file-identity check can reject it.
+fn resolve_export_output_path(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = fs::read_link(&path)?;
+                path = if target.is_absolute() {
+                    target
+                } else {
+                    path.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                };
+            }
+            Ok(_) => return fs::canonicalize(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = path.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "output has no file name")
+                })?;
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                return Ok(fs::canonicalize(parent)?.join(name));
+            }
+            Err(error) => return Err(error),
+        }
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "too many symbolic links in output path",
+    ))
+}
+
+fn open_export_output(
+    path: &Option<PathBuf>,
+    sqlite_path: &Path,
+) -> Result<Box<dyn Write>, String> {
+    let Some(output_path) = path else {
+        return Ok(Box::new(BufWriter::new(std::io::stdout())));
+    };
+    let database = fs::canonicalize(sqlite_path)
+        .map_err(|error| format!("Failed to identify SQLite input: {error}"))?;
+    let mut protected = vec![database.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        protected.push(PathBuf::from(name));
+    }
+    let refused = || {
+        format!(
+            "Refusing to overwrite SQLite input or its journal files with an export: {}",
+            output_path.display()
+        )
+    };
+    let resolved = resolve_export_output_path(output_path)
+        .map_err(|error| format!("Failed to resolve output file: {error}"))?;
+    if protected.contains(&resolved) {
+        return Err(refused());
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true);
+    // Linux/macOS can check the opened descriptor's device/inode. Other
+    // platforms conservatively create a new destination instead of replacing
+    // one whose identity cannot be checked here.
+    #[cfg(unix)]
+    options.create(true).truncate(false);
+    #[cfg(not(unix))]
+    options.create_new(true);
+    let file = options
+        .open(output_path)
+        .map_err(|error| format!("Failed to open output file: {error}"))?;
+    let output = file
+        .metadata()
+        .map_err(|error| format!("Failed to identify output file: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        // Compare the opened handle, not just path spellings: hard links and
+        // a symlink changed between resolution and open must remain safe.
+        for source in &protected {
+            match fs::metadata(source) {
+                Ok(input) if input.dev() == output.dev() && input.ino() == output.ino() => {
+                    return Err(refused());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound && source != &database => {}
+                Err(error) => {
+                    return Err(format!("Failed to identify protected SQLite file: {error}"));
+                }
+            }
+        }
+    }
+    if output.is_file() {
+        file.set_len(0)
+            .map_err(|error| format!("Failed to replace output file: {error}"))?;
+    }
+    Ok(Box::new(BufWriter::new(file)))
 }
 
 // ============================================================================
@@ -9374,6 +9471,12 @@ fn compute_session_diff(
     if !threshold_pct.is_finite() || !(0.0..=100.0).contains(&threshold_pct) {
         return Err("diff threshold must be finite and between 0 and 100".to_string());
     }
+    // Resolve both sessions and aggregate their domains, processes and
+    // providers from the same read snapshot while the monitor keeps writing.
+    let snapshot = conn
+        .unchecked_transaction()
+        .map_err(|error| format!("Failed to start diff snapshot: {error}"))?;
+    let conn: &Connection = &snapshot;
     let old_id = resolve_session_reference(conn, old_id)?;
     let new_id = resolve_session_reference(conn, new_id)?;
 
@@ -13388,6 +13491,181 @@ mod tests {
                 .unwrap()
                 .changed_domains
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn session_diff_keeps_one_snapshot_while_another_connection_commits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diff.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE sessions(run_id TEXT PRIMARY KEY);
+                 INSERT INTO sessions VALUES('same');
+                 CREATE TABLE observed_events(run_id TEXT,domain TEXT,comm TEXT,provider TEXT);
+                 INSERT INTO observed_events VALUES('same','before.test','claude','anthropic');
+                 CREATE VIEW events AS SELECT run_id,diff_read(domain) AS domain,comm,provider FROM observed_events;",
+            )
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        let (request, requested) = mpsc::channel();
+        let (finished, complete) = mpsc::channel();
+        let writer_thread = std::thread::spawn(move || {
+            requested.recv_timeout(Duration::from_secs(5)).unwrap();
+            writer
+                .execute(
+                    "INSERT INTO observed_events VALUES('same','during.test','codex','openai')",
+                    [],
+                )
+                .unwrap();
+            finished.send(()).unwrap();
+        });
+        // The view is a deterministic synchronization seam: commit through a
+        // separate real WAL connection while the first domain query is reading.
+        // Subsequent domain/process/provider queries must retain that snapshot.
+        let notified = AtomicBool::new(false);
+        reader
+            .create_scalar_function(
+                "diff_read",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |context| {
+                    if !notified.swap(true, Ordering::SeqCst) {
+                        request
+                            .send(())
+                            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+                        complete
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+                    }
+                    context.get::<String>(0)
+                },
+            )
+            .unwrap();
+        let result = compute_session_diff(&reader, "same", "same", 0.0).unwrap();
+        writer_thread.join().unwrap();
+        assert!(result.new_domains.is_empty(), "{:?}", result.new_domains);
+        assert!(result.removed_domains.is_empty());
+        assert!(result.changed_domains.is_empty());
+        assert!(result.new_processes.is_empty());
+        assert!(result.removed_processes.is_empty());
+        assert!(result.provider_changes.is_empty());
+        assert_eq!(
+            reader
+                .query_row("SELECT COUNT(*) FROM observed_events", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2,
+            "the concurrent commit must become visible after the diff completes"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn file_export_preserves_database_and_journal_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("observer.sqlite");
+        let mut conn = Connection::open(&database).unwrap();
+        init_sqlite(&mut conn).unwrap();
+        write_sqlite_batch(
+            &mut conn,
+            &[create_test_event(
+                "2026-01-01T00:00:00Z",
+                "connect",
+                Provider::Anthropic,
+            )],
+        )
+        .unwrap();
+        let wal = directory.path().join("observer.sqlite-wal");
+        let shm = directory.path().join("observer.sqlite-shm");
+        let journal = directory.path().join("observer.sqlite-journal");
+        fs::write(&journal, b"retained rollback journal sentinel").unwrap();
+        assert!(
+            wal.exists() && shm.exists(),
+            "the WAL fixture must be active"
+        );
+        let source_alias = directory.path().join("source-alias.sqlite");
+        symlink(&database, &source_alias).unwrap();
+
+        for source in [&database, &wal, &shm, &journal] {
+            let saved = fs::read(source).unwrap();
+            let name = source.file_name().unwrap().to_string_lossy();
+            let symbolic = directory.path().join(format!("{name}.symlink"));
+            let hard = directory.path().join(format!("{name}.hardlink"));
+            symlink(source, &symbolic).unwrap();
+            fs::hard_link(source, &hard).unwrap();
+            for output in [source, &symbolic, &hard] {
+                let result = open_export_output(&Some(output.clone()), &source_alias);
+                assert!(
+                    result.is_err(),
+                    "accepted protected output {}",
+                    output.display()
+                );
+                let error = result.err().unwrap();
+                assert!(error.contains("SQLite"), "{error}");
+                assert_eq!(
+                    fs::read(source).unwrap(),
+                    saved,
+                    "changed {}",
+                    source.display()
+                );
+            }
+        }
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn file_export_rejects_uncreated_sidecars_and_keeps_regular_outputs_working() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("observer.sqlite");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE retained(value TEXT); INSERT INTO retained VALUES('safe');",
+        )
+        .unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = directory.path().join(format!("observer.sqlite{suffix}"));
+            let alias = directory.path().join(format!("dangling{suffix}"));
+            symlink(&sidecar, &alias).unwrap();
+            for output in [&sidecar, &alias] {
+                assert!(open_export_output(&Some(output.clone()), &database).is_err());
+                assert!(
+                    !sidecar.exists(),
+                    "created SQLite sidecar {}",
+                    sidecar.display()
+                );
+            }
+        }
+        let output = directory.path().join("events.csv");
+        fs::write(&output, b"replace this longer prior export").unwrap();
+        let alias = directory.path().join("export-link.csv");
+        symlink(&output, &alias).unwrap();
+        let mut writer = open_export_output(&Some(alias), &database).unwrap();
+        writer.write_all(b"a,b\r\n1,2\r\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"a,b\r\n1,2\r\n");
+        let fresh = directory.path().join("new.jsonl");
+        let mut writer = open_export_output(&Some(fresh.clone()), &database).unwrap();
+        writer.write_all(b"{\"event\":\"connect\"}\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"{\"event\":\"connect\"}\n");
+        assert_eq!(
+            conn.query_row("SELECT value FROM retained", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "safe"
         );
     }
 
