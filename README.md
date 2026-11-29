@@ -632,6 +632,12 @@ As checked on 2026-10-14, the general CI, distribution, release automation and i
 
 rano watches for connection-churn storms (rapid reconnects to the same endpoint from the same process) and warns once per source per window. TCP and UDP have separate histories and cooldowns. Process identity includes the kernel start time, so a reused PID cannot inherit an earlier process's retry history.
 
+Changes to a socket's owner, monitored root or provider can create new attribution
+episodes in the event history. Those changes do not enter retry history while
+the same kernel socket, transport and local/remote endpoints remain observed.
+Retry detection uses sampled socket closures; reconnects entirely between polls
+can still be missed.
+
 ```bash
 # Warn when 5+ closes to one endpoint occur within 30 seconds
 rano --pattern claude --retry-threshold 5 --retry-window-ms 30000

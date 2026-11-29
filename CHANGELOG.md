@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Prevent owner, root and provider changes on an observed socket from triggering
+  false retry warnings. Retry history and TCP flow retirement now consult socket
+  continuity in the current poll; attribution episodes remain recorded, and real
+  TCP/UDP closures retain independent retry histories and cooldowns.
 - Stop monitoring gracefully when stdout fails or its pipe consumer exits.
   Finish the current poll's persistence accounting, drain SQLite and finalize
   the session instead of panicking before observed events reach durable sinks.

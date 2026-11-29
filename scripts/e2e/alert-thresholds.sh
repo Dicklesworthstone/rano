@@ -238,6 +238,83 @@ for name, flags, expected in cases:
             monitor.send_signal(signal.SIGINT);monitor.wait(timeout=20)
         holder.terminate();holder.wait(timeout=5)
 
+# Provider attribution can change while one kernel socket stays established.
+# These remain separate stored episodes, but must never enter retry history.
+if sys.platform == 'linux':
+    case = root / 'retry-held-socket'; case.mkdir()
+    listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
+    listener.settimeout(5)
+    # Keep provider markers out of argv: the only changing input is the comm
+    # name delivered over stdin, while the child holds the same descriptor.
+    holder_code = '''import ctypes,json,os,socket,sys
+current=socket.create_connection(('127.0.0.1',int(sys.argv[1])))
+libc=ctypes.CDLL(None)
+for line in sys.stdin:
+ name=line.strip()
+ assert libc.prctl(15,name.encode(),0,0,0)==0
+ print(json.dumps({'pid':os.getpid(),'comm':name,'inode':os.fstat(current.fileno()).st_ino,'local':current.getsockname(),'remote':current.getpeername()}),flush=True)
+'''
+    holder = subprocess.Popen(['python3', '-u', '-c', holder_code,
+        str(listener.getsockname()[1])], executable=sys.executable,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    accepted = None
+    monitor = None
+    identities = []
+    try:
+        accepted = listener.accept()[0]
+        holder.stdin.write('claude\n');holder.stdin.flush()
+        identities.append(json.loads(holder.stdout.readline()))
+        command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants', '--interval-ms', '20',
+            '--json', '--no-banner', '--no-dns', '--stats-interval-ms', '0',
+            '--sqlite', str(case/'events.sqlite'), '--log-format', 'json', '--log-file', str(case/'file.jsonl'),
+            '--retry-threshold', '3', '--retry-window-ms', '60000']
+        with (case/'stdout.jsonl').open('w') as stdout, (case/'stderr').open('w') as stderr:
+            monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+            for episode, name in enumerate(['claude', 'codex', 'claude', 'codex', 'claude'], start=1):
+                if episode > 1:
+                    holder.stdin.write(name+'\n');holder.stdin.flush()
+                    identities.append(json.loads(holder.stdout.readline()))
+                until(lambda: sum(row.get('event')=='connect' for row in records(case/'stdout.jsonl'))==episode
+                    and sum(row.get('event')=='close' for row in records(case/'stdout.jsonl'))==episode-1,
+                    monitor, f'held-socket attribution episode {episode}')
+                inode = identities[-1]['inode']
+                kernel = [line.split() for line in Path(f'/proc/{holder.pid}/net/tcp').read_text().splitlines()[1:]
+                    if line.split()[9]==str(inode)]
+                assert len(kernel)==1 and kernel[0][3]=='01', 'held TCP socket stopped being established'
+                identities[-1]['kernel_tuple'] = kernel[0][1:3]
+            assert len({item['inode'] for item in identities})==1, 'fixture reconnected instead of changing metadata'
+            assert len({tuple(item['local']) for item in identities})==1
+            assert len({tuple(item['remote']) for item in identities})==1
+            assert len({tuple(item['kernel_tuple']) for item in identities})==1
+            assert holder.poll() is None, 'socket holder exited before monitor shutdown'
+            monitor.send_signal(signal.SIGTERM);assert monitor.wait(timeout=5)==0
+        (case/'held-identities.json').write_text(json.dumps(identities, indent=2))
+        output = records(case/'stdout.jsonl')
+        events = [row for row in output if row.get('event') in ('connect', 'close')]
+        providers = [row['provider'] for row in events if row['event']=='connect']
+        assert providers==['anthropic','openai','anthropic','openai','anthropic'], providers
+        assert {json.loads(row['ownership_json'])['inode'] for row in events}=={str(identities[0]['inode'])}
+        for path in [case/'stdout.jsonl', case/'file.jsonl']:
+            assert not any(row.get('type')=='retry_warning' for row in records(path)), f'false retry warning in {path}'
+        with sqlite3.connect(case/'events.sqlite') as conn:
+            count = conn.execute('SELECT count(*) FROM events').fetchone()[0]
+            retry_rows = conn.execute('SELECT count(*) FROM events WHERE retry_count IS NOT NULL').fetchone()[0]
+        summary = next(row['summary'] for row in reversed(output) if 'summary' in row)
+        assert count==9 and retry_rows==0, 'attribution turnover polluted durable retry history'
+        assert summary['connects']==5 and summary['closes']==4, 'attribution episodes were lost'
+        assert summary['sqlite']['persisted']==9 and summary['sqlite_dropped']==0 and summary['observation_errors']==0
+        print('  PASS held socket: five attribution episodes, one established inode/flow, no stdout/file/SQLite retry warning')
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try: monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired: monitor.kill();monitor.wait()
+        holder.terminate();holder.wait(timeout=5)
+        if accepted is not None: accepted.close()
+        listener.close()
+else:
+    print('  SKIP held-socket provider turnover: requires Linux prctl and /proc socket identity')
+
 # TCP and UDP may share a port and PID, but must have separate retry histories
 # and cooldowns. Every open/close is acknowledged by actual observer output.
 case = root / 'retry-transports'; case.mkdir()
@@ -245,7 +322,7 @@ listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
 listener.settimeout(5)
 datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 datagram.bind(listener.getsockname())
-holder_code = '''import json,socket,sys
+holder_code = '''import json,os,socket,sys
 port=int(sys.argv[1]);current=None
 print(json.dumps({'ready':True}),flush=True)
 for line in sys.stdin:
@@ -253,6 +330,7 @@ for line in sys.stdin:
  if command in ('tcp','udp'):
   current=socket.socket(socket.AF_INET,socket.SOCK_STREAM if command=='tcp' else socket.SOCK_DGRAM)
   current.connect(('127.0.0.1',port))
+  print(json.dumps({'proto':command,'inode':os.fstat(current.fileno()).st_ino,'local':current.getsockname(),'remote':current.getpeername()}),flush=True)
  elif command=='close':
   current.close();current=None
 '''
@@ -261,6 +339,7 @@ holder = subprocess.Popen(['python3', '-u', '-c', holder_code,
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 json.loads(holder.stdout.readline())
 monitor = None
+identities = []
 try:
     command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants', '--interval-ms', '20',
         '--json', '--no-banner', '--no-dns', '--include-udp', '--stats-interval-ms', '0',
@@ -270,6 +349,7 @@ try:
         monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
         for cycle, proto in enumerate(['tcp', 'tcp', 'udp', 'udp', 'udp', 'tcp']):
             holder.stdin.write(proto+'\n');holder.stdin.flush()
+            identities.append(json.loads(holder.stdout.readline()))
             accepted = listener.accept()[0] if proto=='tcp' else None
             try:
                 until(lambda: sum(row.get('event')=='connect' for row in records(case/'stdout.jsonl'))==cycle+1,
@@ -283,6 +363,10 @@ try:
             expected = [] if cycle<4 else ['udp'] if cycle==4 else ['udp','tcp']
             assert [row.get('proto') for row in warnings]==expected, 'retry histories or cooldowns crossed transports'
         monitor.send_signal(signal.SIGINT);assert monitor.wait(timeout=5)==0
+    (case/'reconnected-identities.json').write_text(json.dumps(identities, indent=2))
+    if sys.platform == 'linux':
+        for proto in ['tcp', 'udp']:
+            assert len({item['inode'] for item in identities if item['proto']==proto})==3, f'{proto} fixture did not replace sockets'
     output = records(case/'stdout.jsonl')
     warnings = [row for row in output if row.get('type')=='retry_warning']
     assert all(row['count']==3 and row['pid']==holder.pid and int(row['process_start_time'])>0 for row in warnings)
@@ -352,5 +436,6 @@ e2e_info "  - --no-alerts flag disables alerting"
 e2e_info "  - Alert cooldown is configurable"
 e2e_info "  - Multiple domain patterns supported"
 e2e_info "  - Combined alert configuration works"
+e2e_info "  - Held-socket provider changes preserve episodes without false retry warnings (Linux)"
 e2e_info "  - Retry histories and cooldowns remain independent across TCP/UDP"
 e2e_info "  - SIGTERM promptly finalizes durable sinks during a long poll interval"

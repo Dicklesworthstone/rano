@@ -3106,15 +3106,18 @@ fn main() {
             .filter(|k| !seen_keys.contains(*k))
             .cloned()
             .collect();
+        // Attribution changes create new episodes for a socket that may still
+        // be open. Only this poll's retained/observed keys can establish that
+        // continuity; `active` also contains other stale attribution episodes.
+        let seen_sockets: HashSet<_> = if stale_keys.is_empty() {
+            HashSet::new()
+        } else {
+            seen_keys.iter().map(observed_socket_key).collect()
+        };
         for key in stale_keys {
             if let Some(info) = active.remove(&key) {
-                if key.proto == Proto::Tcp
-                    && !active.keys().any(|other| {
-                        other.proto == Proto::Tcp
-                            && other.inode == key.inode
-                            && socket_flow(other) == socket_flow(&key)
-                    })
-                {
+                let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
+                if key.proto == Proto::Tcp && !socket_continues {
                     if let Some(cache) = &mut domain_cache {
                         cache.retire_flow(socket_flow(&key), key.inode, now);
                     }
@@ -3125,8 +3128,10 @@ fn main() {
                     .ok();
 
                 let ts = now_rfc3339();
-                // Track retry pattern on close events
-                let retry_warning = (key.socket_kind == SocketKind::Connection)
+                // A closed attribution episode is not a retry when the same
+                // sampled socket is still present under another owner/provider.
+                let retry_warning = (key.socket_kind == SocketKind::Connection
+                    && !socket_continues)
                     .then(|| {
                         retry_tracker.track_connection(
                             key.remote_ip,
@@ -8246,6 +8251,10 @@ fn socket_flow(key: &ConnKey) -> pcap_capture::FlowKey {
         remote_ip: key.remote_ip,
         remote_port: key.remote_port,
     }
+}
+
+fn observed_socket_key(key: &ConnKey) -> (u64, Proto, SocketKind, pcap_capture::FlowKey) {
+    (key.inode, key.proto, key.socket_kind, socket_flow(key))
 }
 
 fn resolve_observed_domain(
@@ -17922,6 +17931,81 @@ mod tests {
 
         // A pre-existing shutdown request must also bypass even huge intervals.
         wait_for_next_poll(Duration::MAX, &running);
+    }
+
+    type ConnKeyChange = (&'static str, fn(&mut ConnKey));
+
+    #[test]
+    fn socket_continuity_survives_current_attribution_turnover() {
+        let mut original =
+            create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
+        original.inode = 123;
+        let changes: [ConnKeyChange; 6] = [
+            ("primary owner", |key| key.process.pid += 1),
+            ("process start time", |key| key.process.start_time += 1),
+            ("monitored root", |key| key.root.pid += 1),
+            ("root start time", |key| key.root.start_time += 1),
+            ("provider", |key| key.provider = Provider::OpenAI),
+            ("provider origin", |key| {
+                key.provider_origin = Some(key.root)
+            }),
+        ];
+        for (label, change) in changes {
+            let mut current = original.clone();
+            change(&mut current);
+            let seen_keys = HashSet::from([current]);
+            assert!(
+                !seen_keys.contains(&original),
+                "{label} must still start a new attribution episode"
+            );
+            let seen_sockets: HashSet<_> = seen_keys.iter().map(observed_socket_key).collect();
+            assert!(
+                seen_sockets.contains(&observed_socket_key(&original)),
+                "{label} alone must not retire the flow or enter retry history"
+            );
+        }
+    }
+
+    #[test]
+    fn socket_continuity_requires_current_inode_transport_kind_and_full_flow() {
+        let mut original =
+            create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
+        original.inode = 123;
+        let mut stale_owner = original.clone();
+        stale_owner.process.pid += 1;
+        let active = HashSet::from([original.clone(), stale_owner]);
+        let seen_keys: HashSet<ConnKey> = HashSet::new();
+        let seen_sockets: HashSet<_> = seen_keys.iter().map(observed_socket_key).collect();
+        for key in &active {
+            assert!(
+                !seen_sockets.contains(&observed_socket_key(key)),
+                "another stale attribution episode is not current socket evidence"
+            );
+        }
+
+        let changes: [ConnKeyChange; 7] = [
+            ("inode", |key| key.inode += 1),
+            ("transport", |key| key.proto = Proto::Udp),
+            ("socket kind", |key| key.socket_kind = SocketKind::Listener),
+            ("local IP", |key| {
+                key.local_ip = "127.0.0.2".parse().unwrap()
+            }),
+            ("local port", |key| key.local_port += 1),
+            ("remote IP", |key| {
+                key.remote_ip = "8.8.4.4".parse().unwrap()
+            }),
+            ("remote port", |key| key.remote_port += 1),
+        ];
+        for (label, change) in changes {
+            let mut current = original.clone();
+            change(&mut current);
+            let seen_keys = HashSet::from([current]);
+            let seen_sockets: HashSet<_> = seen_keys.iter().map(observed_socket_key).collect();
+            assert!(
+                !seen_sockets.contains(&observed_socket_key(&original)),
+                "a different {label} must not hide a sampled socket closure"
+            );
+        }
     }
 
     #[test]
