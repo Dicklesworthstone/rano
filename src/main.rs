@@ -9994,6 +9994,11 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     let providers = normalize_providers(&args.providers)?;
     let domain_patterns = normalize_domain_patterns(&args.domain_patterns)?;
 
+    setup_signal_handler();
+    configure_export_cancellation(&mut conn, || RUNNING.load(Ordering::SeqCst))
+        .map_err(|error| format!("Failed to configure export cancellation: {error}"))?;
+    ensure_export_running(&RUNNING)?;
+
     let snapshot = conn
         .transaction()
         .map_err(|error| format!("Failed to start export snapshot: {error}"))?;
@@ -10030,7 +10035,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     }
     let (sql, params) = build_export_query(&filter, &projection);
 
-    setup_signal_handler();
+    ensure_export_running(&RUNNING)?;
 
     let mut stmt = conn
         .prepare(&sql)
@@ -10041,40 +10046,94 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         .query(params_refs.as_slice())
         .map_err(|e| format!("Query error: {}", e))?;
 
+    // Do not replace an existing destination after cancellation has already
+    // been requested. A signal during streaming must leave a failed export,
+    // never a successful but incomplete archive.
+    ensure_export_running(&RUNNING)?;
     let mut writer = open_export_output(&args.output, path)?;
-    if args.format == ExportFormat::Csv && !args.no_header {
-        let header = format_csv_header(&fields);
-        writer
-            .write_all(header.as_bytes())
-            .map_err(|e| format!("Write error: {}", e))?;
-    }
+    write_export_rows(
+        &mut rows,
+        &fields,
+        args.format,
+        args.no_header,
+        &mut writer,
+        &RUNNING,
+    )
+}
 
-    let mut row_count: usize = 0;
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| format!("Failed to read row: {}", e))?
-    {
-        if !RUNNING.load(Ordering::SeqCst) {
-            break;
-        }
-        let values =
-            row_to_values(row, &fields).map_err(|e| format!("Failed to read row: {}", e))?;
-        let line = match args.format {
-            ExportFormat::Csv => format_csv_row(&values),
-            ExportFormat::Jsonl => format_jsonl_row(&values),
-        };
-        writer
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("Write error: {}", e))?;
-        row_count += 1;
-        #[allow(clippy::manual_is_multiple_of)]
-        if row_count % 1000 == 0 {
-            writer.flush().map_err(|e| format!("Write error: {}", e))?;
-        }
+fn ensure_export_running(running: &AtomicBool) -> Result<(), String> {
+    if running.load(Ordering::SeqCst) {
+        Ok(())
+    } else {
+        Err("Export interrupted; output may be partial".to_string())
     }
+}
 
-    writer.flush().map_err(|e| format!("Write error: {}", e))?;
-    Ok(())
+/// Check the SQLite VM as well as the row-writing loop: filtered-out rows and
+/// sorting can otherwise do substantial work before returning even one row.
+fn configure_export_cancellation(
+    conn: &mut Connection,
+    running: impl Fn() -> bool + Send + 'static,
+) -> rusqlite::Result<()> {
+    conn.progress_handler(1000, Some(move || !running()))
+}
+
+fn write_export_rows(
+    rows: &mut rusqlite::Rows<'_>,
+    fields: &[String],
+    format: ExportFormat,
+    no_header: bool,
+    writer: &mut impl Write,
+    running: &AtomicBool,
+) -> Result<(), String> {
+    let result: Result<(), String> = (|| {
+        ensure_export_running(running)?;
+        if format == ExportFormat::Csv && !no_header {
+            writer
+                .write_all(format_csv_header(fields).as_bytes())
+                .map_err(|error| format!("Write error: {error}"))?;
+        }
+
+        let mut row_count: usize = 0;
+        loop {
+            ensure_export_running(running)?;
+            let next = rows.next().map_err(|error| {
+                ensure_export_running(running)
+                    .err()
+                    .unwrap_or_else(|| format!("Failed to read row: {error}"))
+            })?;
+            ensure_export_running(running)?;
+            let Some(row) = next else {
+                break;
+            };
+            let values = row_to_values(row, fields)
+                .map_err(|error| format!("Failed to read row: {error}"))?;
+            let line = match format {
+                ExportFormat::Csv => format_csv_row(&values),
+                ExportFormat::Jsonl => format_jsonl_row(&values),
+            };
+            writer
+                .write_all(line.as_bytes())
+                .map_err(|error| format!("Write error: {error}"))?;
+            row_count += 1;
+            #[allow(clippy::manual_is_multiple_of)]
+            if row_count % 1000 == 0 {
+                writer
+                    .flush()
+                    .map_err(|error| format!("Write error: {error}"))?;
+            }
+        }
+        Ok(())
+    })();
+
+    // Preserve already formatted records on cancellation and query failure,
+    // while still returning the failure to scripts consuming this archive.
+    let flushed = writer
+        .flush()
+        .map_err(|error| format!("Write error: {error}"));
+    result?;
+    ensure_export_running(running)?;
+    flushed
 }
 
 fn default_export_fields() -> Vec<String> {
@@ -15289,6 +15348,205 @@ mod tests {
             2,
             "the concurrent commit must become visible after the diff completes"
         );
+    }
+
+    #[test]
+    fn export_cancellation_flushes_partial_records_and_returns_failure() {
+        struct CancelAfterWrite<'a> {
+            bytes: Vec<u8>,
+            writes_left: usize,
+            running: &'a AtomicBool,
+            flushed: bool,
+        }
+        impl Write for CancelAfterWrite<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                self.writes_left -= 1;
+                if self.writes_left == 0 {
+                    self.running.store(false, Ordering::SeqCst);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO events(ts,event,provider) VALUES \
+             ('2026-01-01T00:00:00Z','connect','anthropic'), \
+             ('2026-01-01T00:00:01Z','close','anthropic');",
+        )
+        .unwrap();
+        let fields = vec!["event".to_string()];
+        for (format, writes_left, expected) in [
+            (ExportFormat::Csv, 2, "event\r\nconnect\r\n"),
+            (ExportFormat::Jsonl, 1, "{\"event\":\"connect\"}\n"),
+        ] {
+            let running = AtomicBool::new(true);
+            let mut writer = CancelAfterWrite {
+                bytes: Vec::new(),
+                writes_left,
+                running: &running,
+                flushed: false,
+            };
+            let mut stmt = conn
+                .prepare("SELECT event FROM events ORDER BY id")
+                .unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let error = write_export_rows(&mut rows, &fields, format, false, &mut writer, &running)
+                .unwrap_err();
+            assert_eq!(error, "Export interrupted; output may be partial");
+            assert_eq!(writer.bytes, expected.as_bytes());
+            assert!(
+                writer.flushed,
+                "cancelled output must retain complete buffered rows"
+            );
+
+            let mut stmt = conn
+                .prepare("SELECT event FROM events ORDER BY id")
+                .unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let mut untouched = Vec::new();
+            assert!(
+                write_export_rows(&mut rows, &fields, format, false, &mut untouched, &running)
+                    .is_err()
+            );
+            assert!(
+                untouched.is_empty(),
+                "pre-cancelled export must not emit a header"
+            );
+        }
+    }
+
+    #[test]
+    fn export_cancellation_interrupts_sql_work_before_first_row() {
+        let mut conn = setup_test_db();
+        conn.execute_batch(
+            "WITH RECURSIVE source(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM source WHERE n<10000) \
+             INSERT INTO events(ts,event,provider) \
+             SELECT '2026-01-01T00:00:00Z','connect','anthropic' FROM source;",
+        )
+        .unwrap();
+
+        for sql in [
+            "SELECT event FROM events ORDER BY rano_utc(ts),id",
+            // LOWER matches the export's actual provider filter and avoids an
+            // index-only empty result: every stored row must be inspected, but
+            // none reaches either the timestamp function or the row writer.
+            "SELECT event FROM events WHERE LOWER(provider)='absent' ORDER BY rano_utc(ts),id",
+        ] {
+            let running = Arc::new(AtomicBool::new(true));
+            let callbacks = Arc::new(AtomicU64::new(0));
+            let query_running = running.clone();
+            let query_callbacks = callbacks.clone();
+            configure_export_cancellation(&mut conn, move || {
+                if query_callbacks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    query_running.store(false, Ordering::SeqCst);
+                }
+                query_running.load(Ordering::SeqCst)
+            })
+            .unwrap();
+
+            {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                let mut output = Vec::new();
+                let error = write_export_rows(
+                    &mut rows,
+                    &["event".to_string()],
+                    ExportFormat::Jsonl,
+                    true,
+                    &mut output,
+                    &running,
+                )
+                .unwrap_err();
+                assert_eq!(error, "Export interrupted; output may be partial");
+                assert!(
+                    output.is_empty(),
+                    "cancelled SQL must not return a data row"
+                );
+            }
+            assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        }
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            10000,
+            "cancellation must not modify the archive"
+        );
+    }
+
+    #[test]
+    fn export_checks_cancellation_after_final_flush_and_keeps_write_errors() {
+        struct CancelOnFlush<'a>(&'a AtomicBool);
+        impl Write for CancelOnFlush<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct BrokenPipe;
+        impl Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "closed export pipe",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let conn = setup_test_db();
+        let mut stmt = conn.prepare("SELECT event FROM events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let running = AtomicBool::new(true);
+        let error = write_export_rows(
+            &mut rows,
+            &["event".to_string()],
+            ExportFormat::Csv,
+            false,
+            &mut CancelOnFlush(&running),
+            &running,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Export interrupted; output may be partial");
+
+        let mut stmt = conn.prepare("SELECT event FROM events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let error = write_export_rows(
+            &mut rows,
+            &["event".to_string()],
+            ExportFormat::Csv,
+            false,
+            &mut BrokenPipe,
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert_eq!(error, "Write error: closed export pipe");
+
+        let mut stmt = conn.prepare("SELECT event FROM events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut output = Vec::new();
+        write_export_rows(
+            &mut rows,
+            &["event".to_string()],
+            ExportFormat::Csv,
+            false,
+            &mut output,
+            &AtomicBool::new(true),
+        )
+        .unwrap();
+        assert_eq!(output, b"event\r\n");
     }
 
     #[test]

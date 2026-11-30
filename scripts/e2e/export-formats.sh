@@ -248,6 +248,106 @@ if [ "${JSONL_EMPTY_LINES}" -ne 0 ]; then
 fi
 e2e_info "PASS: Empty JSONL produces no output"
 
+# Test 13: Cancel an export only after real records reach a deliberately
+# backpressured pipe. A zero exit would falsely certify an incomplete archive.
+e2e_section "Test 13: Interrupted exports fail with explicit partial-output diagnostics"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "export cancellation matrix failed; inspect retained captures"
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+binary = str(Path(sys.argv[1]).resolve())
+artifacts = Path(tempfile.mkdtemp(prefix='export-cancellation-', dir=sys.argv[2]))
+database = artifacts / 'history.sqlite'
+count = 2048
+command_line = 'claude --description="value,with,commas" ' + 'x' * 2048
+with sqlite3.connect(database) as connection:
+    connection.execute('CREATE TABLE events (id INTEGER PRIMARY KEY, ts TEXT, provider TEXT, cmdline TEXT)')
+    connection.executemany('INSERT INTO events VALUES (?,?,?,?)',
+                          ((index + 1, '2026-01-01T00:00:00Z', 'anthropic', command_line)
+                           for index in range(count)))
+original_hash = hashlib.sha256(database.read_bytes()).hexdigest()
+
+def records(data, format_name):
+    text = data.decode('utf-8')
+    if format_name == 'csv':
+        return list(csv.DictReader(io.StringIO(text)))
+    return [json.loads(line) for line in text.splitlines()]
+
+for format_name in ('csv', 'jsonl'):
+    command = [binary, 'export', '--format', format_name, '--sqlite', str(database),
+               '--fields', 'ts,provider,cmdline']
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        name = f'{format_name}-{signum.name}'
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=15), f'{name}: no records reached the output pipe'
+            prefix = os.read(process.stdout.fileno(), 4096)
+            assert b'\n' in prefix, f'{name}: cancellation requires a real completed output record'
+            assert process.poll() is None, f'{name}: export finished before interruption'
+            process.send_signal(signum)
+            remainder, errors = process.communicate(timeout=15)
+            data = prefix + remainder
+            (artifacts / f'{name}.out').write_bytes(data)
+            (artifacts / f'{name}.err').write_bytes(errors)
+            partial = records(data, format_name)
+            assert 0 < len(partial) < count, (name, 'expected partial records', len(partial))
+            assert process.returncode > 0, (name, 'cancelled export reported success', process.returncode)
+            assert b'Export interrupted' in errors and b'partial' in errors, (name, errors)
+            assert all(row['cmdline'] == command_line for row in partial), name
+            print(f'PASS {name}: exit={process.returncode}, complete partial rows={len(partial)}/{count}')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            process.stdout.close()
+            process.stderr.close()
+
+    # Positive controls: an ordinary consumer and an explicit file destination
+    # must still receive every row, and source history must remain untouched.
+    completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    (artifacts / f'{format_name}-complete.out').write_bytes(completed.stdout)
+    (artifacts / f'{format_name}-complete.err').write_bytes(completed.stderr)
+    complete_records = records(completed.stdout, format_name)
+    assert completed.returncode == 0, completed.stderr
+    assert len(complete_records) == count
+    assert all(row['cmdline'] == command_line for row in complete_records)
+    destination = artifacts / f'complete.{format_name}'
+    completed_file = subprocess.run(command + ['--output', str(destination)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    assert completed_file.returncode == 0, completed_file.stderr
+    assert destination.read_bytes() == completed.stdout
+    print(f'PASS {format_name}: complete pipe/file outputs contain all {count} rows')
+
+    broken = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    broken.stdout.close()
+    try:
+        broken.wait(timeout=15)
+        errors = broken.stderr.read()
+        (artifacts / f'{format_name}-broken-pipe.err').write_bytes(errors)
+        assert broken.returncode > 0 and b'Write error' in errors, (broken.returncode, errors)
+        assert b'panicked' not in errors, errors
+    finally:
+        if broken.poll() is None:
+            broken.kill()
+            broken.wait(timeout=5)
+        broken.stderr.close()
+
+assert hashlib.sha256(database.read_bytes()).hexdigest() == original_hash
+print(f'PASS cancellation/complete/broken-pipe matrix; evidence retained at {artifacts}')
+PY
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E export format tests passed"
@@ -263,3 +363,5 @@ e2e_info "  - --no-header option"
 e2e_info "  - Empty result set handling"
 e2e_info "  - Special characters escaped"
 e2e_info "  - Combined filters"
+e2e_info "  - SIGINT/SIGTERM cancellation with nonzero exit and intact partial records"
+e2e_info "  - Complete file/pipe outputs and explicit broken-pipe failures"

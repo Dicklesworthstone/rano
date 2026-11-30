@@ -78,6 +78,15 @@ Consistent with `rano report`:
   or ambiguous references fail. Time boundaries use strict normalized UTC,
   with inclusive start and exclusive end, and invalid/reversed ranges fail.
 
+### Interrupted Exports
+
+SIGINT or SIGTERM stops an export with a nonzero exit and an explicit
+`Export interrupted; output may be partial` diagnostic. Already formatted
+records are flushed when the destination remains writable; retained output is
+not a complete archive. Cancellation is checked during SQLite query work,
+including scans that match no rows, as well as while writing records and after
+the final flush. Ordinary output write failures also produce a nonzero exit.
+
 ## Field Order and Names
 
 ### Default Field List (19 fields)
