@@ -2262,12 +2262,45 @@ struct ProcStat {
     comm: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParentLink {
+    Root,
+    Missing(u32),
+    Observed(ProcessIdentity),
+    Inconsistent(ProcessIdentity),
+}
+
+/// Linux start times are monotonic ticks since boot: an ancestor cannot be born
+/// after its descendant. Equal ticks are common for a quick fork and are valid.
+/// Darwin identities use wall time, whose ordering can change with the clock.
+fn ancestor_start_is_possible(ancestor: ProcessIdentity, descendant: ProcessIdentity) -> bool {
+    !cfg!(target_os = "linux") || ancestor.start_time <= descendant.start_time
+}
+
 #[derive(Default)]
 struct ProcessSnapshot {
     stat: HashMap<u32, ProcStat>,
     meta: HashMap<u32, PidMeta>,
     unreadable_arguments: HashSet<u32>,
     enumeration_error: Option<String>,
+}
+
+impl ProcessSnapshot {
+    fn parent_link(&self, child: &ProcStat) -> ParentLink {
+        if child.ppid == 0 {
+            return ParentLink::Root;
+        }
+        let Some(parent) = self.stat.get(&child.ppid) else {
+            return ParentLink::Missing(child.ppid);
+        };
+        if ancestor_start_is_possible(parent.identity, child.identity) {
+            ParentLink::Observed(parent.identity)
+        } else {
+            // A numeric PPID can outlive that generation in a sequential /proc
+            // snapshot. Never attach the child to its parent's replacement.
+            ParentLink::Inconsistent(parent.identity)
+        }
+    }
 }
 
 struct AncestryEntry {
@@ -2341,11 +2374,10 @@ fn ancestry_identities(pid: u32, snapshot: &ProcessSnapshot) -> Vec<ProcessIdent
             break;
         };
         chain.push(stat.identity);
-        let ppid = stat.ppid;
-        if ppid == 0 {
+        let ParentLink::Observed(parent) = snapshot.parent_link(stat) else {
             break;
-        }
-        current = ppid;
+        };
+        current = parent.pid;
     }
 
     chain.reverse();
@@ -7739,7 +7771,9 @@ fn excluded_processes(patterns: &[String], snapshot: &ProcessSnapshot) -> HashSe
 fn collect_descendants(roots: &[u32], snapshot: &ProcessSnapshot) -> HashSet<u32> {
     let mut parent_map: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&pid, stat) in &snapshot.stat {
-        parent_map.entry(stat.ppid).or_default().push(pid);
+        if let ParentLink::Observed(parent) = snapshot.parent_link(stat) {
+            parent_map.entry(parent.pid).or_default().push(pid);
+        }
     }
 
     let mut set: HashSet<u32> = HashSet::new();
@@ -7791,7 +7825,10 @@ fn monitored_roots(
                 result.insert(pid, stat.identity);
                 break;
             }
-            current = stat.ppid;
+            let ParentLink::Observed(parent) = snapshot.parent_link(stat) else {
+                break;
+            };
+            current = parent.pid;
         }
     }
     result
@@ -7821,6 +7858,10 @@ fn preserve_unobservable_keys<'a>(
 ) -> HashSet<ConnKey> {
     keys.filter(|key| {
         unobservable.contains(&key.process.pid)
+            && ancestor_start_is_possible(key.root, key.process)
+            && key
+                .provider_origin
+                .is_none_or(|origin| ancestor_start_is_possible(origin, key.process))
             && [Some(key.process), Some(key.root), key.provider_origin]
                 .into_iter()
                 .flatten()
@@ -7913,7 +7954,20 @@ fn unobservable_processes(
             {
                 break;
             }
-            current = stat.ppid;
+            match snapshot.parent_link(stat) {
+                ParentLink::Root => break,
+                ParentLink::Missing(parent_pid) => current = parent_pid,
+                ParentLink::Observed(parent) => current = parent.pid,
+                ParentLink::Inconsistent(parent) => {
+                    errors.entry(process.pid).or_insert_with(|| {
+                        format!(
+                            "cannot attribute tracked PID {}: parent PID {} started after child PID {}; process snapshot inconsistent; preserving prior socket observations",
+                            process.pid, parent.pid, stat.identity.pid
+                        )
+                    });
+                    break;
+                }
+            }
         }
     }
     errors.into_iter().collect()
@@ -8189,20 +8243,23 @@ fn resolve_provider_meta(
         };
         let mut meta = original.clone();
         if meta.provider == Provider::Unknown {
-            let mut current = snapshot.stat.get(&pid).map(|stat| stat.ppid).unwrap_or(0);
+            let mut current = pid;
             let mut seen = HashSet::from([pid]);
-            while monitored.contains_key(&current) && seen.insert(current) {
-                let Some(stat) = snapshot.stat.get(&current) else {
+            while let Some(stat) = snapshot.stat.get(&current) {
+                let ParentLink::Observed(parent) = snapshot.parent_link(stat) else {
                     break;
                 };
-                if let Some(ancestor) = snapshot.meta.get(&current) {
+                if !monitored.contains_key(&parent.pid) || !seen.insert(parent.pid) {
+                    break;
+                }
+                if let Some(ancestor) = snapshot.meta.get(&parent.pid) {
                     if ancestor.provider != Provider::Unknown {
                         meta.provider = ancestor.provider;
-                        meta.provider_origin = Some(stat.identity);
+                        meta.provider_origin = Some(parent);
                         break;
                     }
                 }
-                current = stat.ppid;
+                current = parent.pid;
             }
         }
         resolved.insert(pid, meta);
@@ -17468,6 +17525,220 @@ mod tests {
         assert_eq!(monitored[&3], snapshot.stat[&3].identity);
         assert_eq!(monitored[&4], snapshot.stat[&3].identity);
         assert!(!monitored.contains_key(&5));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reused_parent_does_not_adopt_an_older_child_or_its_subtree() {
+        let mut snapshot = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (10, 1, 300, "claude"),
+            (20, 10, 200, "helper"),
+            (21, 20, 220, "worker"),
+            (30, 10, 310, "valid-child"),
+            (5, 10, 320, "pid-wrapped-child"),
+            (40, 1, 100, "codex"),
+            (41, 40, 110, "other-worker"),
+        ]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        assert_eq!(
+            collect_descendants(&[10], &snapshot),
+            HashSet::from([5, 10, 30])
+        );
+        assert_eq!(
+            excluded_processes(&["claude".to_string()], &snapshot),
+            HashSet::from([5, 10, 30]),
+            "a replacement parent cannot exclude an unrelated older subtree"
+        );
+        assert_eq!(
+            excluded_processes(&["helper".to_string()], &snapshot),
+            HashSet::from([20, 21]),
+            "the older subtree keeps its own valid exclusion boundary"
+        );
+        let selected = monitored_roots(&[10, 40], false, &snapshot, &HashSet::new());
+        assert_eq!(
+            selected.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([5, 10, 30, 40, 41])
+        );
+
+        // Explicitly selecting the older child still observes it, but cannot
+        // borrow the unrelated replacement parent's provider or root identity.
+        let selected = monitored_roots(&[10, 20, 40], false, &snapshot, &HashSet::new());
+        assert_eq!(selected[&20], snapshot.stat[&20].identity);
+        assert_eq!(selected[&21], snapshot.stat[&20].identity);
+        let providers = resolve_provider_meta(&selected, &snapshot);
+        for pid in [20, 21] {
+            assert_eq!(providers[&pid].provider, Provider::Unknown);
+            assert_eq!(providers[&pid].provider_origin, None);
+        }
+        assert_eq!(providers[&30].provider, Provider::Anthropic);
+        assert_eq!(providers[&5].provider, Provider::Anthropic);
+        assert_eq!(providers[&41].provider, Provider::OpenAI);
+        assert_eq!(
+            ancestry_identities(21, &snapshot),
+            [snapshot.stat[&20].identity, snapshot.stat[&21].identity]
+        );
+    }
+
+    #[test]
+    fn equal_start_ticks_and_missing_parents_keep_observed_subtrees() {
+        let mut snapshot = topology_fixture(&[
+            (10, 0, 200, "claude"),
+            (20, 10, 200, "same-tick-child"),
+            (30, 20, 201, "worker"),
+            (40, 99, 300, "gemini"),
+            (41, 40, 310, "orphan-child"),
+        ]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        let selected = monitored_roots(&[10, 40], false, &snapshot, &HashSet::new());
+        assert_eq!(
+            selected.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([10, 20, 30, 40, 41])
+        );
+        let providers = resolve_provider_meta(&selected, &snapshot);
+        assert_eq!(providers[&20].provider, Provider::Anthropic);
+        assert_eq!(providers[&30].provider, Provider::Anthropic);
+        assert_eq!(providers[&41].provider, Provider::Google);
+        assert_eq!(
+            ancestry_identities(30, &snapshot),
+            [
+                snapshot.stat[&10].identity,
+                snapshot.stat[&20].identity,
+                snapshot.stat[&30].identity,
+            ]
+        );
+        assert_eq!(
+            ancestry_identities(41, &snapshot),
+            [snapshot.stat[&40].identity, snapshot.stat[&41].identity]
+        );
+        let process = snapshot.stat[&41].identity;
+        let root = snapshot.stat[&40].identity;
+        let targets = selected.keys().copied().collect();
+        let identities = [(process, root, Some(root))];
+        assert!(
+            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
+                .is_empty(),
+            "an unmonitored ancestor is irrelevant without exclusions"
+        );
+        let errors = unobservable_processes(
+            identities.into_iter(),
+            &snapshot,
+            &targets,
+            Some(&HashSet::new()),
+            |_| true,
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].1.contains("live PID 99 is missing"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inconsistent_intermediate_parent_preserves_only_possible_previous_attribution() {
+        let mut snapshot = topology_fixture(&[
+            (10, 0, 100, "claude"),
+            (20, 10, 400, "gemini"),
+            (30, 20, 300, "socket-owner"),
+        ]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        let mut key = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Anthropic).key;
+        key.process = snapshot.stat[&30].identity;
+        key.root = snapshot.stat[&10].identity;
+        key.provider_origin = Some(key.root);
+        let selected = monitored_roots(&[10], false, &snapshot, &HashSet::new());
+        assert!(!selected.contains_key(&30));
+        let targets = selected.keys().copied().collect();
+        let errors = unobservable_processes(
+            [(key.process, key.root, key.provider_origin)].into_iter(),
+            &snapshot,
+            &targets,
+            None,
+            |_| panic!("all identities in the inconsistent path are visible"),
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, 30);
+        assert!(
+            errors[0]
+                .1
+                .contains("parent PID 20 started after child PID 30")
+        );
+        let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
+        assert!(
+            preserve_unobservable_keys([key.clone()].iter(), &unobservable, &snapshot)
+                .contains(&key),
+            "an inconsistent intermediate snapshot cannot prove that a held socket closed"
+        );
+
+        let newer_identity = snapshot.stat[&20].identity;
+        let impossible_keys = [
+            ConnKey {
+                root: newer_identity,
+                ..key.clone()
+            },
+            ConnKey {
+                provider_origin: Some(newer_identity),
+                ..key.clone()
+            },
+        ];
+        assert!(
+            preserve_unobservable_keys(impossible_keys.iter(), &unobservable, &snapshot).is_empty(),
+            "unreadable sockets cannot preserve a younger root or provider ancestor"
+        );
+        let reused_origin = ConnKey {
+            provider_origin: Some(ProcessIdentity {
+                pid: 20,
+                start_time: 200,
+            }),
+            ..key
+        };
+        assert!(
+            preserve_unobservable_keys([reused_origin].iter(), &unobservable, &snapshot).is_empty(),
+            "the old provider generation cannot be retained after its PID is reused"
+        );
+
+        // A separately selected process can rely on its direct identity, but
+        // configured exclusions require a coherent path above that identity.
+        let owner = snapshot.stat[&30].identity;
+        let only_owner = HashSet::from([30]);
+        assert!(
+            unobservable_processes(
+                [(owner, owner, None)].into_iter(),
+                &snapshot,
+                &only_owner,
+                None,
+                |_| true
+            )
+            .is_empty()
+        );
+        let errors = unobservable_processes(
+            [(owner, owner, None)].into_iter(),
+            &snapshot,
+            &only_owner,
+            Some(&HashSet::new()),
+            |_| true,
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]
+                .1
+                .contains("parent PID 20 started after child PID 30")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn wall_clock_start_times_do_not_prune_darwin_lineage() {
+        let mut snapshot = topology_fixture(&[(10, 0, 300, "claude"), (20, 10, 200, "helper")]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        let selected = monitored_roots(&[10], false, &snapshot, &HashSet::new());
+        assert_eq!(selected[&20], snapshot.stat[&10].identity);
+        assert_eq!(
+            resolve_provider_meta(&selected, &snapshot)[&20].provider,
+            Provider::Anthropic
+        );
+        assert_eq!(
+            ancestry_identities(20, &snapshot),
+            [snapshot.stat[&10].identity, snapshot.stat[&20].identity]
+        );
     }
 
     fn classify_fixture(snapshot: &mut ProcessSnapshot, matcher: &ProviderMatcher) {

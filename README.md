@@ -882,6 +882,15 @@ rano export --format jsonl | jq 'select((.ancestry_path // "") | contains("tmux"
 
 Each poll uses a process snapshot with kernel start times. Ancestry is cached for at most 30 seconds and reused only while every process identity and comm in the chain is unchanged; PID reuse and reparenting invalidate it. Ancestry capture is active when `--show-ancestry` is passed; without it the stored `ancestry_path` is null. Display truncates chains deeper than five levels to `... → grandparent → leaf`, while JSON and SQLite retain the full chain. Reserved path characters (`%`, comma, colon and line breaks) in comm names use percent escapes so process names remain unambiguous.
 
+Linux parent links must also respect process birth order: a visible parent that
+started after its child is an inconsistent snapshot, often caused by PID reuse.
+Such a link cannot select or exclude the older subtree, supply its provider, or
+extend its ancestry. Equal start ticks remain valid. If a required ancestor is
+inconsistent, existing possible socket observations are preserved with a visible
+observation error instead of fabricating a close; reused root/provider identities
+are never retained. This monotonic comparison is Linux-specific because macOS
+process identities use wall-clock time.
+
 Exclusions prune the matching process and its descendants, including explicitly selected PIDs and nested pattern matches. The nearest selected ancestor defines each monitored root. For a socket shared by multiple monitored processes, the lowest PID is the primary owner. `ownership_json` in JSON events, SQLite and exports contains the socket inode, owner/root PID and kernel start time, and all observed monitored holders; decode this field as JSON to inspect shared ownership. PID reuse, inode replacement or a change of monitored root starts a new observation episode rather than reusing stale metadata. These records describe sampled ownership; they do not prove which holder initiated a shared socket.
 
 Provider matching uses original comm/argv before redaction. A unique direct match wins even when the monitored ancestor belongs to another provider. An unmarked or ambiguous process inherits the nearest uniquely matched ancestor within the monitored tree; an unclassifiable root stays `unknown`. Nested roots and simultaneous providers are resolved per process. `ownership_json.provider_origin` identifies the supplying PID/start time and whether the match was `direct` or inherited from an `ancestor`; the owner and monitored root remain separate identities. Changes of provider or origin start a new observation episode.
