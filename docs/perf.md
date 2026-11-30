@@ -97,8 +97,8 @@ their late results never enter the hostname cache. This does not qualify
 whole-process RSS or real-network lookup latency under arbitrary resolver
 failure; the sustained workload and system-resolver probes below still apply.
 
-Live capture explicitly requests a 65,597-byte snapshot (the supported maximum
-IPv6 payload plus IPv6, Ethernet and two VLAN headers) and an 8 MiB capture
+Live capture explicitly requests a 65,603-byte snapshot (the supported maximum
+IPv6 payload plus IPv6, the largest supported link header, SLL2, and two VLAN headers) and an 8 MiB capture
 buffer. This adds bounded capture storage; it does not impose a universal RSS
 cap or guarantee lossless capture at arbitrary packet rates. Kernel/channel
 loss still degrades capture health and makes qualification fail. The PCAP soak

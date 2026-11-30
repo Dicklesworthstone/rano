@@ -292,6 +292,14 @@ def ipv6_frame(transport,protocol,headers=(),tags=()):
     ip=struct.pack('!IHBB16s16s',6<<28,len(transport),protocol,64,socket.inet_pton(socket.AF_INET6,'::1'),socket.inet_pton(socket.AF_INET6,'::1'))
     ethernet=bytes(12)+b''.join(struct.pack('!HH',tag,100) for tag in tags)+bytes.fromhex('86dd')
     return ethernet+ip+transport
+def cooked_frame(ethernet,link):
+    protocol=struct.unpack('!H',ethernet[12:14])[0]
+    if link==113:
+        header=struct.pack('!HHH8sH',0,1,6,bytes(8),protocol)
+    elif link==276:
+        header=struct.pack('!HHIHBB8s',protocol,0,7,1,0,6,bytes(8))
+    else:raise AssertionError(f'unsupported cooked fixture type {link}')
+    return header+ethernet[14:]
 def tls_frame(payload,ipv6=False,headers=()):
     tcp=struct.pack('!HHIIBBHHH',40001,443,1,0,0x50,0x18,65535,0,0)+payload
     if ipv6:return ipv6_frame(tcp,6,headers)
@@ -400,6 +408,28 @@ try:
         connects=[row for row in records if row.get('event')=='connect']
         assert summary['pcap']['mappings']==summary['pcap']['drained']==1 and len(connects)==2 and all(row['domain']=='fixture.test' and row['domain_source']=='dns' for row in connects),f'supported VLAN tags {tags} were filtered out before parsing'
     print('PASS actual libpcap filter admits supported single/stacked802.1Q/802.1ad/9100 VLAN DNS frames',flush=True)
+
+    for link in (113,276):
+        for variant in ('ipv4','ipv4-vlan','ipv6-extensions','ipv6-stacked'):
+            packet=dns_packet()
+            if variant=='ipv4-vlan':
+                packet=packet[:12]+struct.pack('!HH',0x8100,100)+packet[12:]
+            elif variant.startswith('ipv6'):
+                tags=(0x88a8,0x8100) if variant=='ipv6-stacked' else ()
+                packet=ipv6_frame(packet[34:],17,(0,60),tags)
+            label=f'cooked-{link}-{variant}'
+            database=root/f'{label}.sqlite';file_log=root/f'{label}.file.jsonl'
+            _,records,summary=run(label,['--sqlite',str(database),'--log-file',str(file_log),'--log-format','json'],capture(f'{label}.pcap',[cooked_frame(packet,link)],link=link))
+            connects=[row for row in records if row.get('event')=='connect']
+            assert summary['domain_mode']=='pcap' and len(connects)==2 and all(row['domain']=='fixture.test' and row['domain_source']=='dns' for row in connects),f'{label}: cooked DNS did not attribute both held endpoints'
+            health=summary['pcap']
+            assert health['state']=='complete' and health['offline'] and health['packets']==health['mappings']==health['delivered']==health['drained']==1 and not health['unhealthy'],f'{label}: cooked capture health is incomplete'
+            file_records=list(map(json.loads,file_log.read_text().splitlines()))
+            assert next(row['summary'] for row in file_records if 'summary' in row)['pcap']==health,f'{label}: file summary lost cooked capture health'
+            assert len([row for row in file_records if row.get('event')=='connect' and row.get('domain')=='fixture.test' and row.get('domain_source')=='dns'])==2,f'{label}: file log lost cooked DNS evidence'
+            with sqlite3.connect(database) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM events WHERE event='connect' AND domain='fixture.test' AND domain_source='dns'").fetchone()[0]==2,f'{label}: SQLite lost cooked DNS evidence'
+    print('PASS real libpcap SLL/SLL2 IPv4, IPv6 extension and VLAN replay attributes held sockets with healthy JSON/file/SQLite evidence',flush=True)
 
     extension_fixture=None
     for index,(headers,tags) in enumerate([

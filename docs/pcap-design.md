@@ -1,5 +1,7 @@
-> **As-built note (2026-10-13):** Capture filters UDP/TCP 53 and TCP 443. Ethernet
-> with up to two VLAN tags is supported; other datalink types refuse with fallback.
+> **As-built note (updated 2026-11-30):** Capture filters UDP/TCP 53 and TCP 443.
+> Ethernet, Linux cooked SLL and SLL2 with up to two VLAN tags are supported;
+> other datalink types refuse with fallback. Explicit `--pcap-interface any`
+> captures across interfaces visible in the current network namespace.
 > `--pcap-interface` and `--pcap-cache-max` work. DNS uses observed answer TTL,
 > capped at 300 seconds; SNI cache TTL remains 600 seconds. Lazy cleanup and the
 > configured cap bound DNS candidates plus flow records. DNS ambiguity is
@@ -57,12 +59,24 @@ unexpired names for one IP remain ambiguous. Captured outer SNI does not expose
 an ECH inner hostname. Neither source proves connect-versus-accept direction or
 events lost between `/proc` polls.
 
-Live capture requests a 65,597-byte snapshot for the supported IPv6 payload,
-Ethernet and two VLAN headers, plus an 8 MiB capture buffer in immediate mode.
+Live capture requests a 65,603-byte snapshot for the supported IPv6 payload,
+the largest supported link header (SLL2) and two VLAN headers, plus an 8 MiB
+capture buffer in immediate mode. The Linux `any` device uses cooked framing
+without requesting promiscuous mode. Ethernet interfaces retain that mode.
 The explicit buffer bounds capture storage and absorbs short bursts; packet
 loss remains a reported health failure and does not qualify as a successful
 capture. The progressing soak drives real DNS bursts inside its own network
 namespace and reconciles generated, received, delivered and drained mappings.
+
+Link framing is selected once from libpcap's datalink type, for both live
+capture and regular-file replay. The decoder checks the complete fixed header
+before reading IPv4/IPv6: Ethernet is 14 bytes, [SLL](https://www.tcpdump.org/linktypes/LINKTYPE_LINUX_SLL.html)
+is 16 bytes and [SLL2](https://www.tcpdump.org/linktypes/LINKTYPE_LINUX_SLL2.html)
+is 20 bytes. Cooked packet types and SLL2 reserved bytes are checked; hardware
+types carrying non-EtherType payloads are rejected. The cooked address-length
+field may exceed its eight-byte storage, as specified by the formats. Packet
+direction and interface indices do not establish process identity or change
+the existing tuple/inode and host-IP evidence scopes.
 
 ## Dataflow Diagram
 
@@ -370,6 +384,8 @@ DNS TTL comes from captured answers with a 300-second cap; SNI cache TTL is
 600 seconds. The `pcap` feature must be enabled when building. Live capture
 uses Linux procfs socket observations and suitable capture privileges; an
 offline regular file needs neither root nor a live capture interface.
+Use `--pcap-interface any` for Linux all-interface capture in the current
+network namespace. The automatic default-device selection remains unchanged.
 
 ## Fallback Behavior
 
@@ -379,6 +395,8 @@ offline regular file needs neither root nor a live capture interface.
 4. **Runtime capture errors/loss**: Typed health, stderr/file warning, PTR or
    unresolved fallback, preserved valid socket observations and nonzero exit
 5. **Offline EOF**: Successful `complete` state; original timestamps retained
+6. **Unsupported datalink**: Startup warning names the unsupported type and the
+   accepted Ethernet/SLL/SLL2 formats, then PTR fallback
 
 Regular-file replay streams through bounded backpressure before the first socket
 poll, including `--once`; fixtures larger than the 1000-message queue retain their
@@ -400,7 +418,7 @@ the record-count, handshake-size and shared wire-buffer limits above.
 
 ## Performance Considerations
 
-1. **BPF filter**: DNS/TLS transport filters have separate untagged, one-VLAN
+1. **BPF filter**: Ethernet DNS/TLS filters have separate untagged, one-VLAN
    and two-VLAN branches; a port-only filter would hide supported tagged frames.
    IPv6 packets beginning with Hop-by-Hop, Routing, Fragment, Authentication or
    Destination Options are also admitted at each depth because libpcap's `port`
@@ -411,6 +429,11 @@ the record-count, handshake-size and shared wire-buffer limits above.
    unrelated extension-bearing traffic to the
    parser; it does not broaden which ports can supply hostname evidence. Plain
    unrelated TCP/UDP and unsupported top-level IPv6 headers remain filtered.
+   Linux cooked captures use a separate filter because libpcap cannot compile
+   its `vlan` primitive for SLL/SLL2. Untagged port/extension selection remains
+   selective; outer 802.1Q, 802.1ad and 0x9100 EtherTypes admit tagged traffic
+   for bounded decoding. The same two-tag limit, IP validation and DNS/TLS port
+   selection run before any hostname is extracted, including on `any`.
 2. **Minimal parsing**: Extract hostname, full tuple, capture time and DNS TTL
 3. **Bounded cache**: Prevent unbounded memory growth
 4. **Lazy eviction**: Amortize cleanup cost

@@ -321,9 +321,12 @@ original connect row rather than inserting another connection. Exports and repor
 provenance with unchanged connect/close/provider counts; metadata-write failure is
 reported separately and makes the run unsuccessful.
 
-Pcap capture supports Ethernet frames with up to two VLAN tags; the capture filter
-admits untagged, single-tagged and double-tagged DNS/TLS traffic. Other datalink
-types produce an actionable startup warning and fallback. Live idle timeouts keep
+Pcap capture supports Ethernet and Linux cooked SLL/SLL2 frames, including up to
+two VLAN tags. This enables `--pcap-interface any` for host-wide Linux capture and
+offline replay of captures made with `tcpdump -i any`. Capture filters select
+DNS/TLS traffic for the actual datalink; the bounded parsers validate packet
+framing before accepting hostname evidence. Other datalink types produce an
+actionable startup warning and fallback. Live idle timeouts keep
 the capture worker running. Final summaries expose `pcap` packet/mapping/delivery/
 drain/loss counters, kernel/interface drop snapshots, state and errors. Mapping
 loss or a runtime capture failure warns, falls back to PTR (or unresolved names
@@ -355,6 +358,9 @@ Examples:
 # Prefer pcap attribution (falls back if unavailable)
 rano --domain-mode pcap
 rano --pcap --pattern claude
+
+# Observe Linux interfaces together, including loopback and VPN traffic
+rano --pcap --pcap-interface any
 
 # Force PTR mode (no packet capture)
 rano --domain-mode ptr
