@@ -37,12 +37,13 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'ghp_FAKE0123456789abcdefghijklmnop',
         'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.FAKE0123456789abcd',
         'sk-ant-api03-FAKE0123456789abcdef',
-        'quiet apricot', 'small plum', 'mild pear', 'pale fig', 'soft peach']
+        'quiet apricot', 'small plum', 'mild pear', 'pale fig', 'soft peach',
+        'amber mango', 'sweet cherry', 'mellow melon']
 holder_argv = [sys.executable, '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
                '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
                f'-HX-API-Key: {fake[7]}', f'--proxy-header=Proxy-Authorization: Basic {fake[8]}',
-               '--client-secret', fake[9],
+               '--client-secret', fake[9], f'wrapper --password {fake[10]}',
                '--header=Accept: text/plain']
 
 def read_records(path):
@@ -75,7 +76,9 @@ for mode in ['secrets', 'off', 'all', 'audit']:
     monitor = None
     try:
         command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
-                   '--pattern', fake[4], '--interval-ms', '20', '--no-dns', '--no-banner',
+                   '--pattern', fake[4], '--pattern', f'fixture --password {fake[11]}',
+                   '--session-name', f'fixture TOKEN={fake[12]}',
+                   '--interval-ms', '20', '--no-dns', '--no-banner',
                    '--json', '--stats-interval-ms', '0', '--sqlite', str(case / 'events.sqlite'),
                    '--log-file', str(case / 'file.jsonl'), '--log-format', 'json']
         command += ['--preset', 'audit'] if mode == 'audit' else ['--redact-cmdline', mode]
@@ -114,11 +117,12 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert all(fake[4] in value for value in sessions[0][:2]), 'off changed session metadata'
         elif mode == 'all':
             assert all(value == f'<redacted:{len(holder_argv)} args>' for value in durable), 'all leaked argv or counted wrong'
-            assert sessions[0][0].startswith('<redacted:') and sessions[0][1] == '<redacted:1 patterns>'
+            assert sessions[0][0].startswith('<redacted:') and sessions[0][1] == '<redacted:2 patterns>'
             assert sessions[0][2] == '<redacted>', 'all leaked session name'
         else:
             for value in durable + list(sessions[0]):
                 assert not any(secret in value for secret in fake), 'credential leaked (value withheld)'
+                assert all(tail not in value for tail in ('mango', 'cherry', 'melon')), 'composite credential tail leaked'
                 assert 'MULTIWORD' not in value and 'CREDENTIAL' not in value, 'partial-value leak'
             assert all('--model two words' in value for value in durable), 'benign argument changed'
             assert all('--header=Accept: text/plain' in value for value in durable), 'benign header changed'

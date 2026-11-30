@@ -703,6 +703,11 @@ OAuth credential options such as `--client-secret`, `--refresh-token` and
 `--oauth2-bearer` also mask the complete value in both separate and
 `--option=value` forms.
 
+When a single argument, match pattern or session name contains several words
+and a recognized credential flag or assignment, masking covers the complete
+value, including spaces and newlines. Configuration inspection also withholds
+such values.
+
 ```bash
 # Audit preset enables this by default; equivalently:
 rano --preset audit

@@ -1701,6 +1701,21 @@ fn credential_header_prefix(token: &str) -> Option<&str> {
     .then_some(prefix)
 }
 
+// A match pattern, session label or shell-command argument may contain several
+// words. Whitespace alone cannot tell us where an embedded credential ends.
+fn contains_credential_marker(value: &str) -> bool {
+    let composite = value.contains(char::is_whitespace);
+    value.split_whitespace().any(|word| {
+        let (name, is_assignment) = word
+            .split_once('=')
+            .map_or((word, false), |(name, _)| (name, true));
+        credential_header_prefix(word).is_some()
+            || is_secret_flag(name)
+            || ((name.starts_with('-') || (composite && is_assignment))
+                && looks_like_secret_key(name.trim_start_matches('-')))
+    })
+}
+
 fn mask_token(token: &str) -> String {
     if let Some(prefix) = credential_header_prefix(token) {
         return format!("{prefix}: {REDACTED_PLACEHOLDER}");
@@ -1708,9 +1723,14 @@ fn mask_token(token: &str) -> String {
     // KEY=value assignment style
     if let Some(eq) = token.find('=') {
         let name = &token[..eq];
-        if is_secret_flag(name) || looks_like_secret_key(name.trim_start_matches('-')) {
+        if !name.contains(char::is_whitespace)
+            && (is_secret_flag(name) || looks_like_secret_key(name.trim_start_matches('-')))
+        {
             return format!("{name}={REDACTED_PLACEHOLDER}");
         }
+    }
+    if token.contains(char::is_whitespace) && contains_credential_marker(token) {
+        return REDACTED_PLACEHOLDER.to_string();
     }
     // Known credential prefixes
     const PREFIXES: [&str; 4] = ["sk-", "ghp_", "xox", "AKIA"];
@@ -9676,16 +9696,7 @@ struct ExportFilter {
 }
 
 fn redact_config_text(value: &str) -> String {
-    // Free text has no argv boundaries. Once a header is found, its value
-    // may consume the rest of the string, including whitespace and newlines.
-    if credential_header_prefix(value).is_some()
-        || value.split_whitespace().any(|part| {
-            let name = part.split('=').next().unwrap_or(part);
-            credential_header_prefix(part).is_some()
-                || is_secret_flag(name)
-                || (name.starts_with('-') && looks_like_secret_key(name.trim_start_matches('-')))
-        })
-    {
+    if credential_header_prefix(value).is_some() || contains_credential_marker(value) {
         return REDACTED_PLACEHOLDER.to_string();
     }
     let mut result = String::new();
@@ -20614,6 +20625,40 @@ mod tests {
         assert_eq!(
             redact_argv(&["--password"], RedactMode::Secrets),
             "--password"
+        );
+    }
+
+    #[test]
+    fn composite_values_cannot_leak_recognized_credentials_into_metadata() {
+        for text in [
+            "claude --password quiet apricot",
+            "KEY=quiet apricot",
+            "wrapper TOKEN=quiet\napricot",
+            "tool --password quiet --token=apricot",
+        ] {
+            assert_eq!(redact_config_text(text), REDACTED_PLACEHOLDER);
+            let argv = ["rano", "--pattern", text, "--session-name", text];
+            let durable = redact_argv(&argv, RedactMode::Secrets);
+            assert!(!durable.contains("quiet"));
+            assert!(!durable.contains("apricot"));
+            let ctx = RunContext::new(
+                &MonitorArgs {
+                    patterns: vec![text.to_string()],
+                    session_name: Some(text.to_string()),
+                    redact_cmdline: RedactMode::Secrets,
+                    ..MonitorArgs::default()
+                },
+                "off",
+                None,
+            );
+            assert!(!ctx.patterns.contains("apricot"));
+            assert!(!ctx.session_name.contains("apricot"));
+            assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+        }
+        assert_eq!(mask_token("model=quiet apricot"), "model=quiet apricot");
+        assert_eq!(
+            redact_config_text("model=quiet apricot"),
+            "model=quiet apricot"
         );
     }
 
