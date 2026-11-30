@@ -37,11 +37,12 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'ghp_FAKE0123456789abcdefghijklmnop',
         'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.FAKE0123456789abcd',
         'sk-ant-api03-FAKE0123456789abcdef',
-        'quiet apricot', 'small plum', 'mild pear', 'pale fig']
+        'quiet apricot', 'small plum', 'mild pear', 'pale fig', 'soft peach']
 holder_argv = [sys.executable, '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
                '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
                f'-HX-API-Key: {fake[7]}', f'--proxy-header=Proxy-Authorization: Basic {fake[8]}',
+               '--client-secret', fake[9],
                '--header=Accept: text/plain']
 
 def read_records(path):

@@ -1639,6 +1639,16 @@ fn is_secret_flag(token: &str) -> bool {
             | "token"
             | "with-token"
             | "access-token"
+            | "access_token"
+            | "api_key"
+            | "auth-token"
+            | "api-token"
+            | "bearer-token"
+            | "refresh-token"
+            | "refresh_token"
+            | "client-secret"
+            | "client_secret"
+            | "oauth2-bearer"
             | "password"
             | "passwd"
             | "secret"
@@ -1698,7 +1708,7 @@ fn mask_token(token: &str) -> String {
     // KEY=value assignment style
     if let Some(eq) = token.find('=') {
         let name = &token[..eq];
-        if looks_like_secret_key(name.trim_start_matches('-')) {
+        if is_secret_flag(name) || looks_like_secret_key(name.trim_start_matches('-')) {
             return format!("{name}={REDACTED_PLACEHOLDER}");
         }
     }
@@ -8617,7 +8627,9 @@ fn scan_net_file(path: &str, ipv6: bool, mut visit: impl FnMut(NetEntry)) -> Res
             break;
         }
         if !line.ends_with('\n') {
-            return Err(format!("unterminated socket row in {path} at line {line_number}"));
+            return Err(format!(
+                "unterminated socket row in {path} at line {line_number}"
+            ));
         }
         let entry = parse_net_entry(&line, ipv6)
             .ok_or_else(|| format!("malformed socket row in {path} at line {line_number}"))?;
@@ -9629,9 +9641,10 @@ fn redact_config_text(value: &str) -> String {
     // may consume the rest of the string, including whitespace and newlines.
     if credential_header_prefix(value).is_some()
         || value.split_whitespace().any(|part| {
+            let name = part.split('=').next().unwrap_or(part);
             credential_header_prefix(part).is_some()
-                || (part.starts_with('-')
-                    && looks_like_secret_key(part.trim_start_matches('-').split('=').next().unwrap_or("")))
+                || is_secret_flag(name)
+                || (name.starts_with('-') && looks_like_secret_key(name.trim_start_matches('-')))
         })
     {
         return REDACTED_PLACEHOLDER.to_string();
@@ -13662,7 +13675,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap().keep();
         let path = root.join("socket-table");
         let path_str = path.to_str().unwrap();
-        scan_net_file(path_str, true, |_| panic!("absent IPv6 table produced a row")).unwrap();
+        scan_net_file(path_str, true, |_| {
+            panic!("absent IPv6 table produced a row")
+        })
+        .unwrap();
         let error = scan_net_file(path_str, false, |_| {}).unwrap_err();
         assert!(error.contains("NotFound"));
         // An existing but unreadable/malformed optional table is not evidence
@@ -13683,9 +13699,11 @@ mod tests {
             }
         }
         fs::write(&path, [0xff, b'\n']).unwrap();
-        assert!(scan_net_file(path_str, true, |_| {})
-            .unwrap_err()
-            .contains("cannot read"));
+        assert!(
+            scan_net_file(path_str, true, |_| {})
+                .unwrap_err()
+                .contains("cannot read")
+        );
         fs::write(&path, "sl local_address inode\n").unwrap();
         scan_net_file(path_str, true, |_| panic!("empty table produced a row")).unwrap();
     }
@@ -13715,17 +13733,21 @@ mod tests {
         fs::write(&path, "").unwrap();
         assert!(scan_net_file(path_str, false, |_| {}).is_err());
         fs::write(&path, "sl local_address inode\nbroken socket row\n").unwrap();
-        assert!(scan_net_file(path_str, false, |_| {})
-            .unwrap_err()
-            .contains("line 2"));
+        assert!(
+            scan_net_file(path_str, false, |_| {})
+                .unwrap_err()
+                .contains("line 2")
+        );
         fs::write(
             &path,
             "sl local_address inode\n0: 0100007F:3039 0200007F:01BB 01 0:0 0:0 0 1000 0 42",
         )
         .unwrap();
-        assert!(scan_net_file(path_str, false, |_| {})
-            .unwrap_err()
-            .contains("unterminated socket row"));
+        assert!(
+            scan_net_file(path_str, false, |_| {})
+                .unwrap_err()
+                .contains("unterminated socket row")
+        );
     }
 
     #[test]
@@ -13742,13 +13764,17 @@ mod tests {
         let selected = HashSet::from([inode(tcp.as_raw_fd()), inode(udp.as_raw_fd())]);
         assert!(!selected.contains(&inode(other.as_raw_fd())));
         for include_udp in [true, false] {
-            let entries = gather_net_entries(include_udp, |inode| selected.contains(&inode)).unwrap();
+            let entries =
+                gather_net_entries(include_udp, |inode| selected.contains(&inode)).unwrap();
             let mut expected = vec![(Proto::Tcp, tcp.local_addr().unwrap().port())];
             if include_udp {
                 expected.push((Proto::Udp, udp.local_addr().unwrap().port()));
             }
             assert_eq!(
-                entries.into_iter().map(|(proto, entry)| (proto, entry.local_port)).collect::<Vec<_>>(),
+                entries
+                    .into_iter()
+                    .map(|(proto, entry)| (proto, entry.local_port))
+                    .collect::<Vec<_>>(),
                 expected
             );
         }
@@ -15626,7 +15652,10 @@ mod tests {
             .query_row("SELECT connects FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(connects, 8);
-        conn.execute_batch("CREATE TRIGGER skip_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(IGNORE); END").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER skip_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
         assert!(matches!(
             insert_session(&mut conn, &ctx),
             Err(rusqlite::Error::StatementChangedRows(0))
@@ -20228,10 +20257,18 @@ mod tests {
     #[test]
     fn credential_headers_redact_the_entire_value_and_preserve_benign_fields() {
         let argv = [
-            "curl", "-H", "AUTHORIZATION: Bearer quiet\nblue", "--header",
-            "Cookie: uid=plain; sid=secret", "-HProxy-Authorization: Basic short",
-            "--header=Set-Cookie: session=low; Path=/", "--proxy-header=x-api-key: tiny",
-            "Api-Key: abc", "-H", "Accept: text/plain", "--header=X-Request-Id: hello",
+            "curl",
+            "-H",
+            "AUTHORIZATION: Bearer quiet\nblue",
+            "--header",
+            "Cookie: uid=plain; sid=secret",
+            "-HProxy-Authorization: Basic short",
+            "--header=Set-Cookie: session=low; Path=/",
+            "--proxy-header=x-api-key: tiny",
+            "Api-Key: abc",
+            "-H",
+            "Accept: text/plain",
+            "--header=X-Request-Id: hello",
         ];
         assert_eq!(
             redact_argv(&argv, RedactMode::Secrets),
@@ -20245,9 +20282,43 @@ mod tests {
         ] {
             assert_eq!(redact_config_text(value), REDACTED_PLACEHOLDER);
         }
-        for value in ["Accept: text/plain", "/tmp/Authorization: archive", "CookieJar: plain"] {
+        for value in [
+            "Accept: text/plain",
+            "/tmp/Authorization: archive",
+            "CookieJar: plain",
+        ] {
             assert_eq!(redact_config_text(value), value);
         }
+    }
+
+    #[test]
+    fn oauth_credentials_are_masked_with_separate_and_attached_option_values() {
+        for flag in [
+            "--client-secret",
+            "--client_secret",
+            "--refresh-token",
+            "--oauth2-bearer",
+            "--access_token",
+        ] {
+            assert_eq!(
+                redact_argv(
+                    &[flag, "short secret", "--model", "demo"],
+                    RedactMode::Secrets
+                ),
+                format!("{flag} <redacted> --model demo")
+            );
+            assert_eq!(
+                mask_token(&format!("{flag}=short secret")),
+                format!("{flag}=<redacted>")
+            );
+        }
+        assert_eq!(
+            redact_argv(
+                &["--client-id", "demo", "--max-tokens", "100"],
+                RedactMode::Secrets
+            ),
+            "--client-id demo --max-tokens 100"
+        );
     }
 
     #[test]

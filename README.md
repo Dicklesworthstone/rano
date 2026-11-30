@@ -696,6 +696,10 @@ For HTTP headers, `secrets` recognizes `Authorization`, `Proxy-Authorization`,
 the complete field value in a header argument, including attached forms such as
 `-HAuthorization: …` and `--proxy-header=Proxy-Authorization: …`.
 
+OAuth credential options such as `--client-secret`, `--refresh-token` and
+`--oauth2-bearer` also mask the complete value in both separate and
+`--option=value` forms.
+
 ```bash
 # Audit preset enables this by default; equivalently:
 rano --preset audit
