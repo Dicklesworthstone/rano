@@ -13,6 +13,147 @@ if [ ! -x "${RANO}" ]; then
   e2e_fail "Compiled pcap-enabled rano not found: ${RANO}"
 fi
 
+e2e_section "Offline capture inputs survive conflicting file logs"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "offline input/log protection failed; inspect retained fixtures"
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='pcap-log-protection-', dir=sys.argv[2]))
+print(f'retained input/log protection fixtures={root}', flush=True)
+
+# A current, regular Ethernet pcap with one DNS response. No live capture,
+# privileged interface, external DNS server or traffic generator is required.
+hostname = 'log-protection.fixture.test'
+name = b''.join(bytes([len(label)]) + label.encode('ascii') for label in hostname.split('.')) + b'\0'
+dns = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + name
+       + struct.pack('!HH', 1, 1) + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 3600, 4)
+       + socket.inet_aton('127.0.0.1'))
+udp = struct.pack('!HHHH', 53, 53000, 8 + len(dns), 0) + dns
+ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 1, 0x4000, 64, 17, 0,
+                 socket.inet_aton('192.0.2.53'), socket.inet_aton('127.0.0.1'))
+frame = bytes(12) + b'\x08\x00' + ip + udp
+now = time.time()
+seconds = int(now)
+capture_bytes = (struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+                 + struct.pack('<IIII', seconds, int((now - seconds) * 1_000_000), len(frame), len(frame))
+                 + frame)
+capture = root / 'input.pcap'
+capture.write_bytes(capture_bytes)
+symbolic = root / 'input.symlink'
+symbolic.symlink_to(capture.name)
+hard = root / 'input.hardlink'
+os.link(capture, hard)
+
+def run_case(label, mode, input_value, witness, destination, target_pid):
+    before = witness.read_bytes()
+    arguments = [binary, '--no-config', *mode, '--once', '--no-dns', '--json', '--no-banner',
+                 '--no-sqlite', '--no-descendants', '--pid', str(target_pid),
+                 '--log-file', str(destination), '--log-format', 'json']
+    environment = dict(os.environ, RANO_PCAP_FILE=input_value)
+    result = subprocess.run(arguments, env=environment, capture_output=True, text=True, timeout=30)
+    (root / f'{label}.stdout.jsonl').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    after = witness.read_bytes()
+    receipt = {
+        'label': label, 'arguments': arguments, 'RANO_PCAP_FILE': input_value,
+        'returncode': result.returncode,
+        'input_sha256_before': hashlib.sha256(before).hexdigest(),
+        'input_sha256_after': hashlib.sha256(after).hexdigest(),
+    }
+    (root / f'{label}.receipt.json').write_text(json.dumps(receipt, indent=2))
+    assert after == before, f'{label}: monitor mutated its offline input; receipt={receipt}'
+    return result
+
+def refused(label, mode, input_value, witness, destination):
+    result = run_case(label, mode, input_value, witness, destination, os.getpid())
+    assert result.returncode != 0, f'{label}: conflicting log was accepted'
+    assert 'offline pcap input' in result.stderr, f'{label}: wrong refusal: {result.stderr}'
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert any(row.get('type') == 'error' for row in records), f'{label}: missing JSON error'
+    assert not any('summary' in row for row in records), f'{label}: misleading successful session'
+    print(f'PASS {label}: refused before appending; source bytes unchanged', flush=True)
+
+for mode_name, mode in [('flag', ['--pcap']), ('domain-mode', ['--domain-mode', 'pcap'])]:
+    for alias_name, destination in [('exact', capture), ('symlink', symbolic), ('hardlink', hard)]:
+        refused(f'{mode_name}-{alias_name}', mode, str(capture), capture, destination)
+for alias_name, source in [('source-symlink', symbolic), ('source-hardlink', hard)]:
+    refused(alias_name, ['--pcap'], str(source), capture, capture)
+refused('trimmed-input', ['--domain-mode', 'pcap'], f' \t{capture}\n ', capture, hard)
+
+# A failed libpcap open must not remove protection when the requested pcap mode
+# degrades to PTR/unresolved names before the log writer starts.
+invalid = root / 'invalid.pcap'
+invalid.write_bytes(b'not a pcap file\x00preserve these exact bytes\n')
+refused('invalid-input-fallback', ['--pcap'], str(invalid), invalid, invalid)
+
+holder_source = '''import json,os,socket,sys
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+client=socket.create_connection(listener.getsockname());accepted,_=listener.accept()
+print(json.dumps({'pid':os.getpid(),'port':listener.getsockname()[1]}),flush=True)
+sys.stdin.read(1)
+'''
+with (root / 'holder.stderr').open('w') as holder_errors:
+    holder = subprocess.Popen([sys.executable, '-u', '-c', holder_source, 'claude'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=holder_errors, text=True)
+    try:
+        assert select.select([holder.stdout], [], [], 5)[0], 'positive-control socket holder not ready'
+        ready = json.loads(holder.stdout.readline())
+        assert ready['pid'] == holder.pid and ready['port'] > 0, 'invalid socket readiness'
+        (root / 'holder-ready.json').write_text(json.dumps(ready))
+        separate_log = root / 'input.pcap.jsonl'
+        result = run_case('separate-log', ['--domain-mode', 'pcap'], f' \t{capture}\n ',
+                          capture, separate_log, holder.pid)
+        assert result.returncode == 0, f'separate-log: monitor failed: {result.stderr}'
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        logged = [json.loads(line) for line in separate_log.read_text().splitlines()]
+        summaries = [row['summary'] for row in records if 'summary' in row]
+        file_summaries = [row['summary'] for row in logged if 'summary' in row]
+        assert len(summaries) == len(file_summaries) == 1, 'positive control needs both final summaries'
+        summary = summaries[0]
+        assert summary == file_summaries[0], 'stdout/file summaries disagree'
+        assert summary['connects'] == summary['active'] == 2, 'held TCP endpoints were not observed'
+        assert summary['observation_errors'] == 0 and not summary['log_failed'], 'positive control degraded'
+        assert summary['domain_mode'] == 'pcap', 'positive control requires pcap-enabled replay'
+        health = summary['pcap']
+        assert health['offline'] and health['state'] == 'complete' and not health['unhealthy'], health
+        assert health['packets'] == health['mappings'] == health['delivered'] == health['drained'] == 1, health
+        expected = None
+        for sink_name, rows in [('stdout', records), ('file', logged)]:
+            connects = [row for row in rows if row.get('event') == 'connect']
+            assert len(connects) == 2, f'{sink_name}: missing real socket observations'
+            assert all(row['pid'] == holder.pid and row['proto'] == 'tcp'
+                       and row['domain'] == hostname and row['domain_source'] == 'dns'
+                       for row in connects), f'{sink_name}: wrong target or replay attribution'
+            endpoints = {(row['local'], row['remote']) for row in connects}
+            assert len(endpoints) == 2, f'{sink_name}: duplicate endpoint instead of both TCP ends'
+            assert any(remote.endswith(f":{ready['port']}") for _, remote in endpoints), 'listener endpoint absent'
+            if expected is None:
+                expected = endpoints
+            else:
+                assert endpoints == expected, 'file log changed observed endpoints'
+        assert capture.read_bytes() == capture_bytes, 'positive control changed source capture'
+        print('PASS separate-log: ready TCP endpoints, replay provenance and matching JSON summaries; source unchanged', flush=True)
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.close()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait(timeout=5)
+PY
+
 e2e_section "Actual libpcap replay, loss, frame and fallback checks"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "pcap attribution/health proof failed"
 import json,os,pathlib,select,signal,socket,sqlite3,ssl,struct,subprocess,sys,tempfile,time

@@ -6879,9 +6879,21 @@ fn open_log_writer(
         return Ok(None);
     };
 
+    // Protect the requested input even if capture later falls back to PTR.
+    // Keep the same whitespace/empty-value handling as start_pcap_capture.
+    let capture_input = if args.pcap || matches!(args.domain_mode, DomainMode::Pcap) {
+        env::var("RANO_PCAP_FILE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+
     // Reject conflicting sinks before creating either file or appending any
-    // startup diagnostics. SQLite also owns its WAL/shared-memory/journal files.
-    validate_monitor_log_destination(args, &path, None)?;
+    // startup diagnostics. Protect offline input as well as SQLite's files.
+    validate_monitor_log_destination(args, &path, None, capture_input.as_deref())?;
     if args.log_file.is_none() {
         if let Some(dir) = &args.log_dir {
             fs::create_dir_all(dir)
@@ -6895,7 +6907,7 @@ fn open_log_writer(
         .map_err(|err| format!("cannot open requested log {}: {}", path.display(), err))?;
     // Check the descriptor too: a hard link or a changed symlink must not
     // bypass the pre-open path check. No bytes have been appended yet.
-    validate_monitor_log_destination(args, &path, Some(&file))?;
+    validate_monitor_log_destination(args, &path, Some(&file), capture_input.as_deref())?;
 
     Ok(Some(Arc::new(LogWriter {
         file: Mutex::new(file),
@@ -6950,7 +6962,13 @@ fn validate_monitor_log_destination(
     args: &MonitorArgs,
     path: &Path,
     opened: Option<&fs::File>,
+    capture_input: Option<&Path>,
 ) -> Result<(), String> {
+    if let Some(input) = capture_input {
+        let input = resolve_monitor_sink_path(input)
+            .map_err(|error| format!("cannot identify offline pcap input: {error}"))?;
+        validate_monitor_log_paths(args, path, opened, &[input], "offline pcap input")?;
+    }
     if args.no_sqlite || args.sqlite_path.is_empty() || args.sqlite_path == ":memory:" {
         return Ok(());
     }
@@ -6974,9 +6992,25 @@ fn validate_monitor_log_destination(
                 .map_err(|error| format!("cannot identify SQLite journal path: {error}"))?,
         );
     }
+    validate_monitor_log_paths(
+        args,
+        path,
+        opened,
+        &protected,
+        "SQLite database or journal files",
+    )
+}
+
+fn validate_monitor_log_paths(
+    args: &MonitorArgs,
+    path: &Path,
+    opened: Option<&fs::File>,
+    protected: &[PathBuf],
+    description: &str,
+) -> Result<(), String> {
     let refused = || {
         format!(
-            "refusing to use SQLite database or journal files as a log: {}; choose a separate --log-file or --log-dir",
+            "refusing to use {description} as a log: {}; choose a separate --log-file or --log-dir",
             path.display()
         )
     };
@@ -7007,7 +7041,7 @@ fn validate_monitor_log_destination(
         };
         match output {
             Ok(output) => {
-                for source in &protected {
+                for source in protected {
                     match fs::metadata(source) {
                         Ok(input) if input.dev() == output.dev() && input.ino() == output.ino() => {
                             return Err(refused());
@@ -7019,7 +7053,9 @@ fn validate_monitor_log_destination(
                                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                             ) => {}
                         Err(error) => {
-                            return Err(format!("cannot identify protected SQLite file: {error}"));
+                            return Err(format!(
+                                "cannot identify protected {description}: {error}"
+                            ));
                         }
                     }
                 }
@@ -15884,7 +15920,8 @@ mod tests {
             validate_monitor_log_destination(
                 &args,
                 &directory.path().join("different.jsonl"),
-                Some(&file)
+                Some(&file),
+                None,
             )
             .is_err()
         );
@@ -15899,6 +15936,114 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn monitor_log_protects_offline_capture_aliases_without_sqlite() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let capture = directory.join("input.pcap");
+        let bytes = include_bytes!("../tests/fixtures/pcap/dns-fixture.pcap");
+        fs::write(&capture, bytes).unwrap();
+        let symbolic = directory.join("input.symlink");
+        let hard = directory.join("input.hardlink");
+        symlink(&capture, &symbolic).unwrap();
+        fs::hard_link(&capture, &hard).unwrap();
+        let separate = directory.join("input.pcap.jsonl");
+
+        for no_sqlite in [false, true] {
+            for input in [&capture, &symbolic, &hard] {
+                for output in [&capture, &symbolic, &hard] {
+                    let args = MonitorArgs {
+                        no_sqlite,
+                        sqlite_path: directory
+                            .join("observer.sqlite")
+                            .to_string_lossy()
+                            .into_owned(),
+                        log_file: Some(output.clone()),
+                        ..MonitorArgs::default()
+                    };
+                    let error = validate_monitor_log_destination(&args, output, None, Some(input))
+                        .unwrap_err();
+                    assert!(error.contains("offline pcap input"), "{error}");
+                    assert_eq!(fs::read(&capture).unwrap(), bytes);
+                }
+                let args = MonitorArgs {
+                    no_sqlite,
+                    sqlite_path: directory
+                        .join("observer.sqlite")
+                        .to_string_lossy()
+                        .into_owned(),
+                    log_file: Some(separate.clone()),
+                    ..MonitorArgs::default()
+                };
+                assert!(
+                    validate_monitor_log_destination(&args, &separate, None, Some(input)).is_ok()
+                );
+                // A post-open descriptor must not bypass protection even if
+                // its path has since been changed to a different destination.
+                let opened = fs::File::open(input).unwrap();
+                let error =
+                    validate_monitor_log_destination(&args, &separate, Some(&opened), Some(input))
+                        .unwrap_err();
+                assert!(error.contains("offline pcap input"), "{error}");
+            }
+        }
+        assert!(!separate.exists());
+        assert!(!directory.join("observer.sqlite").exists());
+        assert_eq!(fs::read(&capture).unwrap(), bytes);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn monitor_log_protects_missing_offline_inputs_and_nested_directories() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let missing_parent = directory.join("not-created");
+        let capture = missing_parent.join("input.pcap");
+        let source_alias = directory.join("source-alias");
+        let log_alias = directory.join("log-alias");
+        symlink(&capture, &source_alias).unwrap();
+        symlink(&capture, &log_alias).unwrap();
+
+        for sqlite_path in ["", ":memory:"] {
+            for input in [&capture, &source_alias] {
+                for output in [&capture, &log_alias] {
+                    let args = MonitorArgs {
+                        sqlite_path: sqlite_path.to_string(),
+                        log_file: Some(output.clone()),
+                        ..MonitorArgs::default()
+                    };
+                    let error = validate_monitor_log_destination(&args, output, None, Some(input))
+                        .unwrap_err();
+                    assert!(error.contains("offline pcap input"), "{error}");
+                }
+                for log_dir in [
+                    capture.clone(),
+                    capture.join("nested"),
+                    log_alias.join("nested"),
+                ] {
+                    let args = MonitorArgs {
+                        no_sqlite: true,
+                        log_dir: Some(log_dir.clone()),
+                        ..MonitorArgs::default()
+                    };
+                    let error = validate_monitor_log_destination(
+                        &args,
+                        &log_dir.join("session.jsonl"),
+                        None,
+                        Some(input),
+                    )
+                    .unwrap_err();
+                    assert!(error.contains("offline pcap input"), "{error}");
+                }
+            }
+        }
+        assert!(!capture.exists());
+        assert!(!missing_parent.exists());
     }
 
     #[test]

@@ -1194,6 +1194,12 @@ writing. When using file logging, pass a filesystem path to `--sqlite`; SQLite
 checked as ordinary paths. `--no-sqlite` and `--sqlite :memory:` do not reserve a
 persistent database path.
 
+When requesting pcap mode, file logging also protects the offline capture named
+by `RANO_PCAP_FILE`, including its symlink and hard-link aliases and planned log
+directories under that path. This applies with `--no-sqlite`, in-memory SQLite,
+and capture fallback. Use a separate log destination so startup diagnostics or
+events cannot be appended to the capture input.
+
 ### SQLite Batching Performance
 
 Graceful shutdown gives the SQLite writer one five-second retry budget for its
