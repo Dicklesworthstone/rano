@@ -25,14 +25,17 @@
 > create flow evidence.
 
 > **Bounded TCP reassembly:** Observed SYNs anchor directional sequence state for
-> DNS length-framed messages and the first visible TLS record. Ordered segments
+> DNS length-framed messages and the first visible TLS ClientHello. Ordered segments
 > and identical retransmissions are accepted; gaps, conflicting overlaps and
 > incompatible SYN/SYN-ACK epochs do not produce assembled names. First-byte
 > capture timestamps survive framing. At most 128 directions and 4 MiB of reserved
-> buffers are retained, with 30-second processing/capture idle limits. DNS frames
-> are limited by their 16-bit wire length; TLS plaintext records by 16 KiB. The
-> complete-packet path remains available when no SYN was observed. Out-of-order
-> buffering and ClientHello assembly across TLS records remain unsupported.
+> wire buffers are retained, with 30-second processing/capture idle limits. DNS
+> frames are limited by their 16-bit wire length; TLS plaintext records by 16 KiB.
+> One ClientHello can span up to 256 consecutive handshake records and 256 KiB of
+> handshake content. Its record headers also count against the shared wire-buffer
+> budget; completed multi-record decoding uses at most one additional 256 KiB
+> temporary buffer. The complete-packet path remains available when no SYN was
+> observed. Out-of-order buffering remains unsupported.
 
 # Pcap Domain Attribution Design
 
@@ -217,7 +220,11 @@ TLS ClientHello (first packet of TLS handshake):
 2. Match: Content Type = 0x16, Handshake Type = 0x01
 3. Parse: Find SNI extension (type 0x0000) in extensions
 4. Extract: Hostname from SNI
-5. Insert by complete local/remote tuple and capture time. Older reordered
+5. Assemble the first ClientHello across complete consecutive handshake records,
+   including a handshake header split between records. Reject empty, oversized,
+   malformed, excessive or interleaved non-handshake records. Retain the first
+   record's capture timestamp; later fragments cannot refresh the evidence age.
+6. Insert by complete local/remote tuple and capture time. Older reordered
    messages cannot replace newer evidence; equal-time conflicts stay ambiguous.
 
 The extractor checks TLS record/legacy ClientHello versions, plaintext record
@@ -227,9 +234,11 @@ extensions, including identical duplicates. Unknown well-framed extensions may
 appear before or after SNI, and later TLS records in the same TCP segment do not
 invalidate the first complete ClientHello. This validates the extraction
 boundary; it does not authenticate the peer or establish that a TLS handshake
-succeeded. Unknown server-name types and ClientHellos spanning multiple TLS records
-remain unresolved. A single record split across ordered TCP segments can be
-assembled when its connection's SYN was observed.
+succeeded. Unknown server-name types remain unresolved. A ClientHello spanning
+multiple records or ordered TCP segments is assembled within the limits above;
+cross-packet assembly requires an observed connection SYN. A complete multi-record
+ClientHello in one packet also works without a captured SYN. Single-record decoding
+does not allocate a handshake-copy buffer.
 
 ### Minimal Parsing Approach
 
@@ -277,8 +286,8 @@ NAT64 addresses remain distinct.
 ### TLS SNI
 - **TCP port 443**: Standard HTTPS
 - **TCP other ports**: Not selected; `--pcap-sni-ports` is not implemented
-- Implementation: Complete visible ClientHello within one TLS record; bounded,
-  SYN-anchored reassembly across ordered TCP segments
+- Implementation: Complete visible ClientHello across bounded consecutive TLS
+  records, with SYN-anchored reassembly across ordered TCP segments
 
 ## Integration with Main Loop
 
@@ -386,7 +395,8 @@ describe parser messages; expired evidence can remain unresolved after draining.
 Malformed lengths and unsupported IP fragments cannot supply DNS/SNI. TCP
 reassembly never invents missing bytes: sequence gaps, unverifiable overlapping
 extensions and conflicting retransmissions stop that stream until a fresh
-connection epoch. TLS extraction requires one complete visible ClientHello record.
+connection epoch. TLS extraction requires one complete visible ClientHello within
+the record-count, handshake-size and shared wire-buffer limits above.
 
 ## Performance Considerations
 

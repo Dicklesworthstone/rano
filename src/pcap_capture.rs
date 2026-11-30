@@ -33,6 +33,12 @@ const MAX_DNS_PTR_DEPTH: usize = 6;
 const TCP_REASSEMBLY_MAX_FLOWS: usize = 128;
 const TCP_REASSEMBLY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const TCP_REASSEMBLY_IDLE_TTL: Duration = Duration::from_secs(30);
+// ClientHello may span TLS records. Bound both handshake content and framing
+// overhead; all retained wire bytes also count against the shared TCP budget.
+const TLS_CLIENT_HELLO_MAX_BYTES: usize = 256 * 1024;
+const TLS_CLIENT_HELLO_MAX_RECORDS: usize = 256;
+const TLS_CLIENT_HELLO_MAX_WIRE_BYTES: usize =
+    TLS_CLIENT_HELLO_MAX_BYTES + 5 * TLS_CLIENT_HELLO_MAX_RECORDS;
 // Each `vlan` changes subsequent BPF decoding offsets. Nest the branches so
 // untagged, one-tag and two-tag packets each use the matching transport offsets.
 // libpcap's IPv6 `port` primitive does not traverse extension headers. Admit
@@ -957,10 +963,58 @@ impl TcpStreamKind {
                 (header[0] == 0x16
                     && header[1] == 3
                     && (1..=3).contains(&header[2])
-                    && (4..=16_384).contains(&len))
+                    && (1..=16_384).contains(&len))
                 .then_some(5 + len)
             }
         }
+    }
+}
+
+#[cfg(feature = "pcap")]
+#[derive(Default)]
+struct TlsHandshakeProgress {
+    record_offset: usize,
+    records: usize,
+    header: [u8; 4],
+    header_len: usize,
+    handshake_bytes: usize,
+    handshake_len: Option<usize>,
+}
+
+#[cfg(feature = "pcap")]
+impl TlsHandshakeProgress {
+    /// Observe one complete, already framed handshake record. The handshake
+    /// header itself can straddle record boundaries, including one-byte records.
+    fn accept_record(&mut self, record: &[u8]) -> Option<bool> {
+        self.records += 1;
+        self.record_offset += record.len();
+        if self.records > TLS_CLIENT_HELLO_MAX_RECORDS
+            || self.record_offset > TLS_CLIENT_HELLO_MAX_WIRE_BYTES
+        {
+            return None;
+        }
+        let content = &record[5..];
+        let take = (4 - self.header_len).min(content.len());
+        self.header[self.header_len..self.header_len + take].copy_from_slice(&content[..take]);
+        self.header_len += take;
+        if self.header_len > 0 && self.header[0] != 0x01 {
+            return None;
+        }
+        if self.header_len == 4 {
+            let body_len = ((self.header[1] as usize) << 16)
+                | ((self.header[2] as usize) << 8)
+                | self.header[3] as usize;
+            let len = 4 + body_len;
+            if len > TLS_CLIENT_HELLO_MAX_BYTES {
+                return None;
+            }
+            self.handshake_len = Some(len);
+        }
+        self.handshake_bytes += content.len();
+        Some(
+            self.handshake_len
+                .is_some_and(|len| self.handshake_bytes >= len),
+        )
     }
 }
 
@@ -981,6 +1035,7 @@ struct TcpStream {
     peer_syn_sequence: Option<u32>,
     next_sequence: u32,
     buffer: Vec<u8>,
+    tls: TlsHandshakeProgress,
     frame_captured_at: Option<SystemTime>,
     last_captured_at: SystemTime,
     last_seen: Instant,
@@ -1005,6 +1060,7 @@ impl TcpStream {
             peer_syn_sequence: None,
             next_sequence: syn_sequence.wrapping_add(1),
             buffer: Vec::new(),
+            tls: TlsHandshakeProgress::default(),
             frame_captured_at: None,
             last_captured_at: captured_at,
             last_seen: now,
@@ -1072,15 +1128,27 @@ impl TcpStream {
                 // when the previous frame ended inside this TCP segment.
                 self.frame_captured_at = Some(captured_at);
             }
-            let goal = if self.buffer.len() < self.kind.header_len() {
-                self.kind.header_len()
+            let frame_start = match self.kind {
+                TcpStreamKind::Dns => 0,
+                TcpStreamKind::Tls => self.tls.record_offset,
+            };
+            let header_end = frame_start + self.kind.header_len();
+            let goal = if self.buffer.len() < header_end {
+                header_end
             } else {
-                let Some(len) = self.kind.frame_len(&self.buffer) else {
+                let Some(len) = self.kind.frame_len(&self.buffer[frame_start..]) else {
                     self.block();
                     return false;
                 };
-                len
+                frame_start + len
             };
+            if matches!(self.kind, TcpStreamKind::Tls)
+                && (goal > TLS_CLIENT_HELLO_MAX_WIRE_BYTES
+                    || self.tls.records >= TLS_CLIENT_HELLO_MAX_RECORDS)
+            {
+                self.block();
+                return false;
+            }
             let take = payload.len().min(goal - self.buffer.len());
             let desired = self.buffer.len() + take;
             if desired > self.buffer.capacity() {
@@ -1104,24 +1172,33 @@ impl TcpStream {
             self.buffer.extend_from_slice(&payload[..take]);
             self.next_sequence = self.next_sequence.wrapping_add(take as u32);
             payload = &payload[take..];
-            if self.buffer.len() < self.kind.header_len() {
+            if self.buffer.len() < header_end {
                 continue;
             }
-            let Some(frame_len) = self.kind.frame_len(&self.buffer) else {
+            let Some(frame_len) = self.kind.frame_len(&self.buffer[frame_start..]) else {
                 self.block();
                 return false;
             };
-            if self.buffer.len() == frame_len {
-                emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
-                self.buffer.clear();
-                self.frame_captured_at = None;
+            if self.buffer.len() == frame_start + frame_len {
                 if matches!(self.kind, TcpStreamKind::Tls) {
-                    // Only the first visible TLS record is relevant here; do
-                    // not retain subsequent encrypted application traffic.
+                    let Some(complete) = self.tls.accept_record(&self.buffer[frame_start..]) else {
+                        self.block();
+                        return false;
+                    };
+                    if !complete {
+                        // Keep prior wire records for overlap verification and
+                        // one bounded ClientHello, retaining its first timestamp.
+                        continue;
+                    }
+                    emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
                     self.buffer = Vec::new();
+                    self.frame_captured_at = None;
                     self.state = TcpStreamState::Complete;
                     return true;
                 }
+                emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
+                self.buffer.clear();
+                self.frame_captured_at = None;
             }
         }
         true
@@ -1833,30 +1910,46 @@ fn parse_dns_name(packet: &[u8], offset: &mut usize, depth: usize) -> Option<Str
 
 #[cfg(feature = "pcap")]
 fn parse_tls_sni(payload: &[u8]) -> Option<String> {
-    if payload.len() < 5 {
+    let mut progress = TlsHandshakeProgress::default();
+    loop {
+        let start = progress.record_offset;
+        let header = payload.get(start..start + 5)?;
+        let record_len = TcpStreamKind::Tls.frame_len(header)?;
+        let record = payload.get(start..start + record_len)?;
+        if !progress.accept_record(record)? {
+            continue;
+        }
+        let len = progress.handshake_len?;
+        if progress.records == 1 {
+            return parse_tls_client_hello(&record[5..5 + len]);
+        }
+
+        // This temporary copy is capped independently of the retained stream
+        // buffer. Common single-record hellos keep the allocation-free path.
+        let mut handshake = Vec::new();
+        handshake.try_reserve_exact(len).ok()?;
+        let mut offset = 0;
+        while handshake.len() < len {
+            let record_len = TcpStreamKind::Tls.frame_len(&payload[offset..])?;
+            let content = &payload[offset + 5..offset + record_len];
+            let take = content.len().min(len - handshake.len());
+            handshake.extend_from_slice(&content[..take]);
+            offset += record_len;
+        }
+        return parse_tls_client_hello(&handshake);
+    }
+}
+
+#[cfg(feature = "pcap")]
+fn parse_tls_client_hello(payload: &[u8]) -> Option<String> {
+    if payload.len() < 4 || payload[0] != 0x01 {
         return None;
     }
-    if payload[0] != 0x16 || payload[1] != 3 || !(1..=3).contains(&payload[2]) {
+    let hs_len = ((payload[1] as usize) << 16) | ((payload[2] as usize) << 8) | payload[3] as usize;
+    if payload.len() != 4 + hs_len {
         return None;
     }
-    let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    if !(4..=16_384).contains(&record_len) || payload.len() < 5 + record_len {
-        return None;
-    }
-    if payload.len() < 9 {
-        return None;
-    }
-    let payload = &payload[..5 + record_len];
-    if payload[5] != 0x01 {
-        return None;
-    }
-    let hs_len =
-        ((payload[6] as usize) << 16) | ((payload[7] as usize) << 8) | (payload[8] as usize);
-    if record_len < 4 + hs_len {
-        return None;
-    }
-    let payload = &payload[..9 + hs_len];
-    let mut pos = 9;
+    let mut pos = 4;
     if payload.len() < pos + 2 + 32 {
         return None;
     }
@@ -3367,6 +3460,91 @@ mod tests {
     }
 
     #[cfg(feature = "pcap")]
+    fn fragment_client_hello(hello: &[u8], cuts: &[usize]) -> Vec<u8> {
+        let handshake = &hello[5..];
+        let mut records = Vec::new();
+        let mut start = 0;
+        for end in cuts.iter().copied().chain(std::iter::once(handshake.len())) {
+            assert!(start < end && end <= handshake.len());
+            let len = u16::try_from(end - start).unwrap();
+            records.extend_from_slice(&[0x16, 3, 1]);
+            records.extend_from_slice(&len.to_be_bytes());
+            records.extend_from_slice(&handshake[start..end]);
+            start = end;
+        }
+        records
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_sni_reassembles_client_hello_across_every_record_boundary() {
+        let hello = build_tls_client_hello("records.test");
+        for cut in 1..hello.len() - 5 {
+            let records = fragment_client_hello(&hello, &[cut]);
+            assert_eq!(parse_tls_sni(&records).as_deref(), Some("records.test"));
+            assert!(parse_tls_sni(&records[..records.len() - 1]).is_none());
+        }
+        let records = fragment_client_hello(&hello, &[1, 2, 3, 4, 47]);
+        assert_eq!(parse_tls_sni(&records).as_deref(), Some("records.test"));
+        for end in 0..records.len() {
+            assert!(parse_tls_sni(&records[..end]).is_none());
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_sni_supports_hellos_larger_than_a_plaintext_record() {
+        let mut extensions = build_tls_client_hello("large.test")[52..].to_vec();
+        extensions.extend_from_slice(&[0, 21]); // TLS padding extension
+        extensions.extend_from_slice(&20_000u16.to_be_bytes());
+        extensions.resize(extensions.len() + 20_000, 0);
+        let hello = client_hello_with_extensions(&extensions);
+        assert!(
+            parse_tls_sni(&hello).is_none(),
+            "an oversized single record is invalid"
+        );
+        let records = fragment_client_hello(&hello, &[1, 4, 16_004]);
+        assert_eq!(parse_tls_sni(&records).as_deref(), Some("large.test"));
+
+        let mut malformed = hello;
+        malformed.push(0);
+        fix_test_client_hello_lengths(&mut malformed);
+        assert!(parse_tls_sni(&fragment_client_hello(&malformed, &[16_000])).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_sni_rejects_interrupted_oversized_and_excessively_fragmented_hellos() {
+        let hello = build_tls_client_hello("bounded-records.test");
+        let records = fragment_client_hello(&hello, &[3]);
+        let second = 5 + 3;
+        for header in [[20, 3, 3, 0, 1], [0x16, 3, 4, 0, 1], [0x16, 3, 3, 0, 0]] {
+            let mut invalid = records[..second].to_vec();
+            invalid.extend_from_slice(&header);
+            if header[4] != 0 {
+                invalid.push(0);
+            }
+            invalid.extend_from_slice(&records[second..]);
+            assert!(parse_tls_sni(&invalid).is_none());
+        }
+        let mut oversized = hello.clone();
+        oversized[6..9].copy_from_slice(&(TLS_CLIENT_HELLO_MAX_BYTES as u32).to_be_bytes()[1..]);
+        assert!(parse_tls_sni(&fragment_client_hello(&oversized, &[1, 2, 3])).is_none());
+
+        let mut extensions = hello[52..].to_vec();
+        extensions.extend_from_slice(&[0, 21, 1, 0]);
+        extensions.extend_from_slice(&[0; 256]);
+        let padded = client_hello_with_extensions(&extensions);
+        let at_limit: Vec<usize> = (1..TLS_CLIENT_HELLO_MAX_RECORDS).collect();
+        assert_eq!(
+            parse_tls_sni(&fragment_client_hello(&padded, &at_limit)).as_deref(),
+            Some("bounded-records.test")
+        );
+        let over_limit: Vec<usize> = (1..=TLS_CLIENT_HELLO_MAX_RECORDS).collect();
+        assert!(parse_tls_sni(&fragment_client_hello(&padded, &over_limit)).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
     #[test]
     fn tls_sni_rejects_non_handshake() {
         // Non-TLS data
@@ -3919,6 +4097,120 @@ mod tests {
             assert_eq!(capture.streams.allocated_bytes, 0);
             assert!(capture.streams.flows[&flow].state == TcpStreamState::Complete);
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_joins_tls_records_and_segments_with_first_byte_time() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = fragment_client_hello(
+            &build_tls_client_hello("record-stream.test"),
+            &[1, 2, 3, 47],
+        );
+        let captured = SystemTime::now() - Duration::from_secs(10);
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (u32::MAX - 2, 0, 0x02), &[], captured, now);
+        let mut start = 0;
+        for (index, end) in [2, 6, 12, 27, hello.len()].into_iter().enumerate() {
+            let messages = capture.feed(
+                flow,
+                ((u32::MAX - 1).wrapping_add(start as u32), 0, 0x18),
+                &hello[start..end],
+                captured + Duration::from_secs(1 + index as u64),
+                now,
+            );
+            if end == hello.len() {
+                assert!(matches!(
+                    messages.as_slice(),
+                    [PcapMsg::SniMapping { hostname, captured_at, .. }]
+                        if hostname == "record-stream.test"
+                            && *captured_at == captured + Duration::from_secs(1)
+                ));
+            } else {
+                assert!(messages.is_empty());
+                assert!(capture.streams.flows[&flow].state == TcpStreamState::Reading);
+            }
+            start = end;
+        }
+        assert_eq!(capture.streams.allocated_bytes, 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_verifies_overlap_across_tls_record_boundaries() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello =
+            fragment_client_hello(&build_tls_client_hello("record-overlap.test"), &[20, 35]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for conflicting in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            assert!(
+                capture
+                    .feed(flow, (1001, 0, 0x18), &hello[..31], captured, now)
+                    .is_empty()
+            );
+            let mut overlap = hello[19..46].to_vec();
+            if conflicting {
+                overlap[0] ^= 1;
+            }
+            assert!(
+                capture
+                    .feed(flow, (1020, 0, 0x18), &overlap, captured, now)
+                    .is_empty()
+            );
+            let messages = capture.feed(flow, (1047, 0, 0x18), &hello[46..], captured, now);
+            if conflicting {
+                assert!(messages.is_empty());
+                assert!(capture.streams.flows[&flow].state == TcpStreamState::Blocked);
+            } else {
+                assert!(
+                    matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }]
+                    if hostname == "record-overlap.test")
+                );
+            }
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_accounts_for_accumulated_tls_records_in_shared_budget() {
+        let first = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let second = FlowKey {
+            local_port: 40002,
+            ..first
+        };
+        let hello = fragment_client_hello(&build_tls_client_hello("record-budget.test"), &[30]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.streams.max_bytes = 100;
+        for flow in [first, second] {
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            assert!(
+                capture
+                    .feed(flow, (1001, 0, 0x18), &hello[..35], captured, now)
+                    .is_empty()
+            );
+            assert_eq!(capture.streams.flows[&flow].buffer.len(), 35);
+        }
+        assert_eq!(capture.streams.allocated_bytes, 70);
+        assert!(
+            capture
+                .feed(first, (1036, 0, 0x18), &hello[35..], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&first].state == TcpStreamState::Blocked);
+        assert_eq!(capture.streams.allocated_bytes, 35);
+        let messages = capture.feed(second, (1036, 0, 0x18), &hello[35..], captured, now);
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }]
+            if hostname == "record-budget.test")
+        );
+        assert_eq!(capture.streams.allocated_bytes, 0);
     }
 
     #[cfg(feature = "pcap")]

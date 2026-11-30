@@ -333,14 +333,18 @@ are failures. Queue delivery/drain counters describe parsed messages, not a
 guarantee that every message contains unexpired hostname evidence.
 DNS-over-TCP capture processes coalesced replies and can reassemble length prefixes
 and message bodies split across ordered TCP segments after an observed SYN. TLS
-capture can likewise assemble the first visible ClientHello record across TCP
-segments. Each completed DNS message or TLS record retains its first-byte capture
+capture can likewise assemble the first visible ClientHello across consecutive
+TLS records and ordered TCP segments. Each completed DNS message or ClientHello
+retains its first-byte capture
 time, so delayed replay does not refresh old evidence.
 
 Reassembly tracks at most 128 directional flows and reserves at most 4 MiB of
 payload buffers, with a 30-second idle limit in both processing and capture time.
-Individual buffers are bounded by the DNS length field or the 16 KiB TLS record
-limit. Identical retransmissions are accepted; gaps, conflicting overlaps and
+DNS buffers are bounded by the DNS length field. Each TLS record is limited to
+16 KiB; a ClientHello can span at most 256 handshake records and 256 KiB of handshake
+content. All retained TLS record headers count against the shared wire-buffer
+budget; completed multi-record decoding uses one temporary copy of at most
+256 KiB. Identical retransmissions are accepted; gaps, conflicting overlaps and
 inconsistent connection generations cannot supply assembled hostname evidence.
 Starting capture midstream still permits complete messages in one packet, but
 fragmented messages require a captured SYN. These fixed reassembly limits are
@@ -374,9 +378,9 @@ so a completion-state race cannot discard its final mappings.
 
 The pcap E2E scripts generate current packet fixtures for real held sockets and
 also test real live capture inside a private Linux network namespace. TLS
-extraction requires the visible ClientHello to fit within one TLS record, which
-may span multiple ordered TCP segments. Out-of-order buffering, handshakes split
-across multiple TLS records, encrypted ClientHello inner names and encrypted DNS
+extraction requires one complete visible ClientHello within the bounded record
+and stream assembly limits above. Out-of-order buffering, encrypted ClientHello
+inner names and encrypted DNS
 are not reconstructed; an outer SNI name is not proof of an ECH inner name.
 
 ### `rano update`
@@ -1536,6 +1540,8 @@ scripts/e2e/run.sh pcap-streams scripts/e2e/pcap-streams.sh
 
 Set `RANO_PCAP_STREAM_BASELINE` to a pre-reassembly binary to run the same split
 DNS/TLS captures against both versions and check the missing-evidence regression.
+Set `RANO_PCAP_RECORD_BASELINE` to a binary without multi-record ClientHello support
+to compare those same captures, including a passing single-record control.
 
 Logs:
 - `logs/e2e/pcap-attribution-<timestamp>.log`

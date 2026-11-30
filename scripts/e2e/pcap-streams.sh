@@ -48,6 +48,21 @@ def tls_hello(name):
         pass
     return output.read()
 
+def tls_records(hello, cuts):
+    # Reframe an independently generated OpenSSL handshake without changing
+    # any handshake bytes. Record and TCP segmentation are separate layers.
+    assert hello[:3] in (b'\x16\x03\x01', b'\x16\x03\x03')
+    length = int.from_bytes(hello[3:5], 'big')
+    handshake = hello[5:5 + length]
+    assert handshake[0] == 1 and int.from_bytes(handshake[1:4], 'big') + 4 == length
+    result = bytearray()
+    start = 0
+    for end in [*cuts, len(handshake)]:
+        assert start < end <= len(handshake)
+        result.extend(b'\x16\x03\x03' + struct.pack('!H', end - start) + handshake[start:end])
+        start = end
+    return bytes(result)
+
 def dns_reply(name, address, ttl=300):
     encoded = b''.join(bytes([len(label)]) + label.encode('ascii') for label in name.split('.')) + b'\0'
     message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + encoded
@@ -150,6 +165,29 @@ try:
     observe('complete-without-syn', capture('complete-without-syn', [tcp_frame(flow, 100, hello)]),
             'split.fixture.test', 'sni', 1)
     observe('split-without-syn', capture('split-without-syn', split_tls[1:]), 'unknown', None, 0)
+
+    records = tls_records(hello, [1, 2, 3, 37, len(hello) - 12])
+    record_packets = segmented(flow, records, [2, 7, 13, len(records) - 3])
+    record_fixture = capture('multi-record-tls', record_packets)
+    observe('multi-record-tls', record_fixture, 'split.fixture.test', 'sni', 1)
+    complete_record_fixture = capture('multi-record-without-syn', [tcp_frame(flow, 100, records)])
+    observe('multi-record-without-syn', complete_record_fixture, 'split.fixture.test', 'sni', 1)
+    observe('multi-record-incomplete', capture('multi-record-incomplete', record_packets[:-1]),
+            'unknown', None, 0)
+    observe('multi-record-without-syn-is-incomplete',
+            capture('multi-record-without-syn-is-incomplete', record_packets[1:]), 'unknown', None, 0)
+    interrupted = tls_records(hello, [3])
+    interrupted = interrupted[:8] + b'\x14\x03\x03\x00\x01\x01' + interrupted[8:]
+    observe('multi-record-interleaving', capture('multi-record-interleaving',
+            segmented(flow, interrupted, [2, 10])), 'unknown', None, 0)
+
+    record_baseline = os.environ.get('RANO_PCAP_RECORD_BASELINE')
+    if record_baseline:
+        reference = str(Path(record_baseline).resolve())
+        observe('baseline-multi-record-tls', record_fixture, 'unknown', None, 0, reference)
+        observe('baseline-multi-record-without-syn', complete_record_fixture, 'unknown', None, 0, reference)
+        observe('baseline-single-record-control', tls_fixture, 'split.fixture.test', 'sni', 1, reference)
+        print('PASS same-capture baseline lacks multi-record SNI; single-record control remains valid', flush=True)
 
     conflicting = tcp_frame(flow, 4001, b'\x17' + hello[1:2])
     observe('conflicting-overlap', capture('conflicting-overlap', [*split_tls[:2], conflicting, *split_tls[2:]]),
