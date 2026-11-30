@@ -19,6 +19,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "pcap")]
 use std::thread::JoinHandle;
+#[cfg(feature = "pcap")]
+use std::time::Instant;
 
 const DNS_TTL_SECS: u64 = 300;
 const SNI_TTL_SECS: u64 = 600;
@@ -28,6 +30,9 @@ pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 10_000;
 const DNS_PORT: u16 = 53;
 const TLS_SNI_PORT: u16 = 443;
 const MAX_DNS_PTR_DEPTH: usize = 6;
+const TCP_REASSEMBLY_MAX_FLOWS: usize = 128;
+const TCP_REASSEMBLY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const TCP_REASSEMBLY_IDLE_TTL: Duration = Duration::from_secs(30);
 // Each `vlan` changes subsequent BPF decoding offsets. Nest the branches so
 // untagged, one-tag and two-tag packets each use the matching transport offsets.
 // libpcap's IPv6 `port` primitive does not traverse extension headers. Admit
@@ -783,6 +788,7 @@ fn spawn_capture<T: pcap::Activated + Send + 'static>(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tcp_streams = TcpReassembly::new();
             while !stop.load(Ordering::Acquire) {
                 match cap.next_packet() {
                     Ok(packet) => {
@@ -791,7 +797,14 @@ fn spawn_capture<T: pcap::Activated + Send + 'static>(
                             parse_transport_packet(packet.data),
                             packet_capture_time(packet.header),
                         ) {
-                            handle_transport_packet(tp, captured_at, &sender, &stop, &counters);
+                            tcp_streams.handle_packet(
+                                tp,
+                                captured_at,
+                                Instant::now(),
+                                &sender,
+                                &stop,
+                                &counters,
+                            );
                         } else {
                             counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
                         }
@@ -883,21 +896,401 @@ fn packet_capture_time(header: &pcap::PacketHeader) -> Option<SystemTime> {
 }
 
 #[cfg(feature = "pcap")]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum TransportProto {
     Tcp,
     Udp,
 }
 
 #[cfg(feature = "pcap")]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct TransportPacket<'a> {
     src_ip: IpAddr,
     dst_ip: IpAddr,
     src_port: u16,
     dst_port: u16,
     proto: TransportProto,
+    tcp_sequence: u32,
+    tcp_acknowledgement: u32,
+    tcp_flags: u8,
     payload: &'a [u8],
+}
+
+#[cfg(feature = "pcap")]
+#[derive(Clone, Copy)]
+enum TcpStreamKind {
+    Dns,
+    Tls,
+}
+
+#[cfg(feature = "pcap")]
+impl TcpStreamKind {
+    fn header_len(self) -> usize {
+        match self {
+            Self::Dns => 2,
+            Self::Tls => 5,
+        }
+    }
+
+    fn frame_len(self, header: &[u8]) -> Option<usize> {
+        match self {
+            Self::Dns => Some(2 + usize::from(u16::from_be_bytes([header[0], header[1]]))),
+            Self::Tls => {
+                let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                (header[0] == 0x16
+                    && header[1] == 3
+                    && (1..=3).contains(&header[2])
+                    && (4..=16_384).contains(&len))
+                .then_some(5 + len)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pcap")]
+#[derive(PartialEq)]
+enum TcpStreamState {
+    Reading,
+    Blocked,
+    Complete,
+}
+
+#[cfg(feature = "pcap")]
+struct TcpStream {
+    kind: TcpStreamKind,
+    syn_sequence: u32,
+    syn_acknowledgement: Option<u32>,
+    syn_payload_len: u32,
+    peer_syn_sequence: Option<u32>,
+    next_sequence: u32,
+    buffer: Vec<u8>,
+    frame_captured_at: Option<SystemTime>,
+    last_captured_at: SystemTime,
+    last_seen: Instant,
+    state: TcpStreamState,
+}
+
+#[cfg(feature = "pcap")]
+impl TcpStream {
+    fn new(
+        kind: TcpStreamKind,
+        syn_sequence: u32,
+        syn_acknowledgement: Option<u32>,
+        syn_payload_len: u32,
+        captured_at: SystemTime,
+        now: Instant,
+    ) -> Self {
+        Self {
+            kind,
+            syn_sequence,
+            syn_acknowledgement,
+            syn_payload_len,
+            peer_syn_sequence: None,
+            next_sequence: syn_sequence.wrapping_add(1),
+            buffer: Vec::new(),
+            frame_captured_at: None,
+            last_captured_at: captured_at,
+            last_seen: now,
+            state: TcpStreamState::Reading,
+        }
+    }
+
+    fn matches_syn(&self, sequence: u32, acknowledgement: Option<u32>) -> bool {
+        self.syn_sequence == sequence && self.syn_acknowledgement == acknowledgement
+    }
+
+    fn block(&mut self) {
+        self.buffer = Vec::new();
+        self.frame_captured_at = None;
+        self.state = TcpStreamState::Blocked;
+    }
+
+    /// Consume only contiguous bytes or verified retransmissions. Already
+    /// emitted DNS frames are not retained: an overlap extending from that
+    /// discarded prefix cannot be verified and must not introduce new bytes.
+    fn accept(
+        &mut self,
+        sequence: u32,
+        mut payload: &[u8],
+        captured_at: SystemTime,
+        byte_budget: usize,
+        mut emit: impl FnMut(&[u8], SystemTime),
+    ) -> bool {
+        if self.state != TcpStreamState::Reading || payload.is_empty() {
+            return true;
+        }
+        let delta = sequence.wrapping_sub(self.next_sequence) as i32;
+        if delta > 0 {
+            self.block();
+            return false;
+        }
+        if delta < 0 {
+            let overlap = self.next_sequence.wrapping_sub(sequence) as usize;
+            let already_seen = overlap.min(payload.len());
+            let retained_start = overlap.saturating_sub(self.buffer.len());
+            if already_seen > retained_start {
+                let buffer_start = self.buffer.len().saturating_sub(overlap);
+                let retained_len = already_seen - retained_start;
+                if payload[retained_start..already_seen]
+                    != self.buffer[buffer_start..buffer_start + retained_len]
+                {
+                    self.block();
+                    return false;
+                }
+            }
+            if overlap >= payload.len() {
+                // A wholly old retransmission introduces no evidence or state.
+                return true;
+            }
+            if overlap > self.buffer.len() {
+                self.block();
+                return false;
+            }
+            payload = &payload[overlap..];
+        }
+
+        while !payload.is_empty() {
+            if self.buffer.is_empty() {
+                // Each DNS frame gets its own first-byte capture time, even
+                // when the previous frame ended inside this TCP segment.
+                self.frame_captured_at = Some(captured_at);
+            }
+            let goal = if self.buffer.len() < self.kind.header_len() {
+                self.kind.header_len()
+            } else {
+                let Some(len) = self.kind.frame_len(&self.buffer) else {
+                    self.block();
+                    return false;
+                };
+                len
+            };
+            let take = payload.len().min(goal - self.buffer.len());
+            let desired = self.buffer.len() + take;
+            if desired > self.buffer.capacity() {
+                // Geometric growth bounds copying under one-byte segments.
+                // Both the protocol's current frame limit and the remaining
+                // global allocation budget include reserved Vec capacity.
+                let capacity = desired
+                    .max(self.buffer.capacity().saturating_mul(2).min(goal))
+                    .min(byte_budget);
+                if desired > byte_budget
+                    || self
+                        .buffer
+                        .try_reserve_exact(capacity - self.buffer.len())
+                        .is_err()
+                    || self.buffer.capacity() > byte_budget
+                {
+                    self.block();
+                    return false;
+                }
+            }
+            self.buffer.extend_from_slice(&payload[..take]);
+            self.next_sequence = self.next_sequence.wrapping_add(take as u32);
+            payload = &payload[take..];
+            if self.buffer.len() < self.kind.header_len() {
+                continue;
+            }
+            let Some(frame_len) = self.kind.frame_len(&self.buffer) else {
+                self.block();
+                return false;
+            };
+            if self.buffer.len() == frame_len {
+                emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
+                self.buffer.clear();
+                self.frame_captured_at = None;
+                if matches!(self.kind, TcpStreamKind::Tls) {
+                    // Only the first visible TLS record is relevant here; do
+                    // not retain subsequent encrypted application traffic.
+                    self.buffer = Vec::new();
+                    self.state = TcpStreamState::Complete;
+                    return true;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(feature = "pcap")]
+struct TcpReassembly {
+    flows: HashMap<FlowKey, TcpStream>,
+    allocated_bytes: usize,
+    max_flows: usize,
+    max_bytes: usize,
+}
+
+#[cfg(feature = "pcap")]
+impl TcpReassembly {
+    fn new() -> Self {
+        Self {
+            flows: HashMap::new(),
+            allocated_bytes: 0,
+            max_flows: TCP_REASSEMBLY_MAX_FLOWS,
+            max_bytes: TCP_REASSEMBLY_MAX_BYTES,
+        }
+    }
+
+    fn remove(&mut self, flow: &FlowKey) -> Option<TcpStream> {
+        let stream = self.flows.remove(flow)?;
+        self.allocated_bytes -= stream.buffer.capacity();
+        Some(stream)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let mut freed = 0;
+        self.flows.retain(|_, stream| {
+            let retain = now.saturating_duration_since(stream.last_seen) < TCP_REASSEMBLY_IDLE_TTL;
+            if !retain {
+                freed += stream.buffer.capacity();
+            }
+            retain
+        });
+        self.allocated_bytes -= freed;
+    }
+
+    fn handle_packet(
+        &mut self,
+        packet: TransportPacket<'_>,
+        captured_at: SystemTime,
+        now: Instant,
+        sender: &SyncSender<PcapMsg>,
+        stop: &AtomicBool,
+        counters: &CaptureCounters,
+    ) {
+        if !matches!(packet.proto, TransportProto::Tcp) {
+            handle_transport_packet(packet, captured_at, sender, stop, counters);
+            return;
+        }
+        self.expire(now);
+        let flow = FlowKey {
+            local_ip: packet.src_ip,
+            local_port: packet.src_port,
+            remote_ip: packet.dst_ip,
+            remote_port: packet.dst_port,
+        };
+        let reverse = FlowKey {
+            local_ip: flow.remote_ip,
+            local_port: flow.remote_port,
+            remote_ip: flow.local_ip,
+            remote_port: flow.local_port,
+        };
+        if packet.tcp_flags & 0x04 != 0 {
+            self.remove(&flow);
+            self.remove(&reverse);
+            return;
+        }
+        let syn = packet.tcp_flags & 0x02 != 0;
+        let fin = packet.tcp_flags & 0x01 != 0;
+        let syn_acknowledgement =
+            (packet.tcp_flags & 0x10 != 0).then_some(packet.tcp_acknowledgement);
+        if syn
+            && packet.tcp_flags & 0x10 == 0
+            && self
+                .flows
+                .get(&flow)
+                .is_none_or(|stream| !stream.matches_syn(packet.tcp_sequence, None))
+        {
+            // A new active-open epoch invalidates both directions, including a
+            // server response whose new SYN/ACK was not captured. A retransmit
+            // of a known SYN must not erase the opposite pending response.
+            self.remove(&reverse);
+        }
+        if syn && packet.tcp_flags & 0x10 != 0 {
+            let incompatible = self.flows.get(&reverse).is_some_and(|peer| {
+                packet
+                    .tcp_acknowledgement
+                    .wrapping_sub(peer.syn_sequence.wrapping_add(1))
+                    > peer.syn_payload_len
+                    || peer
+                        .peer_syn_sequence
+                        .is_some_and(|previous| previous != packet.tcp_sequence)
+            });
+            if incompatible {
+                // A changed SYN/ACK epoch can reveal a missed replacement SYN.
+                // Its ACK may cover SYN data (Fast Open), not just the SYN bit.
+                self.remove(&reverse);
+            } else if let Some(peer) = self.flows.get_mut(&reverse) {
+                peer.peer_syn_sequence = Some(packet.tcp_sequence);
+            }
+        }
+        let kind = if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
+            TcpStreamKind::Dns
+        } else if packet.dst_port == TLS_SNI_PORT {
+            TcpStreamKind::Tls
+        } else {
+            return;
+        };
+        let mut stream = self.remove(&flow);
+        if syn
+            && stream
+                .as_ref()
+                .is_none_or(|stream| !stream.matches_syn(packet.tcp_sequence, syn_acknowledgement))
+        {
+            // A reused server ISN is still a new epoch when its SYN/ACK
+            // acknowledges a different client SYN. Keeping only the server
+            // sequence would join old response bytes after a missed new SYN.
+            if self.flows.len() >= self.max_flows {
+                if let Some(oldest) = self
+                    .flows
+                    .iter()
+                    .min_by_key(|(_, stream)| stream.last_seen)
+                    .map(|(flow, _)| *flow)
+                {
+                    self.remove(&oldest);
+                }
+            }
+            stream = Some(TcpStream::new(
+                kind,
+                packet.tcp_sequence,
+                syn_acknowledgement,
+                packet.payload.len() as u32,
+                captured_at,
+                now,
+            ));
+        }
+        let Some(mut stream) = stream else {
+            // Without an observed SYN there is no trustworthy sequence anchor.
+            // Retain the existing complete-packet path, but never start a
+            // fragmented stream from arbitrary bytes in an established flow.
+            handle_transport_packet(packet, captured_at, sender, stop, counters);
+            return;
+        };
+        stream.last_seen = now;
+        let accepted = if captured_at
+            .duration_since(stream.last_captured_at)
+            .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
+        {
+            stream.last_captured_at = captured_at;
+            stream.accept(
+                packet.tcp_sequence.wrapping_add(u32::from(syn)),
+                packet.payload,
+                captured_at,
+                self.max_bytes.saturating_sub(self.allocated_bytes),
+                |payload, frame_captured_at| {
+                    handle_transport_packet(
+                        TransportPacket { payload, ..packet },
+                        frame_captured_at,
+                        sender,
+                        stop,
+                        counters,
+                    );
+                },
+            )
+        } else {
+            // Offline replay must not compress a capture-time idle interval
+            // into an apparently contiguous connection. Backwards capture
+            // clocks likewise cannot establish a trustworthy stream epoch.
+            stream.block();
+            false
+        };
+        if !accepted || (fin && !stream.buffer.is_empty()) {
+            counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        if !fin {
+            self.allocated_bytes += stream.buffer.capacity();
+            self.flows.insert(flow, stream);
+        }
+    }
 }
 
 #[cfg(feature = "pcap")]
@@ -1133,6 +1526,9 @@ fn parse_udp_datagram(
         src_port,
         dst_port,
         proto: TransportProto::Udp,
+        tcp_sequence: 0,
+        tcp_acknowledgement: 0,
+        tcp_flags: 0,
         payload,
     })
 }
@@ -1160,6 +1556,9 @@ fn parse_tcp_segment(
         src_port,
         dst_port,
         proto: TransportProto::Tcp,
+        tcp_sequence: u32::from_be_bytes(data[offset + 4..offset + 8].try_into().ok()?),
+        tcp_acknowledgement: u32::from_be_bytes(data[offset + 8..offset + 12].try_into().ok()?),
+        tcp_flags: data[offset + 13],
         payload,
     })
 }
@@ -1177,7 +1576,8 @@ fn parse_dns_responses(mut payload: &[u8], tcp: bool) -> impl Iterator<Item = Dn
                 if payload.len() < 2 + len {
                     // Keep earlier complete responses, but never search for a
                     // new frame inside an incomplete message. TCP stream
-                    // reassembly across captured segments remains unsupported.
+                    // reassembly, when anchored by SYN, happens before this
+                    // complete-message parser is called.
                     payload = &[];
                     return None;
                 }
@@ -3201,6 +3601,649 @@ mod tests {
         );
         assert_eq!(evidence.hostname.as_deref(), Some("github.com"));
         assert_eq!(evidence.source, Some(DomainSource::Dns));
+    }
+
+    #[cfg(feature = "pcap")]
+    struct TcpTestCapture {
+        streams: TcpReassembly,
+        sender: SyncSender<PcapMsg>,
+        receiver: Receiver<PcapMsg>,
+        counters: CaptureCounters,
+        stop: AtomicBool,
+    }
+
+    #[cfg(feature = "pcap")]
+    impl TcpTestCapture {
+        fn new() -> Self {
+            let (sender, receiver) = mpsc::sync_channel(16);
+            Self {
+                streams: TcpReassembly::new(),
+                sender,
+                receiver,
+                counters: CaptureCounters {
+                    offline: true,
+                    ..CaptureCounters::default()
+                },
+                stop: AtomicBool::new(false),
+            }
+        }
+
+        fn feed(
+            &mut self,
+            flow: FlowKey,
+            header: (u32, u32, u8),
+            payload: &[u8],
+            captured_at: SystemTime,
+            now: Instant,
+        ) -> Vec<PcapMsg> {
+            let mut bytes = build_test_tcp_packet_ipv4();
+            let (IpAddr::V4(src), IpAddr::V4(dst)) = (flow.local_ip, flow.remote_ip) else {
+                panic!("this fixture uses IPv4")
+            };
+            bytes[26..30].copy_from_slice(&src.octets());
+            bytes[30..34].copy_from_slice(&dst.octets());
+            bytes[34..36].copy_from_slice(&flow.local_port.to_be_bytes());
+            bytes[36..38].copy_from_slice(&flow.remote_port.to_be_bytes());
+            bytes[38..42].copy_from_slice(&header.0.to_be_bytes());
+            bytes[42..46].copy_from_slice(&header.1.to_be_bytes());
+            bytes[47] = header.2;
+            bytes.extend_from_slice(payload);
+            let total = u16::try_from(bytes.len() - 14).unwrap();
+            bytes[16..18].copy_from_slice(&total.to_be_bytes());
+            let packet = parse_transport_packet(&bytes).unwrap();
+            self.streams.handle_packet(
+                packet,
+                captured_at,
+                now,
+                &self.sender,
+                &self.stop,
+                &self.counters,
+            );
+            assert_eq!(
+                self.streams.allocated_bytes,
+                self.streams
+                    .flows
+                    .values()
+                    .map(|stream| stream.buffer.capacity())
+                    .sum::<usize>()
+            );
+            assert!(self.streams.allocated_bytes <= self.streams.max_bytes);
+            assert!(self.streams.flows.len() <= self.streams.max_flows);
+            self.receiver.try_iter().collect()
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    fn reverse_test_flow(flow: FlowKey) -> FlowKey {
+        FlowKey {
+            local_ip: flow.remote_ip,
+            local_port: flow.remote_port,
+            remote_ip: flow.local_ip,
+            remote_port: flow.local_port,
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_split_tls_header_body_wrap_and_first_byte_time() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("split.test");
+        let captured = SystemTime::now() - Duration::from_secs(10);
+        let now = Instant::now();
+        for syn_sequence in [1000u32, u32::MAX - 2] {
+            let mut capture = TcpTestCapture::new();
+            assert!(
+                capture
+                    .feed(flow, (syn_sequence, 0, 0x02), &[], captured, now)
+                    .is_empty()
+            );
+            let mut offset = 0;
+            for (index, end) in [1, 4, 32, hello.len()].into_iter().enumerate() {
+                let messages = capture.feed(
+                    flow,
+                    (syn_sequence.wrapping_add(1 + offset as u32), 0, 0x18),
+                    &hello[offset..end],
+                    captured + Duration::from_secs(index as u64 + 1),
+                    now,
+                );
+                if end == hello.len() {
+                    let [
+                        PcapMsg::SniMapping {
+                            flow: actual,
+                            hostname,
+                            captured_at,
+                            offline,
+                        },
+                    ] = messages.as_slice()
+                    else {
+                        panic!("complete segmented ClientHello must emit exactly one SNI mapping")
+                    };
+                    assert_eq!(*actual, flow);
+                    assert_eq!(hostname, "split.test");
+                    assert_eq!(*captured_at, captured + Duration::from_secs(1));
+                    assert!(*offline);
+                } else {
+                    assert!(
+                        messages.is_empty(),
+                        "partial bytes cannot establish a hostname"
+                    );
+                }
+                offset = end;
+            }
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert!(capture.streams.flows[&flow].state == TcpStreamState::Complete);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_accepts_verified_overlap_and_duplicate_syn_without_reset() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("overlap.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+        assert!(
+            capture
+                .feed(flow, (1001, 0, 0x18), &hello[..30], captured, now)
+                .is_empty()
+        );
+        assert!(
+            capture
+                .feed(flow, (1000, 0, 0x02), &[], captured, now)
+                .is_empty()
+        );
+        assert!(
+            capture
+                .feed(flow, (1011, 0, 0x18), &hello[10..40], captured, now)
+                .is_empty()
+        );
+        assert!(
+            capture
+                .feed(flow, (1001, 0, 0x18), &hello[..40], captured, now)
+                .is_empty()
+        );
+        let messages = capture.feed(flow, (1041, 0, 0x18), &hello[40..], captured, now);
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "overlap.test")
+        );
+        assert_eq!(capture.counters.rejected_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_fast_open_and_duplicate_syn_ack_preserve_payload() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("fast-open.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let sequence = u32::MAX - 7;
+        let mut capture = TcpTestCapture::new();
+        assert!(
+            capture
+                .feed(flow, (sequence, 0, 0x02), &hello[..12], captured, now)
+                .is_empty()
+        );
+        for _ in 0..2 {
+            assert!(
+                capture
+                    .feed(
+                        reverse_test_flow(flow),
+                        (7000, sequence.wrapping_add(13), 0x12),
+                        &[],
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+        }
+        let messages = capture.feed(
+            flow,
+            (sequence.wrapping_add(13), 7001, 0x18),
+            &hello[12..],
+            captured,
+            now,
+        );
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "fast-open.test")
+        );
+        assert_eq!(capture.counters.rejected_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_conflicts_and_gaps_block_complete_packet_fallback_until_new_syn() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("original.test");
+        let fresh = build_tls_client_hello("fresh.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for conflict in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            capture.feed(flow, (1001, 0, 0x18), &hello[..30], captured, now);
+            let (sequence, payload) = if conflict {
+                let mut bytes = hello[10..40].to_vec();
+                bytes[0] ^= 1;
+                (1011, bytes)
+            } else {
+                (1032, hello[30..].to_vec())
+            };
+            assert!(
+                capture
+                    .feed(flow, (sequence, 0, 0x18), &payload, captured, now)
+                    .is_empty()
+            );
+            assert!(
+                capture
+                    .feed(flow, (8000, 0, 0x18), &fresh, captured, now)
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&flow].state == TcpStreamState::Blocked);
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert_eq!(capture.counters.rejected_frames.load(Ordering::Relaxed), 1);
+            capture.feed(flow, (9000, 0, 0x02), &[], captured, now);
+            let messages = capture.feed(flow, (9001, 0, 0x18), &fresh, captured, now);
+            assert!(
+                matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "fresh.test")
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_dns_frames_keep_individual_timestamps_and_stream_past_64k() {
+        let flow = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let first = frame_tcp_dns(&[&dns_response_with_records(
+            "first.test",
+            1,
+            &[("first.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let second = frame_tcp_dns(&[&dns_response_with_records(
+            "second.test",
+            1,
+            &[("second.test", 1, 30, vec![203, 0, 113, 2])],
+        )]);
+        let captured = SystemTime::now() - Duration::from_secs(10);
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (5000, 1, 0x12), &[], captured, now);
+        assert!(
+            capture
+                .feed(
+                    flow,
+                    (5001, 1, 0x18),
+                    &first[..1],
+                    captured + Duration::from_secs(1),
+                    now
+                )
+                .is_empty()
+        );
+        let middle = [first[1..].to_vec(), second[..5].to_vec()].concat();
+        let messages = capture.feed(
+            flow,
+            (5002, 1, 0x18),
+            &middle,
+            captured + Duration::from_secs(2),
+            now,
+        );
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::DnsMapping { hostname, ttl_seconds: 120, captured_at, .. }]
+            if hostname == "first.test" && *captured_at == captured + Duration::from_secs(1))
+        );
+        let sequence = 5002 + middle.len() as u32;
+        let messages = capture.feed(
+            flow,
+            (sequence, 1, 0x18),
+            &second[5..],
+            captured + Duration::from_secs(3),
+            now,
+        );
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::DnsMapping { hostname, ttl_seconds: 30, captured_at, .. }]
+            if hostname == "second.test" && *captured_at == captured + Duration::from_secs(2))
+        );
+        let mut sequence = sequence + (second.len() - 5) as u32;
+        assert!(first.len() * 2000 > 65_537);
+        for _ in 0..2000 {
+            let messages = capture.feed(
+                flow,
+                (sequence, 1, 0x18),
+                &first,
+                captured + Duration::from_secs(4),
+                now,
+            );
+            assert!(
+                matches!(messages.as_slice(), [PcapMsg::DnsMapping { hostname, .. }] if hostname == "first.test")
+            );
+            sequence = sequence.wrapping_add(first.len() as u32);
+        }
+        assert!(capture.streams.flows[&flow].buffer.is_empty());
+        assert_eq!(capture.counters.mappings.load(Ordering::Relaxed), 2002);
+        assert_eq!(capture.counters.rejected_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_does_not_extend_unverifiable_discarded_dns_prefix() {
+        let flow = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let first = frame_tcp_dns(&[&dns_response_with_records(
+            "first.test",
+            1,
+            &[("first.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let second = frame_tcp_dns(&[&dns_response_with_records(
+            "second.test",
+            1,
+            &[("second.test", 1, 30, vec![203, 0, 113, 2])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (5000, 1, 0x12), &[], captured, now);
+        assert_eq!(
+            capture
+                .feed(flow, (5001, 1, 0x18), &first, captured, now)
+                .len(),
+            1
+        );
+        assert!(
+            capture
+                .feed(flow, (5001, 1, 0x18), &first, captured, now)
+                .is_empty()
+        );
+        assert!(
+            capture
+                .feed(
+                    flow,
+                    (5001, 1, 0x18),
+                    &[first, second.clone()].concat(),
+                    captured,
+                    now
+                )
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&flow].state == TcpStreamState::Blocked);
+        assert!(
+            capture
+                .feed(flow, (9000, 1, 0x18), &second, captured, now)
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_new_client_syn_and_changed_syn_ack_invalidate_reverse_epoch() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let dns = frame_tcp_dns(&[&dns_response_with_records(
+            "epoch.test",
+            1,
+            &[("epoch.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+        capture.feed(server, (5001, 1001, 0x18), &dns[..10], captured, now);
+        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+        assert_eq!(capture.streams.flows[&server].buffer.len(), 10);
+        capture.feed(client, (2000, 0, 0x02), &[], captured, now);
+        assert!(!capture.streams.flows.contains_key(&server));
+        assert!(
+            capture
+                .feed(server, (5011, 2001, 0x18), &dns[10..], captured, now)
+                .is_empty()
+        );
+
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let hello = build_tls_client_hello("epoch.test");
+        for (server_sequence, acknowledgement) in [(6000, 1001), (5000, 2001)] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+            capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+            capture.feed(client, (1001, 5001, 0x18), &hello[..20], captured, now);
+            capture.feed(
+                server,
+                (server_sequence, acknowledgement, 0x12),
+                &[],
+                captured,
+                now,
+            );
+            assert!(!capture.streams.flows.contains_key(&client));
+            assert!(
+                capture
+                    .feed(client, (1021, 0, 0x18), &hello[20..], captured, now)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_same_server_isn_with_changed_syn_ack_retires_partial_dns() {
+        let server = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let dns = frame_tcp_dns(&[&dns_response_with_records(
+            "old-epoch.test",
+            1,
+            &[("old-epoch.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        // The client SYN need not have been captured. Its distinct sequence is
+        // still visible in the server SYN/ACK, even when the server reuses ISN.
+        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+        capture.feed(server, (5001, 1001, 0x18), &dns[..20], captured, now);
+        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+        assert_eq!(capture.streams.flows[&server].buffer.len(), 20);
+        capture.feed(server, (5000, 2001, 0x12), &[], captured, now);
+        assert!(capture.streams.flows[&server].buffer.is_empty());
+        assert!(
+            capture
+                .feed(server, (5021, 2001, 0x18), &dns[20..], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&server].state == TcpStreamState::Blocked);
+        assert_eq!(capture.counters.snapshot().mappings, 0);
+        assert!(
+            capture
+                .feed(server, (5001, 2001, 0x18), &dns, captured, now)
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_fin_and_reset_discard_partial_state_without_stitching() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("close.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for reset in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            capture.feed(flow, (1001, 0, 0x18), &hello[..20], captured, now);
+            let closing_flow = if reset { reverse_test_flow(flow) } else { flow };
+            capture.feed(
+                closing_flow,
+                (1021, 0, if reset { 0x04 } else { 0x11 }),
+                &[],
+                captured,
+                now,
+            );
+            assert!(!capture.streams.flows.contains_key(&flow));
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert!(
+                capture
+                    .feed(flow, (1021, 0, 0x18), &hello[20..], captured, now)
+                    .is_empty()
+            );
+        }
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+        capture.feed(flow, (1001, 0, 0x18), &hello[..20], captured, now);
+        let messages = capture.feed(flow, (1021, 0, 0x11), &hello[20..], captured, now);
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "close.test")
+        );
+        assert!(!capture.streams.flows.contains_key(&flow));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_budgets_count_capacity_and_eviction_cannot_restart_fragments() {
+        let first = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let second = FlowKey {
+            local_port: 40002,
+            ..first
+        };
+        let third = FlowKey {
+            local_port: 40003,
+            ..first
+        };
+        let hello = build_tls_client_hello("bounded.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.streams.max_bytes = 8;
+        capture.feed(first, (1000, 0, 0x02), &[], captured, now);
+        capture.feed(first, (1001, 0, 0x18), &hello[..3], captured, now);
+        capture.feed(first, (1004, 0, 0x18), &hello[3..4], captured, now);
+        assert_eq!(capture.streams.flows[&first].buffer.len(), 4);
+        assert_eq!(capture.streams.flows[&first].buffer.capacity(), 5);
+        capture.feed(second, (2000, 0, 0x02), &[], captured, now);
+        capture.feed(second, (2001, 0, 0x18), &hello[..3], captured, now);
+        assert_eq!(capture.streams.allocated_bytes, 8);
+        assert!(
+            capture
+                .feed(first, (1005, 0, 0x18), &hello[4..6], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&first].state == TcpStreamState::Blocked);
+        assert_eq!(capture.streams.allocated_bytes, 3);
+        assert!(
+            capture
+                .feed(first, (9000, 0, 0x18), &hello, captured, now)
+                .is_empty()
+        );
+
+        let mut capture = TcpTestCapture::new();
+        capture.streams.max_flows = 2;
+        for (index, flow) in [first, second, third].into_iter().enumerate() {
+            let observed = now + Duration::from_millis(index as u64);
+            capture.feed(flow, (1000, 0, 0x02), &hello[..10], captured, observed);
+        }
+        assert!(!capture.streams.flows.contains_key(&first));
+        assert!(
+            capture
+                .feed(
+                    first,
+                    (1011, 0, 0x18),
+                    &hello[10..],
+                    captured,
+                    now + Duration::from_millis(3)
+                )
+                .is_empty()
+        );
+        assert!(!capture.streams.flows.contains_key(&first));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_processing_and_capture_clock_expiry_cannot_join_old_fragments() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("expiry.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for (later_capture, later_processing) in [
+            (
+                captured + Duration::from_secs(2),
+                now + Duration::from_secs(31),
+            ),
+            (captured + Duration::from_secs(40), now),
+            (captured - Duration::from_secs(1), now),
+        ] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            capture.feed(
+                flow,
+                (1001, 0, 0x18),
+                &hello[..20],
+                captured + Duration::from_secs(1),
+                now,
+            );
+            assert!(
+                capture
+                    .feed(
+                        flow,
+                        (1021, 0, 0x18),
+                        &hello[20..],
+                        later_capture,
+                        later_processing
+                    )
+                    .is_empty()
+            );
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_requires_syn_for_fragments_but_keeps_complete_packet_fallback() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("untracked.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        assert!(
+            capture
+                .feed(flow, (1001, 0, 0x18), &hello[..20], captured, now)
+                .is_empty()
+        );
+        assert!(
+            capture
+                .feed(flow, (1021, 0, 0x18), &hello[20..], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows.is_empty());
+        let messages = capture.feed(flow, (9000, 0, 0x18), &hello, captured, now);
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "untracked.test")
+        );
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_one_byte_segments_have_bounded_growth_and_protocol_frame_capacity() {
+        let captured = SystemTime::now();
+        let mut stream =
+            TcpStream::new(TcpStreamKind::Dns, 1000, None, 0, captured, Instant::now());
+        let mut frame = vec![0xff, 0xff];
+        frame.extend(vec![0; 65_535]);
+        let mut growths = 0;
+        let mut frames = Vec::new();
+        for (offset, byte) in frame.iter().enumerate() {
+            let old_capacity = stream.buffer.capacity();
+            assert!(stream.accept(
+                1001 + offset as u32,
+                std::slice::from_ref(byte),
+                captured,
+                65_537,
+                |frame, timestamp| frames.push((frame.len(), timestamp)),
+            ));
+            growths += usize::from(old_capacity != stream.buffer.capacity());
+            assert!(stream.buffer.capacity() <= 65_537);
+        }
+        assert_eq!(frames, [(65_537, captured)]);
+        assert!(
+            growths <= 18,
+            "one-byte segments must not cause linear reallocations"
+        );
+        assert!(stream.buffer.is_empty());
     }
 
     #[cfg(feature = "pcap")]
