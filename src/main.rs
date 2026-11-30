@@ -1650,7 +1650,12 @@ fn is_secret_flag(token: &str) -> bool {
             | "oauth2-bearer"
             | "password"
             | "passwd"
+            | "http-password"
+            | "ftp-password"
+            | "proxy-password"
             | "secret"
+            | "user"
+            | "proxy-user"
     )
 }
 
@@ -1678,7 +1683,18 @@ fn high_entropy_token(token: &str) -> bool {
 /// Return the option and field name up to the colon, keeping the complete
 /// credential value (including spaces, equals signs and newlines) out of it.
 fn credential_header_prefix(token: &str) -> Option<&str> {
-    let (prefix, _) = token.split_once(':')?;
+    // Git accepts HTTP headers as `-c http.extraHeader=Authorization: ...`,
+    // including URL-scoped keys. A colon in the scope is not the header's
+    // delimiter, and the entire header value must remain masked.
+    let header_start = token
+        .split_once('=')
+        .filter(|(name, _)| {
+            let name = name.strip_prefix("-c").unwrap_or(name);
+            let name = name.to_ascii_lowercase();
+            name.starts_with("http.") && name.ends_with(".extraheader")
+        })
+        .map_or(0, |(name, _)| name.len() + 1);
+    let (prefix, _) = token[header_start..].split_once(':')?;
     let field = prefix.trim_start();
     let field = field
         .strip_prefix("--proxy-header=")
@@ -1697,27 +1713,68 @@ fn credential_header_prefix(token: &str) -> Option<&str> {
     ]
     .iter()
     .any(|name| field.eq_ignore_ascii_case(name))
-    .then_some(prefix)
+    .then_some(&token[..header_start + prefix.len()])
+}
+
+/// Recognize a URI authority containing userinfo, including option and
+/// environment assignments. Mask the whole URI: retaining a partial URL can
+/// otherwise expose a second credential in its path, query or fragment.
+fn credential_url_prefix(token: &str) -> Option<&str> {
+    let scheme_end = token.find("://")?;
+    let scheme_start = token[..scheme_end].find('=').map_or(0, |index| index + 1);
+    let scheme = &token[scheme_start..scheme_end];
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority = token[scheme_end + 3..].split(['/', '?', '#']).next()?;
+    authority.contains('@').then_some(&token[..scheme_start])
 }
 
 // A match pattern, session label or shell-command argument may contain several
 // words. Whitespace alone cannot tell us where an embedded credential ends.
 fn contains_credential_marker(value: &str) -> bool {
     let composite = value.contains(char::is_whitespace);
-    value.split_whitespace().any(|word| {
-        let (name, is_assignment) = word
-            .split_once('=')
-            .map_or((word, false), |(name, _)| (name, true));
-        credential_header_prefix(word).is_some()
-            || is_secret_flag(name)
-            || ((name.starts_with('-') || (composite && is_assignment))
-                && looks_like_secret_key(name.trim_start_matches('-')))
-    })
+    let basic_auth_pair = value
+        .split_whitespace()
+        .zip(value.split_whitespace().skip(1))
+        .any(|(option, value)| matches!(option, "-u" | "-U") && value.contains(':'));
+    basic_auth_pair
+        || value.split_whitespace().any(|word| {
+            let (name, is_assignment) = word
+                .split_once('=')
+                .map_or((word, false), |(name, _)| (name, true));
+            credential_header_prefix(word).is_some()
+                || credential_url_prefix(word).is_some()
+                || word
+                    .strip_prefix("-u")
+                    .or_else(|| word.strip_prefix("-U"))
+                    .is_some_and(|value| value.contains(':'))
+                || is_secret_flag(name)
+                || ((name.starts_with('-') || (composite && is_assignment))
+                    && looks_like_secret_key(name.trim_start_matches('-')))
+        })
 }
 
 fn mask_token(token: &str) -> String {
+    if let Some(prefix) = credential_url_prefix(token) {
+        return format!("{prefix}{REDACTED_PLACEHOLDER}");
+    }
     if let Some(prefix) = credential_header_prefix(token) {
         return format!("{prefix}: {REDACTED_PLACEHOLDER}");
+    }
+    if token
+        .strip_prefix("-u")
+        .or_else(|| token.strip_prefix("-U"))
+        .is_some_and(|value| value.contains(':'))
+    {
+        return format!("{}{REDACTED_PLACEHOLDER}", &token[..2]);
     }
     // KEY=value assignment style
     if let Some(eq) = token.find('=') {
@@ -1766,7 +1823,11 @@ fn redact_argv<S: AsRef<str>>(argv: &[S], mode: RedactMode) -> String {
     let mut i = 0;
     while i < argv.len() {
         let token = argv[i].as_ref();
-        if is_secret_flag(token) && i + 1 < argv.len() {
+        let basic_auth_pair = matches!(token, "-u" | "-U")
+            && argv
+                .get(i + 1)
+                .is_some_and(|value| value.as_ref().contains(':'));
+        if (is_secret_flag(token) || basic_auth_pair) && i + 1 < argv.len() {
             out.push(token.to_string());
             out.push(REDACTED_PLACEHOLDER.to_string());
             i += 2;
@@ -9747,7 +9808,12 @@ struct ExportFilter {
 }
 
 fn redact_config_text(value: &str) -> String {
-    if credential_header_prefix(value).is_some() || contains_credential_marker(value) {
+    // Free text has no argv boundaries. Once a header is found, its value
+    // may consume the rest of the string, including whitespace and newlines.
+    if credential_header_prefix(value).is_some()
+        || credential_url_prefix(value).is_some()
+        || contains_credential_marker(value)
+    {
         return REDACTED_PLACEHOLDER.to_string();
     }
     let mut result = String::new();
@@ -20920,6 +20986,128 @@ mod tests {
             ),
             "--client-id demo --max-tokens 100"
         );
+    }
+
+    #[test]
+    fn http_credentials_are_masked_in_basic_auth_and_password_options() {
+        for flag in [
+            "--user",
+            "--proxy-user",
+            "--http-password",
+            "--ftp-password",
+            "--proxy-password",
+        ] {
+            assert_eq!(
+                redact_argv(
+                    &["client", flag, "guest:quiet snow\n雪", "--verbose"],
+                    RedactMode::Secrets
+                ),
+                format!("client {flag} <redacted> --verbose")
+            );
+            assert_eq!(
+                mask_token(&format!("{flag}=guest:quiet snow")),
+                format!("{flag}=<redacted>")
+            );
+        }
+        for flag in ["-u", "-U"] {
+            assert_eq!(
+                redact_argv(
+                    &["curl", flag, "guest:quiet snow\n雪", "https://example.test"],
+                    RedactMode::Secrets
+                ),
+                format!("curl {flag} <redacted> https://example.test")
+            );
+            assert_eq!(
+                mask_token(&format!("{flag}guest:quiet snow")),
+                format!("{flag}<redacted>")
+            );
+            assert_eq!(
+                redact_argv(&["curl", flag, "guest:"], RedactMode::Secrets),
+                format!("curl {flag} <redacted>")
+            );
+        }
+        for argv in [
+            vec!["python", "-u", "-c", "pass"],
+            vec!["tool", "-u"],
+            vec!["tool", "-U", "guest"],
+            vec!["tool", "--username", "guest"],
+        ] {
+            assert_eq!(redact_argv(&argv, RedactMode::Secrets), argv.join(" "));
+        }
+        let argv = ["curl", "-u", "guest:quiet snow", "--user=guest:short"];
+        assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+        assert_eq!(redact_argv(&argv, RedactMode::All), "<redacted:4 args>");
+    }
+
+    #[test]
+    fn credential_urls_hide_complete_values_without_mistaking_path_or_query_for_userinfo() {
+        for (token, expected) in [
+            ("https://guest:quiet@example.test/path", "<redacted>"),
+            ("https://guest:@example.test/path", "<redacted>"),
+            ("ssh://guest@example.test/repo", "<redacted>"),
+            (
+                "--url=https://guest:quiet@example.test/path?password=also-secret",
+                "--url=<redacted>",
+            ),
+            (
+                "HTTPS_PROXY=http://guest:quiet@[::1]:8080",
+                "HTTPS_PROXY=<redacted>",
+            ),
+            (
+                "--proxy=socks5h://guest:p%40ss%3Aword@[::1]:1080",
+                "--proxy=<redacted>",
+            ),
+            (
+                "PASSWORD=quiet=https://guest:also-quiet@example.test",
+                "PASSWORD=<redacted>",
+            ),
+        ] {
+            assert_eq!(mask_token(token), expected);
+            assert_eq!(redact_argv(&[token], RedactMode::Off), token);
+        }
+        for token in [
+            "https://example.test/path@version",
+            "--url=https://example.test/?email=guest@example.test",
+            "https://example.test/#guest@example.test",
+            "--proxy=http://[::1]:8080",
+            "/tmp/archive://guest@host",
+            "git@example.test:owner/repo",
+        ] {
+            assert_eq!(mask_token(token), token);
+        }
+        assert_eq!(
+            redact_config_text("--url=https://guest:quiet@example.test/path"),
+            REDACTED_PLACEHOLDER
+        );
+        assert_eq!(
+            redact_config_text("curl -u guest:quiet snow"),
+            REDACTED_PLACEHOLDER
+        );
+    }
+
+    #[test]
+    fn git_extra_headers_mask_values_including_url_scoped_authorization() {
+        let argv = [
+            "git",
+            "-c",
+            "http.extraHeader=Authorization: Basic quiet snow\n雪",
+            "-c",
+            "http.https://example.test/.extraHeader=proxy-authorization: Basic short",
+            "-c",
+            "HTTP.EXTRAHEADER=Cookie: sid=plain",
+            "-c",
+            "http.extraHeader=Accept: text/plain",
+            "-chttp.extraHeader=Authorization: Bearer quiet",
+            "fetch",
+        ];
+        assert_eq!(
+            redact_argv(&argv, RedactMode::Secrets),
+            "git -c http.extraHeader=Authorization: <redacted> -c http.https://example.test/.extraHeader=proxy-authorization: <redacted> -c HTTP.EXTRAHEADER=Cookie: <redacted> -c http.extraHeader=Accept: text/plain -chttp.extraHeader=Authorization: <redacted> fetch"
+        );
+        assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+        assert_eq!(redact_config_text(argv[2]), REDACTED_PLACEHOLDER);
+        assert_eq!(redact_config_text(argv[4]), REDACTED_PLACEHOLDER);
+        assert_eq!(redact_config_text(argv[8]), argv[8]);
     }
 
     #[test]

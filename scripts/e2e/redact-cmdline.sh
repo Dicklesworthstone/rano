@@ -38,12 +38,20 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.FAKE0123456789abcd',
         'sk-ant-api03-FAKE0123456789abcdef',
         'quiet apricot', 'small plum', 'mild pear', 'pale fig', 'soft peach',
-        'amber mango', 'sweet cherry', 'mellow melon']
+        'amber mango', 'sweet cherry', 'mellow melon',
+        'quiet cedar', 'small maple', 'gentle-birch', 'plain willow',
+        'light oak', 'mellow pine', 'soft elm']
 holder_argv = [sys.executable, '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
                '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
                f'-HX-API-Key: {fake[7]}', f'--proxy-header=Proxy-Authorization: Basic {fake[8]}',
                '--client-secret', fake[9], f'wrapper --password {fake[10]}',
+               '-u', f'guest:{fake[13]}', f'-Uproxy:{fake[14]}',
+               f'--url=https://guest:{fake[15]}@[::1]:443/path',
+               '-c', f'http.https://example.test/.extraHeader=Authorization: Basic {fake[16]}',
+               f'-chttp.extraHeader=Cookie: sid={fake[17]}',
+               '--http-password', fake[18], f'--user=guest:{fake[19]}',
+               '--url=https://example.test/path@version',
                '--header=Accept: text/plain']
 
 def read_records(path):
@@ -126,6 +134,10 @@ for mode in ['secrets', 'off', 'all', 'audit']:
                 assert 'MULTIWORD' not in value and 'CREDENTIAL' not in value, 'partial-value leak'
             assert all('--model two words' in value for value in durable), 'benign argument changed'
             assert all('--header=Accept: text/plain' in value for value in durable), 'benign header changed'
+            assert all('--url=https://example.test/path@version' in value for value in durable), 'benign URL changed'
+            assert all('-u -c import json,socket,sys' in value for value in durable), 'Python option mistaken for basic auth'
+            assert all('http.https://example.test/.extraHeader=Authorization: <redacted>' in value for value in durable), 'Git header mask missing'
+            assert all('-u <redacted> -U<redacted> --url=<redacted>' in value for value in durable), 'HTTP credential masks missing'
             assert all('Authorization: <redacted>' in value for value in durable), 'header mask missing'
             assert all('<redacted>' in value for value in durable), 'mask missing'
         if mode != 'audit':

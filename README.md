@@ -691,7 +691,7 @@ Masking preserves `/proc` argument boundaries, including empty arguments and val
 | Mode | Behavior |
 |------|----------|
 | `off` *(default)* | Store cmdlines verbatim |
-| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, `--api-key <value>` / `--token=value` style flags, credential-bearing HTTP headers, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
+| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, named credential flags, HTTP authentication options and headers, URLs containing userinfo, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
 | `all` | Replace the whole cmdline with `<redacted:N args>` |
 
 For HTTP headers, `secrets` recognizes `Authorization`, `Proxy-Authorization`,
@@ -707,6 +707,16 @@ When a single argument, match pattern or session name contains several words
 and a recognized credential flag or assignment, masking covers the complete
 value, including spaces and newlines. Configuration inspection also withholds
 such values.
+
+HTTP credentials in `--user`, `--proxy-user`, `--http-password`,
+`--ftp-password`, and `--proxy-password` are masked in both separate and
+attached forms. Short `-u` and `-U` options are masked when their separate or
+attached value contains `username:password`; ordinary `python -u` arguments
+remain intact. URLs with userinfo, such as `https://user:password@host/path`,
+are replaced in full, preserving any option or assignment prefix. An `@` in
+the URL's path, query or fragment alone does not trigger this rule.
+Git authorization and cookie headers supplied through `-c http.extraHeader=…`
+or `-chttp.extraHeader=…`, including URL-scoped keys, are also masked.
 
 ```bash
 # Audit preset enables this by default; equivalently:
