@@ -8053,9 +8053,10 @@ fn scan_sockets(
     include_udp: bool,
 ) -> SocketScan {
     let InodeScan { owners, errors } = map_inodes(targets, snapshot);
+    let entries = gather_net_entries(include_udp, |inode| owners.contains_key(&inode));
     SocketScan {
         owners,
-        entries: gather_net_entries(include_udp),
+        entries,
         errors,
     }
 }
@@ -8577,51 +8578,72 @@ fn format_socket_ownership_json(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn gather_net_entries(include_udp: bool) -> Result<Vec<(Proto, NetEntry)>, String> {
+fn gather_net_entries(
+    include_udp: bool,
+    selected: impl Fn(u64) -> bool,
+) -> Result<Vec<(Proto, NetEntry)>, String> {
     let mut entries = Vec::new();
-    entries.extend(read_net_file("/proc/net/tcp", Proto::Tcp, false)?);
-    entries.extend(read_net_file("/proc/net/tcp6", Proto::Tcp, true)?);
-    if include_udp {
-        entries.extend(read_net_file("/proc/net/udp", Proto::Udp, false)?);
-        entries.extend(read_net_file("/proc/net/udp6", Proto::Udp, true)?);
+    for (path, proto, ipv6) in [
+        ("/proc/net/tcp", Proto::Tcp, false),
+        ("/proc/net/tcp6", Proto::Tcp, true),
+        ("/proc/net/udp", Proto::Udp, false),
+        ("/proc/net/udp6", Proto::Udp, true),
+    ] {
+        if proto == Proto::Udp && !include_udp {
+            continue;
+        }
+        scan_net_file(path, ipv6, |entry| {
+            if selected(entry.inode) {
+                entries.push((proto, entry));
+            }
+        })?;
     }
     Ok(entries)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_net_file(path: &str, proto: Proto, ipv6: bool) -> Result<Vec<(Proto, NetEntry)>, String> {
-    let mut result = Vec::new();
-    let Some(reader) = open_socket_table(Path::new(path), ipv6)? else {
-        return Ok(result);
+fn scan_net_file(path: &str, ipv6: bool, mut visit: impl FnMut(NetEntry)) -> Result<(), String> {
+    let Some(mut reader) = open_socket_table(Path::new(path), ipv6)? else {
+        return Ok(());
     };
-
-    for (idx, line_result) in reader.lines().enumerate() {
-        let line = line_result.map_err(|error| format!("cannot read {}: {}", path, error))?;
+    let mut line = String::new();
+    for line_number in 2usize.. {
+        line.clear();
+        if reader
+            .read_line(&mut line)
+            .map_err(|error| format!("cannot read {}: {}", path, error))?
+            == 0
+        {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return Err(format!("unterminated socket row in {path} at line {line_number}"));
+        }
         let entry = parse_net_entry(&line, ipv6)
-            .ok_or_else(|| format!("malformed socket row in {} at line {}", path, idx + 2))?;
-        result.push((proto, entry));
+            .ok_or_else(|| format!("malformed socket row in {path} at line {line_number}"))?;
+        visit(entry);
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 fn parse_net_entry(line: &str, ipv6: bool) -> Option<NetEntry> {
-    let parts: Vec<_> = line.split_ascii_whitespace().collect();
-    if parts.len() < 10
-        || parts[3].len() != 2
-        || !parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    let mut fields = line.split_ascii_whitespace();
+    let (local_ip, local_port) = parse_addr_port(fields.nth(1)?, ipv6)?;
+    let (remote_ip, remote_port) = parse_addr_port(fields.next()?, ipv6)?;
+    let state = fields.next()?;
+    if state.len() != 2 || !state.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let (local_ip, local_port) = parse_addr_port(parts[1], ipv6)?;
-    let (remote_ip, remote_port) = parse_addr_port(parts[2], ipv6)?;
+    // Queue sizes, timer, retransmits, uid and timeout precede the inode.
+    let inode = fields.nth(5)?.parse().ok()?;
     Some(NetEntry {
         local_ip,
         local_port,
         remote_ip,
         remote_port,
-        inode: parts[9].parse().ok()?,
-        state: parts[3].to_ascii_uppercase(),
+        inode,
+        state: state.to_ascii_uppercase(),
     })
 }
 
@@ -13640,16 +13662,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap().keep();
         let path = root.join("socket-table");
         let path_str = path.to_str().unwrap();
-        for proto in [Proto::Tcp, Proto::Udp] {
-            assert!(read_net_file(path_str, proto, true).unwrap().is_empty());
-            let error = read_net_file(path_str, proto, false).unwrap_err();
-            assert!(error.contains("NotFound"));
-        }
+        scan_net_file(path_str, true, |_| panic!("absent IPv6 table produced a row")).unwrap();
+        let error = scan_net_file(path_str, false, |_| {}).unwrap_err();
+        assert!(error.contains("NotFound"));
         // An existing but unreadable/malformed optional table is not evidence
         // that all earlier IPv6 sockets have closed.
         let directory = root.join("directory");
         fs::create_dir(&directory).unwrap();
-        assert!(read_net_file(directory.to_str().unwrap(), Proto::Tcp, true).is_err());
+        assert!(scan_net_file(directory.to_str().unwrap(), true, |_| {}).is_err());
         for content in [
             "",
             "not a socket table\n",
@@ -13658,22 +13678,16 @@ mod tests {
         ] {
             fs::write(&path, content).unwrap();
             for ipv6 in [false, true] {
-                let error = read_net_file(path_str, Proto::Tcp, ipv6).unwrap_err();
+                let error = scan_net_file(path_str, ipv6, |_| {}).unwrap_err();
                 assert!(error.contains("invalid Linux socket-table header"));
             }
         }
         fs::write(&path, [0xff, b'\n']).unwrap();
-        assert!(
-            read_net_file(path_str, Proto::Tcp, true)
-                .unwrap_err()
-                .contains("cannot read")
-        );
+        assert!(scan_net_file(path_str, true, |_| {})
+            .unwrap_err()
+            .contains("cannot read"));
         fs::write(&path, "sl local_address inode\n").unwrap();
-        assert!(
-            read_net_file(path_str, Proto::Tcp, true)
-                .unwrap()
-                .is_empty()
-        );
+        scan_net_file(path_str, true, |_| panic!("empty table produced a row")).unwrap();
     }
 
     #[test]
@@ -13687,10 +13701,10 @@ mod tests {
             "sl local_address inode\n0: 0100007F:3039 0200007F:01BB 01 0:0 0:0 0 1000 0 42\n",
         )
         .unwrap();
-        let entries = read_net_file(path_str, Proto::Tcp, false).unwrap();
+        let mut entries = Vec::new();
+        scan_net_file(path_str, false, |entry| entries.push(entry)).unwrap();
         assert_eq!(entries.len(), 1);
-        let (proto, entry) = &entries[0];
-        assert_eq!(*proto, Proto::Tcp);
+        let entry = &entries[0];
         assert_eq!(entry.local_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
         assert_eq!(entry.local_port, 12345);
         assert_eq!(entry.remote_ip, "127.0.0.2".parse::<IpAddr>().unwrap());
@@ -13699,13 +13713,45 @@ mod tests {
         // Startup validation is insufficient: a later empty/truncated read
         // must remain an observation failure instead of a successful empty poll.
         fs::write(&path, "").unwrap();
-        assert!(read_net_file(path_str, Proto::Tcp, false).is_err());
+        assert!(scan_net_file(path_str, false, |_| {}).is_err());
         fs::write(&path, "sl local_address inode\nbroken socket row\n").unwrap();
-        assert!(
-            read_net_file(path_str, Proto::Tcp, false)
-                .unwrap_err()
-                .contains("line 2")
-        );
+        assert!(scan_net_file(path_str, false, |_| {})
+            .unwrap_err()
+            .contains("line 2"));
+        fs::write(
+            &path,
+            "sl local_address inode\n0: 0100007F:3039 0200007F:01BB 01 0:0 0:0 0 1000 0 42",
+        )
+        .unwrap();
+        assert!(scan_net_file(path_str, false, |_| {})
+            .unwrap_err()
+            .contains("unterminated socket row"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn socket_scan_retains_only_selected_inodes_and_protocols() {
+        use std::os::fd::AsRawFd;
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let inode = |fd| {
+            let link = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+            parse_socket_inode(&link.to_string_lossy()).unwrap()
+        };
+        let selected = HashSet::from([inode(tcp.as_raw_fd()), inode(udp.as_raw_fd())]);
+        assert!(!selected.contains(&inode(other.as_raw_fd())));
+        for include_udp in [true, false] {
+            let entries = gather_net_entries(include_udp, |inode| selected.contains(&inode)).unwrap();
+            let mut expected = vec![(Proto::Tcp, tcp.local_addr().unwrap().port())];
+            if include_udp {
+                expected.push((Proto::Udp, udp.local_addr().unwrap().port()));
+            }
+            assert_eq!(
+                entries.into_iter().map(|(proto, entry)| (proto, entry.local_port)).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -13802,7 +13848,7 @@ mod tests {
         }
         assert!(parse_addr_port("0100007F:01BB:extra", false).is_none());
         assert!(parse_ipv6("éééééééééééééééé").is_none());
-        assert!(read_net_file("/proc/net/rano-nonexistent-table", Proto::Tcp, false).is_err());
+        assert!(scan_net_file("/proc/net/rano-nonexistent-table", false, |_| {}).is_err());
     }
 
     #[test]
