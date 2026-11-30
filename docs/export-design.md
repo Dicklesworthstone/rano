@@ -89,13 +89,13 @@ the final flush. Ordinary output write failures also produce a nonzero exit.
 
 ## Field Order and Names
 
-### Default Field List (19 fields)
+### Default Field List (20 fields)
 
 | # | Field | Type | Description |
 |---|-------|------|-------------|
 | 1 | `ts` | string | RFC3339 UTC timestamp |
 | 2 | `run_id` | string | Session identifier |
-| 3 | `event` | string | `connect`, `close`, `listen`, `bind`, or synthesized threshold `alert` |
+| 3 | `event` | string | `connect`, `close`, `listen`, `bind`, or a dedicated `alert` receipt |
 | 4 | `provider` | string | `anthropic`, `openai`, `google`, `unknown` |
 | 5 | `pid` | integer | Process ID; null on synthesized threshold alerts |
 | 6 | `comm` | string | Process command name |
@@ -110,14 +110,21 @@ the final flush. Ordinary output write failures also produce a nonzero exit.
 | 15 | `ancestry_path` | string | Percent-escaped root-to-owner path; null unless ancestry was captured |
 | 16 | `duration_ms` | integer | Observed episode duration (close events only) |
 | 17 | `alert` | integer | `1` when an alert emitted for this event; cooldown-suppressed rows remain `0` |
-| 18 | `retry_count` | integer | Endpoint closes in the retry window when a warning triggers |
-| 19 | `ownership_json` | string | Encoded JSON with observation, owner/root/provider-origin identity and socket/hostname evidence |
+| 18 | `alert_json` | string | Original emitted alert as encoded JSON, including its timestamp, kind, severity and trigger values |
+| 19 | `retry_count` | integer | Endpoint closes in the retry window when a warning triggers |
+| 20 | `ownership_json` | string | Encoded JSON with observation, owner/root/provider-origin identity and socket/hostname evidence |
 
 Decode `ownership_json` separately to read `socket_kind`, `remote_present`,
 `direction`, shared holders and `domain_evidence`. A local-only bind/listener
 has no observed peer even though the SQLite endpoint columns preserve kernel
 zero-address/port values. A late `domain_update` corrects the original SQLite
 connect row; export does not manufacture another connection for that update.
+
+Decode `alert_json` separately to inspect the emitted alert. Its contents remain
+unchanged when later hostname evidence corrects the connection. Further alerts
+for the same observation have their own `event='alert'` rows. Older archives
+without this column export its missing value as an empty CSV field or an omitted
+JSONL field; reading them does not migrate their schema or infer alert details.
 
 ### Field Selection
 
@@ -364,7 +371,7 @@ const EXPORT_FIELDS: &[&str] = &[
     "ts", "run_id", "event", "provider", "pid", "comm", "cmdline",
     "proto", "local_ip", "local_port", "remote_ip", "remote_port",
     "domain", "domain_source", "ancestry_path", "duration_ms", "alert",
-    "retry_count", "ownership_json"
+    "alert_json", "retry_count", "ownership_json"
 ];
 
 fn validate_fields(fields: &[String]) -> Result<(), String> {
@@ -389,7 +396,7 @@ fn validate_fields(fields: &[String]) -> Result<(), String> {
 SELECT ts, run_id, event, provider, pid, comm, cmdline,
        proto, local_ip, local_port, remote_ip, remote_port,
        domain, domain_source, ancestry_path, duration_ms, alert,
-       retry_count, ownership_json
+       alert_json, retry_count, ownership_json
 FROM events
 WHERE 1=1
 ```

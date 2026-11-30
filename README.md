@@ -593,21 +593,34 @@ In JSON mode, alerts are JSON objects on **stdout**, interleaved with connection
 
 ### SQLite Alert Tracking
 
-Rows are flagged with `alert=1` only when an alert actually **emitted** — repeats
-suppressed by `--alert-cooldown-ms` leave the flag unset, so SQL counts match what
-you saw on screen. Threshold alerts (`--alert-max-connections`,
-`--alert-max-per-provider`) have no natural connection row; each emitted breach
-writes a dedicated row with `event='alert'` and NULL `pid`:
+Rows are flagged with `alert=1` only when an alert actually **emitted**. Each
+emission stores its original JSON alert in `alert_json`, including its timestamp,
+kind, severity and the values that triggered it. Cooldown-suppressed alerts do
+not create receipts. These durable counts match emitted alerts when SQLite
+reports no event or metadata loss.
+
+The first connection alert uses its opening row; a duration alert uses its close
+row. Later hostname evidence can trigger additional alerts for the same held
+connection. Each additional emission gets a connection-associated `event='alert'`
+row, preserving the original receipt while the opening row's hostname is
+corrected. Threshold alerts (`--alert-max-connections`,
+`--alert-max-per-provider`) also use dedicated `event='alert'` rows, with NULL
+`pid`. Alert rows do not increase connect/close counts. Historical databases may
+have `alert=1` without a receipt; their missing details remain unavailable.
 
 ```sql
--- Find all emitted alerts (connect/close flags plus threshold breaches)
+-- Find all durable alert receipts, including alerts on later hostname evidence
 SELECT * FROM events WHERE alert = 1;
 
 -- Count alerts by domain
 SELECT domain, COUNT(*) as alerts FROM events WHERE alert = 1 GROUP BY domain;
 
--- Threshold breaches land as their own event kind
-SELECT ts, provider FROM events WHERE event = 'alert';
+-- Inspect the reason and values recorded at the moment of emission
+SELECT json_extract(alert_json, '$.ts') AS alert_ts,
+       json_extract(alert_json, '$.kind') AS kind,
+       json_extract(alert_json, '$.severity') AS severity,
+       alert_json
+FROM events WHERE alert = 1;
 ```
 
 ### Use Cases
@@ -1004,7 +1017,7 @@ Both CSV and JSONL include these fields (in order for CSV):
 |-------|------|-------------|
 | `ts` | string | ISO 8601 timestamp |
 | `run_id` | string | Session identifier |
-| `event` | string | `connect`, `close`, `listen`, `bind`, or synthesized threshold `alert` |
+| `event` | string | `connect`, `close`, `listen`, `bind`, or a dedicated `alert` receipt |
 | `provider` | string | anthropic, openai, google, unknown |
 | `pid` | integer | Process ID; absent on synthesized threshold alerts |
 | `comm` | string | Process command name |
@@ -1019,6 +1032,7 @@ Both CSV and JSONL include these fields (in order for CSV):
 | `ancestry_path` | string | Process ancestry chain (`comm:pid,comm:pid,...`); NULL unless `--show-ancestry` is enabled |
 | `duration_ms` | integer | Connection duration in ms (close events only) |
 | `alert` | integer | `1` when an alert emitted for this event (cooldown-suppressed alerts stay `0`) |
+| `alert_json` | string | Original emitted alert as encoded JSON; includes its reason and trigger values; decode separately |
 | `retry_count` | integer | Connections-in-window at retry-warning trigger time (close events only) |
 | `ownership_json` | string | Encoded JSON with observation/owner/root identity, socket kind, peer presence, direction and hostname evidence; decode separately |
 

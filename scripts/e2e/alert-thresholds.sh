@@ -68,6 +68,7 @@ e2e_section "Test 3: SQLite schema includes alert column"
 e2e_run "check schema" sqlite3 "${TEST_SQLITE}" ".schema events"
 
 e2e_assert_last_contains "alert"
+e2e_assert_last_contains "alert_json"
 e2e_info "PASS: SQLite events table has alert column"
 
 # Test 4: Verify alert flags in JSON summary
@@ -225,6 +226,11 @@ for name, flags, expected in cases:
         with sqlite3.connect(case/'events.sqlite') as conn:
             flagged = conn.execute('SELECT event, count(*) FROM events WHERE alert=1 GROUP BY event').fetchall()
             total = conn.execute('SELECT count(*) FROM events').fetchone()[0]
+            receipts = [row[0] for row in conn.execute('SELECT alert_json FROM events WHERE alert=1')]
+        emitted = [line for line in (case/'stdout.jsonl').read_text().splitlines()
+            if json.loads(line).get('type')=='alert']
+        assert all(isinstance(receipt, str) for receipt in receipts), f'{name}: missing alert receipt'
+        assert sorted(receipts)==sorted(emitted), f'{name}: durable receipts differ from emitted JSON'
         flags_by_event = dict(flagged)
         expected_flag = 'alert' if name=='threshold' else 'close' if name=='duration' else 'connect'
         assert flags_by_event == ({expected_flag:len(alerts)} if alerts else {}), f'{name}: cooldown-aware flags disagree'
@@ -232,11 +238,79 @@ for name, flags, expected in cases:
         export = subprocess.run([binary,'export','--sqlite',str(case/'events.sqlite'),'--format','jsonl'],capture_output=True,text=True,timeout=20)
         (case/'export.jsonl').write_text(export.stdout);(case/'export.stderr').write_text(export.stderr)
         assert export.returncode==0 and len([row for row in map(json.loads,export.stdout.splitlines()) if row.get('alert')==1])==len(alerts), 'export lost flagged rows'
+        exported = [row['alert_json'] for row in map(json.loads,export.stdout.splitlines()) if row.get('alert')==1]
+        assert sorted(exported)==sorted(emitted), f'{name}: export changed alert receipts'
         print(f'  PASS {name}: six opens/closes, kinds={actual}, cooldown/durable/file/export semantics')
     finally:
         if monitor is not None and monitor.poll() is None:
             monitor.send_signal(signal.SIGINT);monitor.wait(timeout=20)
         holder.terminate();holder.wait(timeout=5)
+
+# One held endpoint first warns while PTR is pending, then matches a watched
+# hostname. Keep the listener outside the selected PID so cooldowns cannot
+# accidentally put the two alerts on different endpoints.
+case = root / 'late-domain-receipts'; case.mkdir()
+listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
+listener.settimeout(5)
+holder_code = '''import json,socket,sys
+current=socket.create_connection(('127.0.0.1',int(sys.argv[1])))
+print(json.dumps({'ready':True}),flush=True)
+sys.stdin.read(1)
+'''
+holder = subprocess.Popen(['python3', '-u', '-c', holder_code,
+    str(listener.getsockname()[1]), 'claude'], executable=sys.executable,
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+accepted = None
+monitor = None
+try:
+    accepted = listener.accept()[0]
+    json.loads(holder.stdout.readline())
+    command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants', '--interval-ms', '20',
+        '--json', '--no-banner', '--stats-interval-ms', '0', '--domain-mode', 'ptr',
+        '--alert-unknown-domain', '--alert-domain', '*', '--alert-cooldown-ms', '100000',
+        '--sqlite', str(case/'events.sqlite'), '--log-format', 'json', '--log-file', str(case/'file.jsonl')]
+    with (case/'stdout.jsonl').open('w') as stdout, (case/'stderr').open('w') as stderr:
+        monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+        until(lambda: sum(row.get('type')=='alert' for row in records(case/'stdout.jsonl'))==2,
+            monitor, 'unknown and resolved alerts on one held endpoint')
+        assert holder.poll() is None, 'endpoint closed before hostname correction'
+        monitor.send_signal(signal.SIGTERM);assert monitor.wait(timeout=5)==0
+    output = records(case/'stdout.jsonl')
+    alerts = [row for row in output if row.get('type')=='alert']
+    assert [row['kind'] for row in alerts]==['unknown_domain', 'domain_match'], alerts
+    assert alerts[1]['domain'] and alerts[1]['domain_source']=='ptr'
+    observation_id = alerts[0]['observation_id']
+    assert alerts[1]['observation_id']==observation_id, 'alerts described different observations'
+    assert sum(row.get('event')=='connect' for row in output)==1, 'fixture selected more than one endpoint'
+    assert [row for row in records(case/'file.jsonl') if row.get('type')=='alert']==alerts
+    emitted = [line for line in (case/'stdout.jsonl').read_text().splitlines()
+        if json.loads(line).get('type')=='alert']
+    with sqlite3.connect(case/'events.sqlite') as conn:
+        rows = conn.execute('SELECT event,alert,alert_json,observation_id,pid,domain FROM events ORDER BY id').fetchall()
+    assert len(rows)==2 and [row[0] for row in rows]==['connect','alert'], rows
+    assert all(row[1]==1 and row[3]==observation_id and row[4]==holder.pid for row in rows), rows
+    assert [row[2] for row in rows]==emitted, 'later domain alert replaced the original receipt'
+    assert json.loads(rows[0][2])['kind']=='unknown_domain' and rows[0][5]==alerts[1]['domain']
+    summary = next(row['summary'] for row in reversed(output) if 'summary' in row)
+    assert summary['connects']==1 and summary['closes']==0 and summary['active']==1
+    assert summary['alerts']==2 and summary['sqlite']['observed']==2 and summary['sqlite']['persisted']==2
+    assert not summary['sqlite']['failed'] and summary['sqlite_dropped']==0
+    assert all(summary['sqlite'][key]==0 for key in ('queue_lost','write_lost','metadata_lost'))
+    export = subprocess.run([binary,'export','--sqlite',str(case/'events.sqlite'),
+        '--format','jsonl','--fields','event,alert,alert_json'],capture_output=True,text=True,timeout=20)
+    (case/'export.jsonl').write_text(export.stdout);(case/'export.stderr').write_text(export.stderr)
+    assert export.returncode==0, export.stderr
+    exported = list(map(json.loads, export.stdout.splitlines()))
+    assert [row['alert_json'] for row in exported]==emitted
+    print('  PASS held endpoint: unknown and resolved alerts retain two immutable receipts, one connection, no loss')
+finally:
+    if monitor is not None and monitor.poll() is None:
+        monitor.send_signal(signal.SIGTERM)
+        try: monitor.wait(timeout=5)
+        except subprocess.TimeoutExpired: monitor.kill();monitor.wait()
+    holder.terminate();holder.wait(timeout=5)
+    if accepted is not None: accepted.close()
+    listener.close()
 
 # Provider attribution can change while one kernel socket stays established.
 # These remain separate stored episodes, but must never enter retry history.

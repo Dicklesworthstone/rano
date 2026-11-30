@@ -1167,6 +1167,8 @@ struct ConnInfo {
     ancestry_path: Option<String>,
     opened_at: SystemTime,
     last_seen: SystemTime,
+    // The opening row can carry one receipt. Later alerts need their own row.
+    alert_recorded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1907,6 +1909,7 @@ struct SqliteEvent {
     ancestry_path: Option<String>,
     duration_ms: Option<u64>,
     alert: bool,
+    alert_json: Option<String>,
     retry_count: Option<usize>,
     ownership_json: Option<String>,
     observation_id: Option<String>,
@@ -1929,7 +1932,7 @@ struct SqliteDomainUpdate {
     domain: Option<String>,
     domain_source: Option<String>,
     ownership_json: String,
-    alert: bool,
+    alert_json: Option<String>,
 }
 
 struct SessionPoll {
@@ -3186,6 +3189,7 @@ fn main() {
                     ancestry_path: ancestry_path.clone(),
                     opened_at: now,
                     last_seen: now,
+                    alert_recorded: false,
                 };
 
                 active.insert(key.clone(), info);
@@ -3243,17 +3247,21 @@ fn main() {
 
                 // Single decision point for connection-level alerts: consults
                 // AlertState cooldowns so suppressed alerts never flag the row.
-                let conn_alert_emitted = match active.get(&key) {
-                    Some(conn_info) if kind == SocketKind::Connection => check_connection_alerts(
-                        &args.alert,
-                        &mut alert_state,
-                        &key,
-                        conn_info,
-                        args.json,
-                        style,
-                        log_writer.as_ref(),
-                    ),
-                    _ => false,
+                let conn_alert = match active.get_mut(&key) {
+                    Some(conn_info) if kind == SocketKind::Connection => {
+                        let receipt = check_connection_alerts(
+                            &args.alert,
+                            &mut alert_state,
+                            &key,
+                            conn_info,
+                            args.json,
+                            style,
+                            log_writer.as_ref(),
+                        );
+                        conn_info.alert_recorded = receipt.is_some();
+                        receipt
+                    }
+                    _ => None,
                 };
 
                 if stats.sqlite_enabled {
@@ -3274,7 +3282,8 @@ fn main() {
                         domain_source: domain_source.map(str::to_string),
                         ancestry_path: ancestry_path.clone(),
                         duration_ms: None,
-                        alert: conn_alert_emitted,
+                        alert: conn_alert.is_some(),
+                        alert_json: conn_alert.map(|receipt| receipt.json),
                         retry_count: None,
                         ownership_json: Some(ownership_json),
                         observation_id: Some(observation_id),
@@ -3368,15 +3377,16 @@ fn main() {
                         style,
                         log_writer.as_ref(),
                     );
+                    let (update, alert_row) =
+                        domain_update_with_alert(&run_ctx.run_id, &key, info, alert);
+                    if stats.sqlite_enabled && alert_row.is_some() {
+                        stats.sqlite_outcome.observed += 1;
+                    }
                     if let Some(writer) = &sqlite_writer {
-                        writer.correct_domain(SqliteDomainUpdate {
-                            run_id: run_ctx.run_id.clone(),
-                            observation_id: info.observation_id.clone(),
-                            domain: info.domain.clone(),
-                            domain_source: info.domain_source.clone(),
-                            ownership_json: info.ownership_json.clone(),
-                            alert,
-                        });
+                        writer.correct_domain(update);
+                        if let Some(row) = alert_row {
+                            writer.enqueue(row);
+                        }
                     }
                 }
             }
@@ -3512,14 +3522,14 @@ fn main() {
 
                 // Single decision point for duration alerts: consults AlertState
                 // cooldowns so suppressed alerts never flag the row.
-                let mut close_alert_emitted = false;
+                let mut close_alert = None;
                 if let Some(ms) = duration_ms.filter(|_| key.socket_kind == SocketKind::Connection)
                 {
                     stats.duration_ms_samples += 1;
                     stats.duration_ms_total = stats.duration_ms_total.saturating_add(ms);
                     stats.duration_ms_max = stats.duration_ms_max.max(ms);
 
-                    close_alert_emitted = check_duration_alert(
+                    close_alert = check_duration_alert(
                         &args.alert,
                         &mut alert_state,
                         &key,
@@ -3548,7 +3558,8 @@ fn main() {
                         domain_source: info.domain_source.clone(),
                         ancestry_path: info.ancestry_path.clone(),
                         duration_ms,
-                        alert: close_alert_emitted,
+                        alert: close_alert.is_some(),
+                        alert_json: close_alert.map(|receipt| receipt.json),
                         retry_count,
                         ownership_json: Some(info.ownership_json.clone()),
                         observation_id: Some(info.observation_id.clone()),
@@ -3565,7 +3576,6 @@ fn main() {
             &mut alert_state,
             &stats,
             &run_ctx.run_id,
-            &now_rfc3339(),
             args.json,
             style,
             log_writer.as_ref(),
@@ -5687,7 +5697,15 @@ fn check_domain_patterns(domain: Option<&str>, patterns: &[String]) -> Option<St
     None
 }
 
-/// Emit an alert to stderr (and optionally ring bell).
+/// The exact emitted payload is also the durable receipt. Keep it separate from
+/// mutable connection attribution, which may be corrected on later polls.
+#[derive(Clone, Debug)]
+struct AlertReceipt {
+    ts: String,
+    json: String,
+}
+
+/// Emit an alert to stderr (and optionally ring bell), returning its receipt.
 fn emit_alert(
     kind: &AlertKind,
     severity: AlertSeverity,
@@ -5697,7 +5715,7 @@ fn emit_alert(
     json_mode: bool,
     style: OutputStyle,
     log_writer: Option<&Arc<LogWriter>>,
-) {
+) -> AlertReceipt {
     let ts = now_rfc3339();
     let json = format_json_alert(&ts, kind, severity, conn_key, conn_info);
     let line = format_pretty_alert(&ts, kind, severity, conn_key, conn_info, style);
@@ -5714,6 +5732,7 @@ fn emit_alert(
     if bell {
         let _ = write!(io::stderr().lock(), "\x07"); // Bell character
     }
+    AlertReceipt { ts, json }
 }
 
 fn format_json_alert(
@@ -5792,6 +5811,21 @@ fn format_json_alert(
     if let Some(info) = conn_info {
         parts.push(format!("\"pid\":{}", info.pid));
         parts.push(format!("\"comm\":\"{}\"", escape_json(&info.comm)));
+        parts.push(format!(
+            "\"observation_id\":\"{}\"",
+            escape_json(&info.observation_id)
+        ));
+        if !matches!(kind, AlertKind::MaxPerProvider { .. }) {
+            parts.push(format!("\"provider\":\"{}\"", info.provider.label()));
+        }
+        if !matches!(kind, AlertKind::DomainMatch { .. }) {
+            if let Some(domain) = &info.domain {
+                parts.push(format!("\"domain\":\"{}\"", escape_json(domain)));
+            }
+        }
+        if let Some(source) = &info.domain_source {
+            parts.push(format!("\"domain_source\":\"{}\"", escape_json(source)));
+        }
     }
 
     format!("{{{}{}}}", parts.join(","), extra)
@@ -5909,9 +5943,8 @@ fn connection_alert_trigger(
     None
 }
 
-/// Check connection-level alerts (domain pattern, unknown domain). Returns true
-/// only when an alert actually emitted; cooldown-suppressed alerts return false
-/// so the durable event row is flagged solely for alerts the operator saw.
+/// Check connection-level alerts (domain pattern, unknown domain). Only emitted
+/// alerts return receipts; cooldown suppression creates no durable alert.
 fn check_connection_alerts(
     alert_config: &AlertConfig,
     alert_state: &mut AlertState,
@@ -5920,12 +5953,8 @@ fn check_connection_alerts(
     json_mode: bool,
     style: OutputStyle,
     log_writer: Option<&Arc<LogWriter>>,
-) -> bool {
-    let trigger =
-        match connection_alert_trigger(alert_config, info.domain.as_deref(), key.remote_ip) {
-            Some(trigger) => trigger,
-            None => return false,
-        };
+) -> Option<AlertReceipt> {
+    let trigger = connection_alert_trigger(alert_config, info.domain.as_deref(), key.remote_ip)?;
 
     match trigger {
         ConnectionAlertTrigger::DomainPattern { domain, pattern } => {
@@ -5934,7 +5963,7 @@ fn check_connection_alerts(
                 pattern: pattern.clone(),
             };
             if should_emit_alert(alert_state, &sig, alert_config.cooldown_ms) {
-                emit_alert(
+                Some(emit_alert(
                     &AlertKind::DomainMatch { domain, pattern },
                     AlertSeverity::Critical,
                     Some(key),
@@ -5943,16 +5972,15 @@ fn check_connection_alerts(
                     json_mode,
                     style,
                     log_writer,
-                );
-                true
+                ))
             } else {
-                false
+                None
             }
         }
         ConnectionAlertTrigger::UnknownDomain { remote_ip } => {
             let sig = AlertSignature::UnknownDomain { remote_ip };
             if should_emit_alert(alert_state, &sig, alert_config.cooldown_ms) {
-                emit_alert(
+                Some(emit_alert(
                     &AlertKind::UnknownDomain { remote_ip },
                     AlertSeverity::Warning,
                     Some(key),
@@ -5961,10 +5989,9 @@ fn check_connection_alerts(
                     json_mode,
                     style,
                     log_writer,
-                );
-                true
+                ))
             } else {
-                false
+                None
             }
         }
     }
@@ -5978,7 +6005,6 @@ fn check_threshold_alerts(
     alert_state: &mut AlertState,
     stats: &Stats,
     run_id: &str,
-    ts: &str,
     json_mode: bool,
     style: OutputStyle,
     log_writer: Option<&Arc<LogWriter>>,
@@ -5994,7 +6020,7 @@ fn check_threshold_alerts(
         if stats.active >= threshold {
             let sig = AlertSignature::MaxConnections;
             if should_emit_alert(alert_state, &sig, alert_config.cooldown_ms) {
-                emit_alert(
+                let receipt = emit_alert(
                     &AlertKind::MaxConnections {
                         current: stats.active,
                         threshold,
@@ -6007,7 +6033,7 @@ fn check_threshold_alerts(
                     style,
                     log_writer,
                 );
-                rows.push(synthesized_alert_event(ts, run_id, Provider::Unknown));
+                rows.push(synthesized_alert_event(run_id, Provider::Unknown, receipt));
             }
         }
     }
@@ -6020,7 +6046,7 @@ fn check_threshold_alerts(
                     provider: *provider,
                 };
                 if should_emit_alert(alert_state, &sig, alert_config.cooldown_ms) {
-                    emit_alert(
+                    let receipt = emit_alert(
                         &AlertKind::MaxPerProvider {
                             provider: *provider,
                             current: *count,
@@ -6034,7 +6060,7 @@ fn check_threshold_alerts(
                         style,
                         log_writer,
                     );
-                    rows.push(synthesized_alert_event(ts, run_id, *provider));
+                    rows.push(synthesized_alert_event(run_id, *provider, receipt));
                 }
             }
         }
@@ -6045,9 +6071,9 @@ fn check_threshold_alerts(
 
 /// Threshold breaches have no natural per-connection row; synthesize one carrying
 /// `alert=1` with NULL pid and zeroed endpoint columns.
-fn synthesized_alert_event(ts: &str, run_id: &str, provider: Provider) -> SqliteEvent {
+fn synthesized_alert_event(run_id: &str, provider: Provider, receipt: AlertReceipt) -> SqliteEvent {
     SqliteEvent {
-        ts: ts.to_string(),
+        ts: receipt.ts,
         run_id: run_id.to_string(),
         event: "alert".to_string(),
         key: ConnKey {
@@ -6072,10 +6098,58 @@ fn synthesized_alert_event(ts: &str, run_id: &str, provider: Provider) -> Sqlite
         ancestry_path: None,
         duration_ms: None,
         alert: true,
+        alert_json: Some(receipt.json),
         retry_count: None,
         ownership_json: None,
         observation_id: None,
     }
+}
+
+/// Attach the first late alert to the original opening row. A later alert for
+/// the same observation gets its own associated row, preserving the earlier
+/// receipt even as the connection's current hostname changes.
+fn domain_update_with_alert(
+    run_id: &str,
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    receipt: Option<AlertReceipt>,
+) -> (SqliteDomainUpdate, Option<SqliteEvent>) {
+    let mut update = SqliteDomainUpdate {
+        run_id: run_id.to_string(),
+        observation_id: info.observation_id.clone(),
+        domain: info.domain.clone(),
+        domain_source: info.domain_source.clone(),
+        ownership_json: info.ownership_json.clone(),
+        alert_json: None,
+    };
+    let additional = receipt.and_then(|receipt| {
+        if info.alert_recorded {
+            Some(SqliteEvent {
+                ts: receipt.ts,
+                run_id: run_id.to_string(),
+                event: "alert".to_string(),
+                key: key.clone(),
+                pid: Some(info.pid),
+                comm: info.comm.clone(),
+                cmdline: Arc::clone(&info.cmdline.durable),
+                provider: info.provider,
+                domain: info.domain.clone(),
+                domain_source: info.domain_source.clone(),
+                ancestry_path: info.ancestry_path.clone(),
+                duration_ms: None,
+                alert: true,
+                alert_json: Some(receipt.json),
+                retry_count: None,
+                ownership_json: Some(info.ownership_json.clone()),
+                observation_id: Some(info.observation_id.clone()),
+            })
+        } else {
+            info.alert_recorded = true;
+            update.alert_json = Some(receipt.json);
+            None
+        }
+    });
+    (update, additional)
 }
 
 /// Check if a close event would trigger a duration alert (without emitting).
@@ -6091,9 +6165,7 @@ fn would_trigger_duration_alert(alert_config: &AlertConfig, duration_ms: Option<
     false
 }
 
-/// Check duration alerts on connection close. Returns true only when the alert
-/// actually emitted; cooldown-suppressed alerts return false so the durable
-/// close row is flagged solely for alerts the operator saw.
+/// Check duration alerts on connection close and return only emitted receipts.
 fn check_duration_alert(
     alert_config: &AlertConfig,
     alert_state: &mut AlertState,
@@ -6103,21 +6175,18 @@ fn check_duration_alert(
     json_mode: bool,
     style: OutputStyle,
     log_writer: Option<&Arc<LogWriter>>,
-) -> bool {
+) -> Option<AlertReceipt> {
     if !would_trigger_duration_alert(alert_config, Some(duration_ms)) {
-        return false;
+        return None;
     }
 
-    let threshold_ms = match alert_config.duration_threshold_ms {
-        Some(threshold) => threshold,
-        None => return false,
-    };
+    let threshold_ms = alert_config.duration_threshold_ms?;
 
     let sig = AlertSignature::LongDuration {
         conn_key: key.clone(),
     };
     if should_emit_alert(alert_state, &sig, alert_config.cooldown_ms) {
-        emit_alert(
+        Some(emit_alert(
             &AlertKind::LongDuration {
                 duration_ms,
                 threshold_ms,
@@ -6129,10 +6198,9 @@ fn check_duration_alert(
             json_mode,
             style,
             log_writer,
-        );
-        true
+        ))
     } else {
-        false
+        None
     }
 }
 
@@ -7459,9 +7527,9 @@ fn write_domain_update(
             failure.push_str(&error.to_string());
             break;
         }
-        let result = conn.execute("UPDATE events SET domain=?1,domain_source=?2,ownership_json=?3,alert=CASE WHEN ?4 THEN 1 ELSE alert END WHERE run_id=?5 AND observation_id=?6 AND event='connect'",
+        let result = conn.execute("UPDATE events SET domain=?1,domain_source=?2,ownership_json=?3,alert=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE alert END,alert_json=COALESCE(alert_json,?4) WHERE run_id=?5 AND observation_id=?6 AND event='connect'",
             params![update.domain.as_deref().unwrap_or("unknown"), update.domain_source, update.ownership_json,
-                update.alert, update.run_id, update.observation_id]);
+                update.alert_json, update.run_id, update.observation_id]);
         match result {
             Ok(1) => return,
             Ok(count) => {
@@ -9768,6 +9836,7 @@ const EXPORT_FIELDS: &[&str] = &[
     "ancestry_path",
     "duration_ms",
     "alert",
+    "alert_json",
     "retry_count",
     "ownership_json",
 ];
@@ -10183,24 +10252,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         domain_patterns,
     };
 
-    // Project unavailable historical fields as NULL so CSV and JSONL use
-    // their usual missing-value representation without migrating the archive.
-    let mut projection = fields.clone();
-    for field in &mut projection {
-        if matches!(
-            field.as_str(),
-            "run_id"
-                | "domain_source"
-                | "retry_count"
-                | "alert"
-                | "duration_ms"
-                | "ancestry_path"
-                | "ownership_json"
-        ) && !column_exists(conn, "events", field)?
-        {
-            *field = "NULL".to_string();
-        }
-    }
+    let projection = export_projection(conn, &fields)?;
     let (sql, params) = build_export_query(&filter, &projection);
 
     ensure_export_running(&RUNNING)?;
@@ -10306,6 +10358,29 @@ fn write_export_rows(
 
 fn default_export_fields() -> Vec<String> {
     EXPORT_FIELDS.iter().map(|f| f.to_string()).collect()
+}
+
+/// Preserve the usual missing-value representation for old archives without
+/// changing their schema. JSON metadata is exported as an encoded string.
+fn export_projection(conn: &Connection, fields: &[String]) -> Result<Vec<String>, String> {
+    let mut projection = fields.to_vec();
+    for field in &mut projection {
+        if matches!(
+            field.as_str(),
+            "run_id"
+                | "domain_source"
+                | "retry_count"
+                | "alert"
+                | "alert_json"
+                | "duration_ms"
+                | "ancestry_path"
+                | "ownership_json"
+        ) && !column_exists(conn, "events", field)?
+        {
+            *field = "NULL".to_string();
+        }
+    }
+    Ok(projection)
 }
 
 fn validate_fields(fields: &[String]) -> Result<(), String> {
@@ -13100,6 +13175,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
             ip_version INTEGER,
             duration_ms INTEGER,
             alert INTEGER,
+            alert_json TEXT,
             retry_count INTEGER
         );
         CREATE TABLE IF NOT EXISTS sessions (
@@ -13136,6 +13212,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "events", "duration_ms", "INTEGER")?;
     ensure_column(conn, "events", "ancestry_path", "TEXT")?;
     ensure_column(conn, "events", "alert", "INTEGER")?;
+    ensure_column(conn, "events", "alert_json", "TEXT")?;
     ensure_column(conn, "events", "remote_is_private", "INTEGER")?;
     ensure_column(conn, "events", "ip_version", "INTEGER")?;
     ensure_column(conn, "events", "retry_count", "INTEGER")?;
@@ -13362,8 +13439,8 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
     let domain = (event.key.socket_kind == SocketKind::Connection)
         .then(|| event.domain.as_deref().unwrap_or("unknown"));
     let changed = conn.execute(
-        "INSERT INTO events (ts, run_id, event, provider, pid, comm, cmdline, proto, local_ip, local_port, remote_ip, remote_port, domain, domain_source, ancestry_path, remote_is_private, ip_version, duration_ms, alert, retry_count, ownership_json, observation_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+        "INSERT INTO events (ts, run_id, event, provider, pid, comm, cmdline, proto, local_ip, local_port, remote_ip, remote_port, domain, domain_source, ancestry_path, remote_is_private, ip_version, duration_ms, alert, retry_count, ownership_json, observation_id, alert_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             &event.ts,
             &event.run_id,
@@ -13387,6 +13464,7 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
             event.retry_count.map(|v| v as i64),
             event.ownership_json.as_deref(),
             event.observation_id.as_deref(),
+            event.alert_json.as_deref(),
         ],
     )?;
     expect_single_row(changed)
@@ -16004,7 +16082,7 @@ mod tests {
                 domain: Some("late.test".to_string()),
                 domain_source: Some("sni".to_string()),
                 ownership_json: "{\"proof\":\"late\"}".to_string(),
-                alert: true,
+                alert_json: Some("{\"kind\":\"domain_match\"}".to_string()),
             },
             &counters,
             None,
@@ -16056,7 +16134,7 @@ mod tests {
                     domain: Some("late.test".to_string()),
                     domain_source: Some("sni".to_string()),
                     ownership_json: "{}".to_string(),
-                    alert: false,
+                    alert_json: None,
                 },
                 &counters,
                 None,
@@ -16140,6 +16218,7 @@ mod tests {
             ancestry_path: Some("init:1,testproc:1234".to_string()),
             duration_ms: if event == "close" { Some(1000) } else { None },
             alert: false,
+            alert_json: None,
             retry_count: None,
             ownership_json: None,
             observation_id: None,
@@ -16378,7 +16457,7 @@ mod tests {
                 domain: Some("late.test".to_string()),
                 domain_source: Some("sni".to_string()),
                 ownership_json: "{}".to_string(),
-                alert: false,
+                alert_json: None,
             });
         }
         // Use a short budget to exercise the production drain deterministically.
@@ -16447,7 +16526,7 @@ mod tests {
             domain: Some("after-lock.test".to_string()),
             domain_source: Some("sni".to_string()),
             ownership_json: "{}".to_string(),
-            alert: false,
+            alert_json: None,
         });
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -17045,8 +17124,25 @@ mod tests {
         let ctx = RunContext::new(&MonitorArgs::default(), "ptr", None);
         insert_session(&mut conn, &ctx).expect("session insert failed on migrated legacy db");
 
-        let event = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
+        let mut event = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
+        event.alert = true;
+        let receipt = format_json_alert(
+            "2026-01-20T12:00:00Z",
+            &AlertKind::UnknownDomain {
+                remote_ip: event.key.remote_ip,
+            },
+            AlertSeverity::Warning,
+            Some(&event.key),
+            None,
+        );
+        event.alert_json = Some(receipt.clone());
         write_sqlite_batch(&mut conn, &[event]).expect("event insert failed on migrated legacy db");
+        let stored: String = conn
+            .query_row("SELECT alert_json FROM events WHERE alert=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, receipt);
 
         let name: Option<String> = conn
             .query_row("SELECT session_name FROM sessions LIMIT 1", [], |row| {
@@ -17259,6 +17355,17 @@ mod tests {
 
         let mut flagged = create_test_event("2026-01-20T12:00:00Z", "close", Provider::Anthropic);
         flagged.alert = true;
+        let receipt = format_json_alert(
+            "2026-01-20T12:00:00Z",
+            &AlertKind::LongDuration {
+                duration_ms: 1000,
+                threshold_ms: 500,
+            },
+            AlertSeverity::Warning,
+            Some(&flagged.key),
+            None,
+        );
+        flagged.alert_json = Some(receipt.clone());
         flagged.retry_count = Some(3);
         flagged.ancestry_path = Some("init:1,claude:42".to_string());
 
@@ -17301,11 +17408,22 @@ mod tests {
             match get("event") {
                 FieldValue::String(ref e) if e == "close" => {
                     assert_eq!(get("alert"), FieldValue::Integer(1));
+                    assert_eq!(get("alert_json"), FieldValue::String(receipt.clone()));
                     assert_eq!(get("retry_count"), FieldValue::Integer(3));
                     assert!(csv.contains("init:1,claude:42"));
+                    let exported: String = conn
+                        .query_row(
+                            "SELECT json_extract(?1,'$.alert_json')",
+                            [format_jsonl_row(values)],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(exported, receipt);
+                    assert!(csv.contains(&csv_escape(&receipt)));
                 }
                 _ => {
                     assert_eq!(get("alert"), FieldValue::Integer(0));
+                    assert_eq!(get("alert_json"), FieldValue::Null);
                     assert_eq!(get("retry_count"), FieldValue::Null);
                     assert_eq!(get("ancestry_path"), FieldValue::Null);
                 }
@@ -17471,6 +17589,286 @@ mod tests {
         }
     }
 
+    fn alert_test_connection() -> (SqliteEvent, ConnInfo) {
+        let mut opening = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
+        opening.domain = None;
+        opening.observation_id = Some("test-run:held".to_string());
+        opening.cmdline = Arc::from("claude --token [REDACTED]");
+        let info = ConnInfo {
+            pid: opening.pid.unwrap(),
+            comm: opening.comm.clone(),
+            cmdline: ObservedCommandLine {
+                display: Arc::from("claude --token secret"),
+                durable: Arc::clone(&opening.cmdline),
+            },
+            ownership_json: "{}".to_string(),
+            observation_id: opening.observation_id.clone().unwrap(),
+            capture_floor: UNIX_EPOCH,
+            domain_evidence: pcap_capture::DomainEvidence::default(),
+            provider: opening.provider,
+            domain: None,
+            domain_source: None,
+            ancestry: None,
+            ancestry_path: opening.ancestry_path.clone(),
+            opened_at: UNIX_EPOCH,
+            last_seen: UNIX_EPOCH,
+            alert_recorded: false,
+        };
+        (opening, info)
+    }
+
+    #[test]
+    fn successive_connection_alerts_keep_distinct_immutable_receipts() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            alert_unknown_domain: true,
+            cooldown_ms: 60_000,
+            ..AlertConfig::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let mut state = AlertState::default();
+        let (mut opening, mut info) = alert_test_connection();
+        let first =
+            check_connection_alerts(&config, &mut state, &opening.key, &info, true, style, None)
+                .unwrap();
+        let mut expected = vec![first.json.clone()];
+        opening.alert = true;
+        opening.alert_json = Some(first.json);
+        info.alert_recorded = true;
+        let mut conn = setup_test_db();
+        write_sqlite_batch(&mut conn, std::slice::from_ref(&opening)).unwrap();
+        let counters = SqliteCounters::default();
+
+        for (domain, source) in [
+            ("first.watched.test", "ptr"),
+            ("second.watched.test", "sni"),
+            ("second.watched.test", "sni"),
+            ("ordinary.example", "dns"),
+        ] {
+            info.domain = Some(domain.to_string());
+            info.domain_source = Some(source.to_string());
+            let receipt = check_connection_alerts(
+                &config,
+                &mut state,
+                &opening.key,
+                &info,
+                true,
+                style,
+                None,
+            );
+            let emitted = receipt.is_some();
+            if let Some(receipt) = &receipt {
+                expected.push(receipt.json.clone());
+            }
+            let (update, additional) =
+                domain_update_with_alert("test-run", &opening.key, &mut info, receipt);
+            assert!(
+                update.alert_json.is_none(),
+                "the original receipt is immutable"
+            );
+            assert_eq!(additional.is_some(), emitted);
+            write_domain_update(&mut conn, &update, &counters, None);
+            if let Some(row) = additional {
+                assert_eq!(row.observation_id, opening.observation_id);
+                assert_eq!(row.key, opening.key);
+                assert_eq!(row.cmdline.as_ref(), "claude --token [REDACTED]");
+                write_sqlite_batch(&mut conn, &[row]).unwrap();
+            }
+        }
+        assert_eq!(state.alert_count, 3);
+        assert_eq!(state.suppressed_count, 1);
+        assert!(!counters.outcome().failed);
+        let counts: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),SUM(event='connect'),SUM(alert=1),COUNT(DISTINCT observation_id) FROM events",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            counts,
+            (3, 1, 3, 1),
+            "alerts must not invent new connections"
+        );
+        let latest: String = conn
+            .query_row(
+                "SELECT domain FROM events WHERE event='connect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(latest, "ordinary.example");
+        let mut stmt = conn
+            .prepare("SELECT alert_json FROM events WHERE alert=1 ORDER BY id")
+            .unwrap();
+        let receipts: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            receipts, expected,
+            "every emitted payload must survive unchanged"
+        );
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(alert_json,'$.kind'),json_extract(alert_json,'$.domain'),json_extract(alert_json,'$.domain_source'),json_extract(alert_json,'$.severity') FROM events WHERE alert=1 ORDER BY id",
+        ).unwrap();
+        let decoded: Vec<(String, Option<String>, Option<String>, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            decoded,
+            vec![
+                (
+                    "unknown_domain".to_string(),
+                    None,
+                    None,
+                    "warning".to_string()
+                ),
+                (
+                    "domain_match".to_string(),
+                    Some("first.watched.test".to_string()),
+                    Some("ptr".to_string()),
+                    "critical".to_string()
+                ),
+                (
+                    "domain_match".to_string(),
+                    Some("second.watched.test".to_string()),
+                    Some("sni".to_string()),
+                    "critical".to_string()
+                ),
+            ]
+        );
+        let identified: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE alert=1 AND json_valid(alert_json) AND json_extract(alert_json,'$.observation_id')='test-run:held' AND json_extract(alert_json,'$.provider')='anthropic'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(identified, 3);
+    }
+
+    #[test]
+    fn first_late_alert_and_close_duration_keep_separate_receipts() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            duration_threshold_ms: Some(1000),
+            cooldown_ms: 60_000,
+            ..AlertConfig::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let mut state = AlertState::default();
+        let (opening, mut info) = alert_test_connection();
+        let mut conn = setup_test_db();
+        write_sqlite_batch(&mut conn, std::slice::from_ref(&opening)).unwrap();
+        assert!(
+            check_connection_alerts(&config, &mut state, &opening.key, &info, true, style, None,)
+                .is_none()
+        );
+        info.domain = Some("late.watched.test".to_string());
+        info.domain_source = Some("sni".to_string());
+        let receipt =
+            check_connection_alerts(&config, &mut state, &opening.key, &info, true, style, None)
+                .unwrap();
+        let expected = receipt.json.clone();
+        let (update, additional) =
+            domain_update_with_alert("test-run", &opening.key, &mut info, Some(receipt));
+        assert!(
+            additional.is_none(),
+            "the unflagged opening row can carry the first alert"
+        );
+        assert!(info.alert_recorded);
+        assert_eq!(update.alert_json.as_deref(), Some(expected.as_str()));
+        let counters = SqliteCounters::default();
+        write_domain_update(&mut conn, &update, &counters, None);
+
+        info.domain = Some("ordinary.example".to_string());
+        let (update, additional) =
+            domain_update_with_alert("test-run", &opening.key, &mut info, None);
+        assert!(additional.is_none());
+        write_domain_update(&mut conn, &update, &counters, None);
+        let duration = check_duration_alert(
+            &config,
+            &mut state,
+            &opening.key,
+            &info,
+            2000,
+            true,
+            style,
+            None,
+        )
+        .unwrap();
+        let mut close = opening.clone();
+        close.event = "close".to_string();
+        close.ts = duration.ts;
+        close.domain = info.domain.clone();
+        close.duration_ms = Some(2000);
+        close.alert = true;
+        close.alert_json = Some(duration.json.clone());
+        write_sqlite_batch(&mut conn, &[close]).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT alert_json FROM events WHERE alert=1 ORDER BY id")
+            .unwrap();
+        let receipts: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(receipts, vec![expected, duration.json.clone()]);
+        let decoded: (String, i64, i64, String, String) = conn.query_row(
+            "SELECT json_extract(alert_json,'$.kind'),json_extract(alert_json,'$.duration_ms'),json_extract(alert_json,'$.threshold_ms'),json_extract(alert_json,'$.domain'),json_extract(alert_json,'$.observation_id') FROM events WHERE event='close'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(
+            decoded,
+            (
+                "long_duration".to_string(),
+                2000,
+                1000,
+                "ordinary.example".to_string(),
+                "test-run:held".to_string()
+            )
+        );
+        assert_eq!(state.alert_count, 2);
+        assert!(!counters.outcome().failed);
+    }
+
+    #[test]
+    fn legacy_alert_export_uses_null_metadata_without_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (alert INTEGER); INSERT INTO events VALUES (1); PRAGMA query_only=ON;",
+        ).unwrap();
+        let fields = vec!["alert".to_string(), "alert_json".to_string()];
+        validate_fields(&fields).unwrap();
+        let projection = export_projection(&conn, &fields).unwrap();
+        assert_eq!(projection, vec!["alert", "NULL"]);
+        let values = conn
+            .query_row(
+                &format!("SELECT {} FROM events", projection.join(",")),
+                [],
+                |row| row_to_values(row, &fields),
+            )
+            .unwrap();
+        assert_eq!(values[1].1, FieldValue::Null);
+        assert_eq!(format_csv_row(&values), "1,\r\n");
+        let exported = format_jsonl_row(&values);
+        let decoded: (i64, Option<String>) = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.alert'),json_type(?1,'$.alert_json')",
+                [&exported],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(decoded, (1, None));
+        assert!(!column_exists(&conn, "events", "alert_json").unwrap());
+    }
+
     #[test]
     fn alert_cooldown_suppresses_sqlite_flag_and_counts_suppression() {
         let config = AlertConfig {
@@ -17516,6 +17914,7 @@ mod tests {
             ancestry_path: None,
             opened_at: std::time::SystemTime::now(),
             last_seen: std::time::SystemTime::now(),
+            alert_recorded: false,
         };
         let style = OutputStyle {
             color: false,
@@ -17523,44 +17922,36 @@ mod tests {
         };
 
         // First occurrence emits and is flagged.
-        assert!(check_connection_alerts(
-            &config,
-            &mut state,
-            &key,
-            &mk_info(),
-            false,
-            style,
-            None
-        ));
+        let first =
+            check_connection_alerts(&config, &mut state, &key, &mk_info(), false, style, None)
+                .expect("first alert must emit a receipt");
         assert_eq!(state.alert_count, 1);
         assert_eq!(state.suppressed_count, 0);
 
         // Immediate repeat is cooldown-suppressed: no emission, no durable flag.
-        assert!(!check_connection_alerts(
-            &config,
-            &mut state,
-            &key,
-            &mk_info(),
-            false,
-            style,
-            None
-        ));
+        let suppressed =
+            check_connection_alerts(&config, &mut state, &key, &mk_info(), false, style, None);
+        assert!(suppressed.is_none());
         assert_eq!(state.alert_count, 1);
         assert_eq!(state.suppressed_count, 1);
 
         // Durable rows mirror what the operator saw: exactly one flagged row.
-        let mk_row = |alert: bool| {
+        let mk_row = |receipt: Option<AlertReceipt>| {
             let mut ev = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
-            ev.alert = alert;
+            ev.alert = receipt.is_some();
+            ev.alert_json = receipt.map(|receipt| receipt.json);
             ev.domain = Some("evil.malicious.com".to_string());
             ev
         };
         let mut conn = setup_test_db();
-        write_sqlite_batch(&mut conn, &[mk_row(true), mk_row(false)]).expect("batch write failed");
+        write_sqlite_batch(&mut conn, &[mk_row(Some(first)), mk_row(suppressed)])
+            .expect("batch write failed");
         let flagged: i64 = conn
-            .query_row("SELECT COUNT(*) FROM events WHERE alert = 1", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE alert = 1 AND alert_json IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
             .expect("flagged count query failed");
         assert_eq!(flagged, 1);
         let unflagged: i64 = conn
@@ -17614,16 +18005,7 @@ mod tests {
         };
 
         // Breach emits once and synthesizes a queryable alert row with NULL pid.
-        let rows = check_threshold_alerts(
-            &config,
-            &mut state,
-            &stats,
-            "run-x",
-            "2026-01-20T12:00:00Z",
-            false,
-            style,
-            None,
-        );
+        let rows = check_threshold_alerts(&config, &mut state, &stats, "run-x", false, style, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event, "alert");
         assert!(rows[0].alert);
@@ -17631,21 +18013,28 @@ mod tests {
         assert_eq!(rows[0].provider.label(), "unknown");
 
         // Immediate re-check is cooldown-suppressed: no extra rows.
-        let rows2 = check_threshold_alerts(
-            &config,
-            &mut state,
-            &stats,
-            "run-x",
-            "2026-01-20T12:00:01Z",
-            false,
-            style,
-            None,
-        );
+        let rows2 =
+            check_threshold_alerts(&config, &mut state, &stats, "run-x", false, style, None);
         assert!(rows2.is_empty());
         assert_eq!(state.suppressed_count, 1);
 
         let mut conn = setup_test_db();
         write_sqlite_batch(&mut conn, &rows).expect("synthetic alert insert failed");
+        let receipt: (String, String, i64, i64, String) = conn.query_row(
+            "SELECT json_extract(alert_json,'$.kind'),json_extract(alert_json,'$.severity'),json_extract(alert_json,'$.threshold'),json_extract(alert_json,'$.actual'),json_extract(alert_json,'$.ts') FROM events WHERE alert=1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(
+            receipt,
+            (
+                "max_connections".to_string(),
+                "warning".to_string(),
+                1,
+                5,
+                rows[0].ts.clone()
+            )
+        );
+        assert!(rows[0].alert_json.is_some());
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM events WHERE alert=1 AND event='alert' AND pid IS NULL",
@@ -17675,16 +18064,7 @@ mod tests {
             theme: Theme::Mono,
         };
         let check = |stats: &Stats, state: &mut AlertState| {
-            check_threshold_alerts(
-                &config,
-                state,
-                stats,
-                "run",
-                "2026-01-20T12:00:00Z",
-                true,
-                style,
-                None,
-            )
+            check_threshold_alerts(&config, state, stats, "run", true, style, None)
         };
         assert!(check(&stats, &mut state).is_empty());
         stats.observed_open(Provider::Anthropic, SocketKind::Connection);
@@ -17718,12 +18098,11 @@ mod tests {
             theme: Theme::Mono,
         };
         assert_eq!(
-            check_threshold_alerts(&config, &mut state, &stats, "run", "ts", true, style, None)
-                .len(),
+            check_threshold_alerts(&config, &mut state, &stats, "run", true, style, None).len(),
             2
         );
         assert!(
-            check_threshold_alerts(&config, &mut state, &stats, "run", "ts", true, style, None)
+            check_threshold_alerts(&config, &mut state, &stats, "run", true, style, None)
                 .is_empty()
         );
         state.expire(
@@ -17731,8 +18110,7 @@ mod tests {
             Duration::from_millis(config.cooldown_ms),
         );
         assert_eq!(
-            check_threshold_alerts(&config, &mut state, &stats, "run", "ts", true, style, None)
-                .len(),
+            check_threshold_alerts(&config, &mut state, &stats, "run", true, style, None).len(),
             2
         );
         let disabled = AlertConfig {
@@ -17740,10 +18118,8 @@ mod tests {
             ..config
         };
         assert!(
-            check_threshold_alerts(
-                &disabled, &mut state, &stats, "run", "ts", true, style, None
-            )
-            .is_empty()
+            check_threshold_alerts(&disabled, &mut state, &stats, "run", true, style, None)
+                .is_empty()
         );
         stats.observed_open(Provider::OpenAI, SocketKind::Connection);
         stats.observed_close(Provider::OpenAI, SocketKind::Connection);

@@ -1,5 +1,6 @@
 > **As-built note (updated 2026-10-14):** The `alerts` table, its views, and `--alert-domain-regex`
-> below were NOT implemented. Alerts denormalize onto `events.alert=1` (see README) and
+> below were NOT implemented. Alerts denormalize onto `events.alert=1` with an
+> immutable `events.alert_json` receipt (see README), and
 > domain matching uses the in-tree glob matcher only. Thresholds fire at `>=` the value.
 > JSON alerts go to stdout (interleaved with events); pretty alerts to stderr.
 > Concurrent endpoint thresholds run after each complete poll reconciles opens
@@ -481,8 +482,36 @@ durable record stays in `events` to preserve single-table queryability.
   connection row; each emitted breach synthesizes an `events` row with
   `event='alert'`, `provider=<breaching provider|unknown>`, NULL `pid`,
   zeroed endpoint columns, and `alert=1`.
-- The synthetic row records its provider and alert flag, not the full alert
-  kind/threshold/actual payload shown in JSON output. The proposed separate
-  table would have stored those additional columns; it remains excluded.
+- Every emitted alert carries an immutable `alert_json` receipt containing the
+  exact JSON payload emitted to stdout/file logging: timestamp, kind, severity,
+  and the relevant pattern, threshold/actual count, or duration. Connection
+  receipts also include provider, observation identity and available domain
+  evidence. The synthetic threshold row uses the receipt's emission timestamp.
+- The first connection alert flags the original opening row, including when
+  the first matching hostname arrives after opening. Further emitted alerts
+  for that same held observation get associated `event='alert'` rows carrying
+  its PID, endpoints and `observation_id`. These rows do not add connections to
+  reports or change concurrent endpoint counts.
+- Later hostname corrections may update the opening row's current domain and
+  ownership columns, but never replace its alert receipt. For example, an
+  initial unknown-domain warning and a later watched-domain match retain two
+  separate receipts even though they describe the same socket observation.
 - The README workflow `SELECT * FROM events WHERE alert = 1` returns exactly
-  the emitted alerts across all kinds, 1:1 with what the operator saw.
+  the emitted alerts across all kinds when persistence succeeds. Existing
+  queue/write/metadata loss counters expose failed durability.
+- `rano export` includes the selectable `alert_json` field as an encoded JSON
+  string, like `ownership_json`. Older flagged rows retain NULL metadata;
+  missing columns are projected as NULL when reading historical archives
+  without migrating them. No unavailable historical reason is inferred.
+
+For example, the receipt remains a stable audit record after domain correction:
+
+```sql
+SELECT json_extract(alert_json, '$.ts') AS alert_ts,
+       json_extract(alert_json, '$.kind') AS kind,
+       json_extract(alert_json, '$.severity') AS severity,
+       json_extract(alert_json, '$.domain') AS alerted_domain,
+       observation_id
+FROM events
+WHERE alert = 1;
+```
