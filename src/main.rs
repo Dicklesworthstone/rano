@@ -2423,9 +2423,10 @@ fn open_socket_table(
     reader
         .read_line(&mut header)
         .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
-    if !header
-        .split_ascii_whitespace()
-        .any(|word| word == "local_address")
+    if !header.ends_with('\n')
+        || !header
+            .split_ascii_whitespace()
+            .any(|word| word == "local_address")
         || !header.split_ascii_whitespace().any(|word| word == "inode")
     {
         return Err(format!(
@@ -13445,7 +13446,12 @@ mod tests {
         let directory = root.join("directory");
         fs::create_dir(&directory).unwrap();
         assert!(read_net_file(directory.to_str().unwrap(), Proto::Tcp, true).is_err());
-        for content in ["", "not a socket table\n", "sl local_address\n"] {
+        for content in [
+            "",
+            "not a socket table\n",
+            "sl local_address\n",
+            "sl local_address inode",
+        ] {
             fs::write(&path, content).unwrap();
             for ipv6 in [false, true] {
                 let error = read_net_file(path_str, Proto::Tcp, ipv6).unwrap_err();
