@@ -12433,8 +12433,8 @@ struct SessionInfo {
     host: Option<String>,
     user: Option<String>,
     patterns: Option<String>,
-    connects: Option<i64>,
-    closes: Option<i64>,
+    connects: Option<u64>,
+    closes: Option<u64>,
     sqlite: Option<SqliteOutcome>,
 }
 
@@ -12678,10 +12678,19 @@ struct IpStats {
     domain: Option<String>,
 }
 
+fn decode_sqlite_count(column: usize, stored: i64) -> rusqlite::Result<u64> {
+    u64::try_from(stored).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, stored))
+}
+
 fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>, String> {
     let sql = "SELECT run_id, start_ts, end_ts, host, user, patterns, connects, closes
                FROM sessions WHERE run_id = ?";
     match conn.query_row(sql, [run_id], |row| {
+        let optional_count = |column| {
+            row.get::<_, Option<i64>>(column)?
+                .map(|value| decode_sqlite_count(column, value))
+                .transpose()
+        };
         Ok(SessionInfo {
             run_id: row.get(0)?,
             start_ts: row.get(1)?,
@@ -12689,8 +12698,8 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
             host: row.get(3).ok(),
             user: row.get(4).ok(),
             patterns: row.get(5).ok(),
-            connects: row.get(6)?,
-            closes: row.get(7)?,
+            connects: optional_count(6)?,
+            closes: optional_count(7)?,
             sqlite: None,
         })
     }) {
@@ -12702,12 +12711,13 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
                          FROM session_sqlite_outcomes WHERE run_id=?",
                         [run_id],
                         |row| {
+                            let count = |column| decode_sqlite_count(column, row.get(column)?);
                             Ok(SqliteOutcome {
-                                observed: row.get(0)?,
-                                persisted: row.get(1)?,
-                                queue_lost: row.get(2)?,
-                                write_lost: row.get(3)?,
-                                metadata_lost: row.get(4)?,
+                                observed: count(0)?,
+                                persisted: count(1)?,
+                                queue_lost: count(2)?,
+                                write_lost: count(3)?,
+                                metadata_lost: count(4)?,
                                 failed: row.get(5)?,
                                 error: None,
                             })
@@ -13284,11 +13294,15 @@ fn finalize_session(
     closes: u64,
     outcome: &SqliteOutcome,
 ) -> rusqlite::Result<()> {
+    let count = |value: u64| {
+        i64::try_from(value)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    };
     let end_ts = now_rfc3339();
     let tx = conn.transaction()?;
     let changed = tx.execute(
         "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3 WHERE run_id = ?4",
-        params![end_ts, connects as i64, closes as i64, run_id],
+        params![end_ts, count(connects)?, count(closes)?, run_id],
     )?;
     expect_single_row(changed)?;
     let changed = tx.execute(
@@ -13296,11 +13310,11 @@ fn finalize_session(
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             run_id,
-            outcome.observed,
-            outcome.persisted,
-            outcome.queue_lost,
-            outcome.write_lost,
-            outcome.metadata_lost,
+            count(outcome.observed)?,
+            count(outcome.persisted)?,
+            count(outcome.queue_lost)?,
+            count(outcome.write_lost)?,
+            count(outcome.metadata_lost)?,
             outcome.failed
         ],
     )?;
@@ -16197,6 +16211,38 @@ mod tests {
             ),
             (5, 2, 1, 2, 1)
         );
+    }
+
+    #[test]
+    fn session_accounting_rejects_out_of_range_counts_without_partial_updates() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let max = i64::MAX as u64;
+        let outcome = SqliteOutcome {
+            observed: max,
+            persisted: max,
+            ..SqliteOutcome::default()
+        };
+        assert!(finalize_session(&mut conn, &ctx.run_id, max + 1, 0, &outcome).is_err());
+        let overflowing = SqliteOutcome {
+            queue_lost: max + 1,
+            ..SqliteOutcome::default()
+        };
+        assert!(finalize_session(&mut conn, &ctx.run_id, 1, 0, &overflowing).is_err());
+        let unfinished = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert!(unfinished.end_ts.is_none() && unfinished.sqlite.is_none());
+        assert_eq!((unfinished.connects, unfinished.closes), (None, None));
+        finalize_session(&mut conn, &ctx.run_id, max, 0, &outcome).unwrap();
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert_eq!(session.connects, Some(max));
+        assert_eq!(session.sqlite.unwrap().persisted, max);
+        conn.execute("UPDATE sessions SET closes=-1", []).unwrap();
+        assert!(query_session(&conn, &ctx.run_id).is_err());
+        conn.execute("UPDATE sessions SET closes=0", []).unwrap();
+        conn.execute("UPDATE session_sqlite_outcomes SET observed=-1", [])
+            .unwrap();
+        assert!(query_session(&conn, &ctx.run_id).is_err());
     }
 
     #[test]
