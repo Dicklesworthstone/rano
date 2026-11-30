@@ -260,6 +260,13 @@ fn parse_tls_sni(packet: &[u8], dest_ip: IpAddr, dest_port: u16) -> Option<(IpAd
 
 Both are stored in the same cache; `IpAddr` enum handles distinction.
 
+For correlation, IPv4-mapped IPv6 endpoints (`::ffff:a.b.c.d`) normalize
+to IPv4 at DNS/SNI insertion, lookup and flow retirement. This matches
+Linux `tcp6`/`udp6` dual-stack sockets with their IPv4 wire packets without
+changing addresses emitted in events. Ports, inode binding, evidence TTL
+and ambiguity checks still apply. Native IPv6, IPv4-compatible IPv6 and
+NAT64 addresses remain distinct.
+
 ## UDP vs TCP Handling
 
 ### DNS

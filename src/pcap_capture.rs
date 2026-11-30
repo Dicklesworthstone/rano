@@ -84,6 +84,16 @@ pub struct FlowKey {
     pub remote_port: u16,
 }
 
+impl FlowKey {
+    fn canonical(self) -> Self {
+        Self {
+            local_ip: self.local_ip.to_canonical(),
+            remote_ip: self.remote_ip.to_canonical(),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DomainEvidence {
     pub hostname: Option<String>,
@@ -145,6 +155,11 @@ impl DomainCache {
     /// This is a TCP flow: UDP callers must use `lookup_dns` so they neither
     /// inherit TLS evidence nor invalidate a TCP socket's inode association.
     pub fn lookup(&mut self, flow: FlowKey, inode: u64, not_before: SystemTime) -> DomainEvidence {
+        // Linux reports IPv4 traffic on dual-stack sockets as mapped IPv6
+        // endpoints in tcp6, while the same wire packets carry IPv4 addresses.
+        // Keep one cache identity across both representations, including its
+        // inode/retirement guards; native IPv6 addresses remain unchanged.
+        let flow = flow.canonical();
         let now = SystemTime::now();
         self.maybe_cleanup(now);
         let mut evidence = self.dns_evidence(flow.remote_ip, now);
@@ -186,7 +201,7 @@ impl DomainCache {
 
     fn dns_evidence(&self, ip: IpAddr, now: SystemTime) -> DomainEvidence {
         let mut evidence = DomainEvidence::default();
-        let dns = self.by_ip.get(&ip);
+        let dns = self.by_ip.get(&ip.to_canonical());
         if let Some(names) = dns {
             evidence.dns_candidate_count = names
                 .values()
@@ -217,7 +232,7 @@ impl DomainCache {
     }
 
     pub fn retire_flow(&mut self, flow: FlowKey, inode: u64, observed_at: SystemTime) {
-        if let Some(record) = self.by_flow.get_mut(&flow) {
+        if let Some(record) = self.by_flow.get_mut(&flow.canonical()) {
             if record.inode == Some(inode) {
                 record.mapping = None;
                 record.inode = None;
@@ -258,6 +273,7 @@ impl DomainCache {
         ttl_seconds: u32,
         offline: bool,
     ) {
+        let ip = ip.to_canonical();
         let hostname = hostname.to_ascii_lowercase();
         if !valid_hostname(&hostname) {
             return;
@@ -309,6 +325,7 @@ impl DomainCache {
         captured_at: SystemTime,
         offline: bool,
     ) {
+        let flow = flow.canonical();
         let hostname = hostname.to_ascii_lowercase();
         if !valid_hostname(&hostname) {
             return;
@@ -2453,6 +2470,175 @@ mod tests {
         let evidence = cache.lookup(flow(ip, 443, 12345), 1, UNIX_EPOCH);
         assert_eq!(evidence.hostname.as_deref(), Some("ipv6.google.com"));
         assert_eq!(evidence.source, Some(DomainSource::Dns));
+    }
+
+    #[test]
+    fn mapped_ipv4_sockets_share_capture_evidence_without_conflating_flows() {
+        let mut cache = DomainCache::with_max_entries(100);
+        let captured_at = SystemTime::now();
+        let native = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mapped = FlowKey {
+            local_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            remote_ip: "::ffff:192.0.2.10".parse().unwrap(),
+            ..native
+        };
+        let second_mapped = FlowKey {
+            local_port: 40002,
+            ..mapped
+        };
+        for (flow, hostname) in [(native, "first.test"), (second_mapped, "second.test")] {
+            cache.apply_msg(PcapMsg::SniMapping {
+                flow,
+                hostname: hostname.to_string(),
+                captured_at,
+                offline: false,
+            });
+        }
+        cache.apply_msg(PcapMsg::DnsMapping {
+            ip: native.remote_ip,
+            hostname: "fallback.test".to_string(),
+            captured_at,
+            ttl_seconds: 30,
+            offline: false,
+        });
+
+        for observed in [native, mapped] {
+            let evidence = cache.lookup(observed, 11, UNIX_EPOCH);
+            assert_eq!(evidence.hostname.as_deref(), Some("first.test"));
+            assert_eq!(evidence.source, Some(DomainSource::Sni));
+            assert_eq!(evidence.scope, "socket-tuple");
+            assert_eq!(evidence.dns_candidates, ["fallback.test"]);
+        }
+        let evidence = cache.lookup(
+            FlowKey {
+                local_port: 40002,
+                ..native
+            },
+            12,
+            UNIX_EPOCH,
+        );
+        assert_eq!(evidence.hostname.as_deref(), Some("second.test"));
+        assert_eq!(evidence.source, Some(DomainSource::Sni));
+        let evidence = cache.lookup(
+            FlowKey {
+                local_port: 40003,
+                ..mapped
+            },
+            13,
+            UNIX_EPOCH,
+        );
+        assert_eq!(evidence.hostname.as_deref(), Some("fallback.test"));
+        assert_eq!(evidence.source, Some(DomainSource::Dns));
+        assert_eq!(cache.by_flow.len(), 2);
+    }
+
+    #[test]
+    fn mapped_ipv4_dns_retains_ambiguity_and_zero_ttl_removes_either_spelling() {
+        let mut cache = DomainCache::with_max_entries(100);
+        let captured_at = SystemTime::now();
+        let native: IpAddr = "192.0.2.10".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        for (ip, hostname) in [(native, "first.test"), (mapped, "second.test")] {
+            cache.apply_msg(PcapMsg::DnsMapping {
+                ip,
+                hostname: hostname.to_string(),
+                captured_at,
+                ttl_seconds: 30,
+                offline: true,
+            });
+        }
+        for ip in [native, mapped] {
+            let evidence = cache.lookup_dns(ip);
+            assert!(evidence.hostname.is_none() && evidence.source.is_none());
+            assert_eq!(evidence.dns_candidates, ["first.test", "second.test"]);
+            assert_eq!(evidence.dns_candidate_count, 2);
+            assert_eq!(evidence.scope, "host-ip");
+        }
+        cache.apply_msg(PcapMsg::DnsMapping {
+            ip: mapped,
+            hostname: "first.test".to_string(),
+            captured_at,
+            ttl_seconds: 0,
+            offline: true,
+        });
+        for ip in [native, mapped] {
+            let evidence = cache.lookup_dns(ip);
+            assert_eq!(evidence.hostname.as_deref(), Some("second.test"));
+            assert_eq!(evidence.source, Some(DomainSource::Dns));
+            assert_eq!(evidence.dns_candidate_count, 1);
+            assert!(evidence.offline);
+        }
+        assert_eq!(cache.by_ip.len(), 1);
+        assert_eq!(cache.dns_entries, 1);
+    }
+
+    #[test]
+    fn mapped_ipv4_reuse_and_retirement_cannot_keep_old_sni() {
+        let mut cache = DomainCache::with_max_entries(100);
+        let native = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mapped = FlowKey {
+            local_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            remote_ip: "::ffff:192.0.2.10".parse().unwrap(),
+            ..native
+        };
+        let old = SystemTime::now() - Duration::from_secs(1);
+        let message = |flow, hostname: &str, captured_at| PcapMsg::SniMapping {
+            flow,
+            hostname: hostname.to_string(),
+            captured_at,
+            offline: false,
+        };
+        cache.apply_msg(message(native, "old.test", old));
+        assert_eq!(
+            cache.lookup(mapped, 11, UNIX_EPOCH).hostname.as_deref(),
+            Some("old.test")
+        );
+        assert!(cache.lookup(native, 22, UNIX_EPOCH).hostname.is_none());
+        cache.apply_msg(message(mapped, "old.test", old));
+        assert!(cache.lookup(mapped, 22, UNIX_EPOCH).hostname.is_none());
+
+        cache.apply_msg(message(mapped, "fresh.test", SystemTime::now()));
+        assert_eq!(
+            cache.lookup(native, 22, UNIX_EPOCH).hostname.as_deref(),
+            Some("fresh.test")
+        );
+        cache.retire_flow(mapped, 22, SystemTime::now());
+        cache.apply_msg(message(native, "old.test", old));
+        assert!(cache.lookup(native, 33, UNIX_EPOCH).hostname.is_none());
+        assert_eq!(cache.by_flow.len(), 1);
+    }
+
+    #[test]
+    fn ipv4_compatible_and_translated_ipv6_remain_distinct_evidence() {
+        let mut cache = DomainCache::with_max_entries(100);
+        let native = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let captured_at = SystemTime::now();
+        cache.apply_msg(PcapMsg::DnsMapping {
+            ip: native.remote_ip,
+            hostname: "ipv4-dns.test".to_string(),
+            captured_at,
+            ttl_seconds: 30,
+            offline: false,
+        });
+        cache.apply_msg(PcapMsg::SniMapping {
+            flow: native,
+            hostname: "ipv4-sni.test".to_string(),
+            captured_at,
+            offline: false,
+        });
+        for (local, remote) in [
+            ("::127.0.0.1", "::192.0.2.10"),
+            ("64:ff9b::127.0.0.1", "64:ff9b::192.0.2.10"),
+            ("::1", "2001:db8::c000:20a"),
+        ] {
+            let separate = FlowKey {
+                local_ip: local.parse().unwrap(),
+                remote_ip: remote.parse().unwrap(),
+                ..native
+            };
+            assert!(cache.lookup(separate, 11, UNIX_EPOCH).hostname.is_none());
+            assert!(cache.lookup_dns(separate.remote_ip).hostname.is_none());
+        }
     }
 
     #[test]
