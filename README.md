@@ -1259,6 +1259,8 @@ SQLite writes use an async batching system for better performance under high eve
 
 If the queue fills, events are dropped with a warning. The final JSON summary reports `sqlite.observed`, `persisted`, `queue_lost`, and `write_lost`; after shutdown, observed events equal persisted events plus both loss counts. Synthesized alert rows are included. `sqlite_dropped` includes queue and failed-batch losses. Any loss, database startup/finalization failure, or requested file creation/write failure produces a nonzero exit status. Database degradation remains visible in the final summary even when monitoring continues.
 
+After SQLite finalizes a run, `rano report --latest --json` and `report --run-id ID --json` expose its full-session writer counts under `session.sqlite`, including `metadata_lost` and `failed`. The counts remain available when a report selects a shorter time window. An older session, a running monitor, or a failed finalization has no final accounting and returns `null`.
+
 A failed stdout destination, including a closed pipe, requests graceful shutdown.
 Events already observed in the current poll finish their normal file logging and
 SQLite accounting before the writer drains and the session finalizes. The final

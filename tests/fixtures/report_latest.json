@@ -40,6 +40,7 @@
     "host": "test-host",
     "patterns": "codex, claude",
     "run_id": "run-2",
+    "sqlite": null,
     "start_ts": "2026-01-18T11:00:00Z",
     "user": "tester"
   },

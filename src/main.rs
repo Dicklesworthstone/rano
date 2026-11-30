@@ -7372,7 +7372,8 @@ fn sqlite_writer_loop(
                 );
             }
         }
-        if let Err(err) = finalize_session(&mut conn, &run_id, connects, closes) {
+        if let Err(err) = finalize_session(&mut conn, &run_id, connects, closes, &counters.outcome())
+        {
             counters.failure(
                 format!("sqlite finalize failed: {}", err),
                 log_writer.as_ref(),
@@ -11759,6 +11760,14 @@ fn format_report_json(
             "    \"connects\": {},\n",
             session.connects.unwrap_or(0)
         ));
+        let accounting = match session.sqlite {
+            Some(s) => format!(
+                "{{\"observed\":{},\"persisted\":{},\"queue_lost\":{},\"write_lost\":{},\"metadata_lost\":{},\"failed\":{}}}",
+                s.observed, s.persisted, s.queue_lost, s.write_lost, s.metadata_lost, s.failed
+            ),
+            None => "null".to_string(),
+        };
+        out.push_str(&format!("    \"sqlite\": {accounting},\n"));
         out.push_str(&format!(
             "    \"closes\": {}\n",
             session.closes.unwrap_or(0)
@@ -11975,6 +11984,14 @@ fn output_report_pretty(
         }
         if let Some(patterns) = &session.patterns {
             println!("  Patterns: {}", patterns);
+        }
+        match session.sqlite {
+            Some(s) => println!(
+                "  SQLite persistence: {} (observed={}, persisted={}, queue_lost={}, write_lost={}, metadata_lost={})",
+                if s.failed { "degraded" } else { "complete" },
+                s.observed, s.persisted, s.queue_lost, s.write_lost, s.metadata_lost
+            ),
+            None => println!("  SQLite persistence: final accounting unavailable"),
         }
     }
 
@@ -12352,6 +12369,7 @@ struct SessionInfo {
     patterns: Option<String>,
     connects: Option<i64>,
     closes: Option<i64>,
+    sqlite: Option<SqliteOutcome>,
 }
 
 struct SummaryStats {
@@ -12607,9 +12625,33 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
             patterns: row.get(5).ok(),
             connects: row.get(6).ok(),
             closes: row.get(7).ok(),
+            sqlite: None,
         })
     }) {
-        Ok(s) => Ok(Some(s)),
+        Ok(mut session) => {
+            if table_exists(conn, "session_sqlite_outcomes")? {
+                session.sqlite = conn
+                    .query_row(
+                        "SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed
+                         FROM session_sqlite_outcomes WHERE run_id=?",
+                        [run_id],
+                        |row| {
+                            Ok(SqliteOutcome {
+                                observed: row.get(0)?,
+                                persisted: row.get(1)?,
+                                queue_lost: row.get(2)?,
+                                write_lost: row.get(3)?,
+                                metadata_lost: row.get(4)?,
+                                failed: row.get(5)?,
+                                error: None,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(|error| format!("Failed to read SQLite persistence accounting: {error}"))?;
+            }
+            Ok(Some(session))
+        }
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(format!("Failed to query session: {}", e)),
     }
@@ -12997,6 +13039,15 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
             closes INTEGER,
             session_name TEXT
         );
+        CREATE TABLE IF NOT EXISTS session_sqlite_outcomes (
+            run_id TEXT PRIMARY KEY REFERENCES sessions(run_id),
+            observed INTEGER NOT NULL,
+            persisted INTEGER NOT NULL,
+            queue_lost INTEGER NOT NULL,
+            write_lost INTEGER NOT NULL,
+            metadata_lost INTEGER NOT NULL,
+            failed INTEGER NOT NULL
+        );
         ",
     )?;
 
@@ -13162,13 +13213,30 @@ fn finalize_session(
     run_id: &str,
     connects: u64,
     closes: u64,
+    outcome: &SqliteOutcome,
 ) -> rusqlite::Result<()> {
     let end_ts = now_rfc3339();
-    let changed = conn.execute(
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
         "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3 WHERE run_id = ?4",
         params![end_ts, connects as i64, closes as i64, run_id],
     )?;
-    expect_single_row(changed)
+    expect_single_row(changed)?;
+    let changed = tx.execute(
+        "INSERT INTO session_sqlite_outcomes (run_id,observed,persisted,queue_lost,write_lost,metadata_lost,failed)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            run_id,
+            outcome.observed,
+            outcome.persisted,
+            outcome.queue_lost,
+            outcome.write_lost,
+            outcome.metadata_lost,
+            outcome.failed
+        ],
+    )?;
+    expect_single_row(changed)?;
+    tx.commit()
 }
 
 // SQLite can return success with zero affected rows, including when a BEFORE
@@ -15331,7 +15399,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(get_status_data(&conn).unwrap().state, Some("degraded"));
-        finalize_session(&mut conn, &ctx.run_id, 1, 0).unwrap();
+        finalize_session(&mut conn, &ctx.run_id, 1, 0, &counters.outcome()).unwrap();
         let status = get_status_data(&conn).unwrap();
         assert_eq!(
             (status.active, status.total, status.state),
@@ -15996,15 +16064,46 @@ mod tests {
     }
 
     #[test]
+    fn session_end_and_persistence_accounting_commit_together() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let outcome = SqliteOutcome {
+            observed: 5,
+            persisted: 2,
+            queue_lost: 1,
+            write_lost: 2,
+            metadata_lost: 1,
+            failed: true,
+            error: None,
+        };
+        conn.execute_batch("CREATE TRIGGER ignore_outcome BEFORE INSERT ON session_sqlite_outcomes BEGIN SELECT RAISE(IGNORE); END").unwrap();
+        assert!(finalize_session(&mut conn, &ctx.run_id, 3, 2, &outcome).is_err());
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert!(session.end_ts.is_none());
+        assert!(session.sqlite.is_none());
+        conn.execute_batch("DROP TRIGGER ignore_outcome").unwrap();
+        finalize_session(&mut conn, &ctx.run_id, 3, 2, &outcome).unwrap();
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert!(session.end_ts.is_some());
+        let saved = session.sqlite.unwrap();
+        assert!(saved.failed);
+        assert_eq!(
+            (saved.observed, saved.persisted, saved.queue_lost, saved.write_lost, saved.metadata_lost),
+            (5, 2, 1, 2, 1)
+        );
+    }
+
+    #[test]
     fn session_writes_detect_missing_rows_and_preserve_colliding_sessions() {
         let mut conn = setup_test_db();
         let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
         assert!(matches!(
-            finalize_session(&mut conn, &ctx.run_id, 0, 0),
+            finalize_session(&mut conn, &ctx.run_id, 0, 0, &SqliteOutcome::default()),
             Err(rusqlite::Error::StatementChangedRows(0))
         ));
         insert_session(&mut conn, &ctx).unwrap();
-        finalize_session(&mut conn, &ctx.run_id, 8, 3).unwrap();
+        finalize_session(&mut conn, &ctx.run_id, 8, 3, &SqliteOutcome::default()).unwrap();
         assert!(insert_session(&mut conn, &ctx).is_err());
         let connects: i64 = conn
             .query_row("SELECT connects FROM sessions", [], |row| row.get(0))
