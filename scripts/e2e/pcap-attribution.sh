@@ -154,6 +154,106 @@ with (root / 'holder.stderr').open('w') as holder_errors:
             holder.wait(timeout=5)
 PY
 
+e2e_section "IPv4 capture evidence on mapped dual-stack sockets"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "mapped IPv4 attribution proof failed"
+import json,os,pathlib,socket,sqlite3,struct,subprocess,sys,tempfile,time
+
+binary=str(pathlib.Path(sys.argv[1]).resolve())
+root=pathlib.Path(tempfile.mkdtemp(prefix='pcap-mapped-ipv4-',dir=sys.argv[2]))
+print(f'retained mapped-address fixtures={root}',flush=True)
+sockets=[]
+def owned(family=socket.AF_INET,kind=socket.SOCK_STREAM):
+    sock=socket.socket(family,kind);sockets.append(sock);return sock
+def dns_packet(name,mapped=False):
+    encoded=b''.join(bytes([len(label)])+label.encode('ascii') for label in name.split('.'))+b'\0'
+    kind=28 if mapped else 1
+    address=socket.inet_pton(socket.AF_INET6,'::ffff:127.0.0.1') if mapped else socket.inet_aton('127.0.0.1')
+    dns=(struct.pack('!HHHHHH',1,0x8180,1,1,0,0)+encoded+struct.pack('!HH',kind,1)
+         +b'\xc0\x0c'+struct.pack('!HHIH',kind,1,300,len(address))+address)
+    udp=struct.pack('!HHHH',53,53000,8+len(dns),0)+dns
+    ip=struct.pack('!BBHHHBBH4s4s',0x45,0,20+len(udp),1,0x4000,64,17,0,
+                   socket.inet_aton('192.0.2.53'),socket.inet_aton('127.0.0.1'))
+    return bytes(12)+b'\x08\x00'+ip+udp
+def capture(label,packets):
+    path=root/f'{label}.pcap'
+    with path.open('wb') as output:
+        output.write(struct.pack('<IHHIIII',0xa1b2c3d4,2,4,0,0,65535,1))
+        for packet in packets:
+            now=time.time();seconds=int(now)
+            output.write(struct.pack('<IIII',seconds,int((now-seconds)*1000000),len(packet),len(packet)))
+            output.write(packet)
+    return path
+def run(label,fixture,executable=binary):
+    database=root/f'{label}.sqlite';file_log=root/f'{label}.file.jsonl'
+    args=[executable,'--no-config','--pid',str(os.getpid()),'--no-descendants','--once',
+          '--json','--no-banner','--no-dns','--include-udp','--pcap','--sqlite',str(database),
+          '--log-file',str(file_log),'--log-format','json']
+    result=subprocess.run(args,env=dict(os.environ,RANO_PCAP_FILE=str(fixture)),capture_output=True,text=True,timeout=30)
+    (root/f'{label}.stdout.jsonl').write_text(result.stdout);(root/f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode==0,f'{label}: monitor failed: {result.stderr}'
+    records=list(map(json.loads,result.stdout.splitlines()))
+    summary=next(row['summary'] for row in records if 'summary' in row)
+    health=summary['pcap']
+    assert summary['domain_mode']=='pcap' and health['state']=='complete' and not health['unhealthy'],summary
+    assert summary['connects']==summary['active']==summary['sqlite']['observed']==summary['sqlite']['persisted']==7,summary
+    assert health['mappings']==health['delivered']==health['drained'] and health['mapping_lost']==0,health
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE event='connect'").fetchone()[0]==7
+    export=subprocess.run([executable,'export','--sqlite',str(database),'--format','jsonl'],capture_output=True,text=True,timeout=15)
+    (root/f'{label}.export.jsonl').write_text(export.stdout);(root/f'{label}.export.stderr').write_text(export.stderr)
+    assert export.returncode==0,f'{label}: export failed: {export.stderr}'
+    logged=list(map(json.loads,file_log.read_text().splitlines()))
+    assert next(row['summary'] for row in logged if 'summary' in row)==summary,'file summary disagrees'
+    return [records,logged,list(map(json.loads,export.stdout.splitlines()))]
+def connections(rows,exported=False):
+    rows=[row for row in rows if row.get('event')=='connect']
+    assert len(rows)==7 and all(row['pid']==os.getpid() for row in rows),'expected seven actual held endpoints'
+    def remote(row):return row['remote_ip'] if exported else row['remote'].rsplit(':',1)[0]
+    mapped=[row for row in rows if remote(row)=='::ffff:127.0.0.1']
+    ipv4=[row for row in rows if remote(row)=='127.0.0.1']
+    ipv6=[row for row in rows if remote(row)=='::1']
+    assert len(mapped)==2 and {row['proto'] for row in mapped}=={'tcp','udp'},'dual-stack TCP/UDP fixture absent'
+    assert len(ipv4)==3 and len(ipv6)==2,'native IPv4/IPv6 controls absent'
+    return mapped,ipv4,ipv6
+try:
+    listener=owned();listener.bind(('127.0.0.1',0));listener.listen()
+    native=owned();native.connect(listener.getsockname());accepted,_=listener.accept();sockets.append(accepted)
+    mapped=owned(socket.AF_INET6);mapped.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,0)
+    mapped.connect(('::ffff:127.0.0.1',listener.getsockname()[1]));accepted,_=listener.accept();sockets.append(accepted)
+    udp=owned(socket.AF_INET6,socket.SOCK_DGRAM);udp.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,0)
+    udp.connect(('::ffff:127.0.0.1',listener.getsockname()[1]))
+    listener6=owned(socket.AF_INET6);listener6.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+    listener6.bind(('::1',0));listener6.listen()
+    native6=owned(socket.AF_INET6);native6.connect(listener6.getsockname());accepted,_=listener6.accept();sockets.append(accepted)
+
+    fixture=capture('ipv4-dns',[dns_packet('mapped.fixture.test')])
+    for index,rows in enumerate(run('ipv4-dns',fixture)):
+        mapped,ipv4,ipv6=connections(rows,index==2)
+        assert all(row['domain']=='mapped.fixture.test' and row['domain_source']=='dns' for row in mapped+ipv4),'IPv4 DNS evidence was lost at the mapped socket boundary'
+        assert all(row['domain']=='unknown' and not row.get('domain_source') for row in ipv6),'native IPv6 inherited unrelated IPv4 evidence'
+    print('PASS real mapped IPv6 TCP/UDP sockets receive IPv4 DNS in stdout/file/SQLite export; native IPv6 remains unresolved',flush=True)
+
+    baseline=os.environ.get('RANO_PCAP_MAPPED_BASELINE')
+    if baseline:
+        for index,rows in enumerate(run('baseline-ipv4-dns',fixture,baseline)):
+            mapped,ipv4,ipv6=connections(rows,index==2)
+            assert all(row['domain']=='unknown' and not row.get('domain_source') for row in mapped),'baseline did not reproduce mapped-socket evidence loss'
+            assert all(row['domain']=='mapped.fixture.test' for row in ipv4),'baseline positive IPv4 control failed'
+        print('PASS same-fixture baseline attributes native IPv4 but loses both mapped TCP/UDP sockets; candidate attributes all five IPv4 endpoints',flush=True)
+
+    ambiguous=capture('ambiguous',[dns_packet('first.fixture.test'),dns_packet('second.fixture.test',mapped=True)])
+    for index,rows in enumerate(run('ambiguous',ambiguous)):
+        mapped,ipv4,ipv6=connections(rows,index==2)
+        assert all(row['domain']=='unknown' and not row.get('domain_source') for row in mapped+ipv4+ipv6),'mixed A/mapped-AAAA evidence falsely became unique'
+        for row in mapped+ipv4:
+            evidence=json.loads(row['ownership_json'])['domain_evidence']
+            assert evidence['dns_ambiguous'] and evidence['dns_candidate_count']==2,evidence
+            assert evidence['dns_candidates']==['first.fixture.test','second.fixture.test'],evidence
+    print('PASS mapped AAAA and native A candidates share one ambiguous DNS identity in stdout/file/durable export',flush=True)
+finally:
+    for sock in sockets:sock.close()
+PY
+
 e2e_section "Actual libpcap replay, loss, frame and fallback checks"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "pcap attribution/health proof failed"
 import json,os,pathlib,select,signal,socket,sqlite3,ssl,struct,subprocess,sys,tempfile,time
@@ -562,6 +662,33 @@ try:
     print('PASS actual TCP/UDP identical endpoint tuples: per-TCP SNI retained, UDP unresolved, live/file/SQLite agree on six observations',flush=True)
 finally:
     for udp in udp_sockets:udp.close()
+
+mapped_client=socket.socket(socket.AF_INET6);mapped_server=None
+try:
+    mapped_client.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,0)
+    mapped_client.connect(('::ffff:127.0.0.1',443));mapped_server,_=listener.accept()
+    mapped_port=mapped_client.getsockname()[1]
+    mapped_expected={**expected,mapped_port:'mapped.audit.test'}
+    fixture=capture('mapped-sni',list(mapped_expected.items()))
+    mapped_database=root/'mapped-sni.sqlite';mapped_log=root/'mapped-sni.file.jsonl'
+    result=subprocess.run([binary,'--no-config','--pid',str(os.getpid()),'--no-descendants','--once','--json','--no-banner','--no-dns','--no-udp','--pcap','--sqlite',str(mapped_database),'--log-file',str(mapped_log),'--log-format','json'],env=dict(env,RANO_PCAP_FILE=str(fixture)),capture_output=True,text=True,timeout=30)
+    (root/'mapped-sni.stdout.jsonl').write_text(result.stdout);(root/'mapped-sni.stderr').write_text(result.stderr)
+    assert result.returncode==0,f'mapped SNI replay failed: {result.stderr}'
+    for source in [list(map(json.loads,result.stdout.splitlines())),list(map(json.loads,mapped_log.read_text().splitlines()))]:
+        outbound=[row for row in source if row.get('event')=='connect' and row['remote'].rsplit(':',1)[1]=='443']
+        assert len(outbound)==3,'native and mapped TLS endpoints were not all observed'
+        assert {int(row['local'].rsplit(':',1)[1]):row['domain'] for row in outbound}==mapped_expected,'mapped socket lost or borrowed same-server SNI'
+        assert all(row['domain_source']=='sni' and json.loads(row['ownership_json'])['domain_evidence']['scope']=='socket-tuple' for row in outbound),'mapped TLS provenance changed'
+        mapped_row=next(row for row in outbound if int(row['local'].rsplit(':',1)[1])==mapped_port)
+        assert mapped_row['local'].startswith('::ffff:127.0.0.1:') and mapped_row['remote']=='::ffff:127.0.0.1:443','correlation rewrote original proc endpoint addresses'
+        summary=next(row['summary'] for row in source if 'summary' in row)
+        assert summary['connects']==summary['sqlite']['observed']==summary['sqlite']['persisted']==6,'mapped attribution changed connection counts'
+    with sqlite3.connect(mapped_database) as conn:
+        assert conn.execute("SELECT local_port,domain FROM events WHERE remote_port=443 AND domain_source='sni' ORDER BY local_port").fetchall()==sorted(mapped_expected.items()),'durable mapped SNI evidence missing'
+    print('PASS actual mapped dual-stack TLS socket shares IPv4 wire evidence; three same-server flows keep independent SNI in stdout/file/SQLite and preserve original addresses',flush=True)
+finally:
+    mapped_client.close()
+    if mapped_server is not None:mapped_server.close()
 
 database=root/'late-flow.sqlite';file_log=root/'late-flow.file.jsonl';stdout=open(root/'late-flow.stdout.jsonl','w');stderr=open(root/'late-flow.stderr','w')
 monitor=subprocess.Popen([binary,'--no-config','--pid',str(os.getpid()),'--no-descendants','--no-udp','--no-dns','--no-banner','--json','--pcap','--pcap-interface','lo','--interval-ms','25','--sqlite',str(database),'--log-file',str(file_log),'--log-format','json'],env=env,stdout=stdout,stderr=stderr)
