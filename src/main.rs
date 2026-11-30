@@ -7433,7 +7433,8 @@ fn sqlite_writer_loop(
                 );
             }
         }
-        if let Err(err) = finalize_session(&mut conn, &run_id, connects, closes, &counters.outcome())
+        if let Err(err) =
+            finalize_session(&mut conn, &run_id, connects, closes, &counters.outcome())
         {
             counters.failure(
                 format!("sqlite finalize failed: {}", err),
@@ -11815,7 +11816,9 @@ fn format_report_json(
         }
         out.push_str(&format!(
             "    \"connects\": {},\n",
-            session.connects.unwrap_or(0)
+            session
+                .connects
+                .map_or_else(|| "null".to_string(), |value| value.to_string())
         ));
         let accounting = match session.sqlite {
             Some(s) => format!(
@@ -11827,7 +11830,9 @@ fn format_report_json(
         out.push_str(&format!("    \"sqlite\": {accounting},\n"));
         out.push_str(&format!(
             "    \"closes\": {}\n",
-            session.closes.unwrap_or(0)
+            session
+                .closes
+                .map_or_else(|| "null".to_string(), |value| value.to_string())
         ));
         out.push_str("  },\n");
     }
@@ -12046,7 +12051,11 @@ fn output_report_pretty(
             Some(s) => println!(
                 "  SQLite persistence: {} (observed={}, persisted={}, queue_lost={}, write_lost={}, metadata_lost={})",
                 if s.failed { "degraded" } else { "complete" },
-                s.observed, s.persisted, s.queue_lost, s.write_lost, s.metadata_lost
+                s.observed,
+                s.persisted,
+                s.queue_lost,
+                s.write_lost,
+                s.metadata_lost
             ),
             None => println!("  SQLite persistence: final accounting unavailable"),
         }
@@ -12680,8 +12689,8 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
             host: row.get(3).ok(),
             user: row.get(4).ok(),
             patterns: row.get(5).ok(),
-            connects: row.get(6).ok(),
-            closes: row.get(7).ok(),
+            connects: row.get(6)?,
+            closes: row.get(7)?,
             sqlite: None,
         })
     }) {
@@ -12705,7 +12714,9 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
                         },
                     )
                     .optional()
-                    .map_err(|error| format!("Failed to read SQLite persistence accounting: {error}"))?;
+                    .map_err(|error| {
+                        format!("Failed to read SQLite persistence accounting: {error}")
+                    })?;
             }
             Ok(Some(session))
         }
@@ -15437,7 +15448,10 @@ mod tests {
             .unwrap();
         }
         let data = get_status_data(&conn).unwrap();
-        assert_eq!((data.total, data.openai, data.anthropic, data.google), (5, 2, 1, 0));
+        assert_eq!(
+            (data.total, data.openai, data.anthropic, data.google),
+            (5, 2, 1, 0)
+        );
     }
 
     #[test]
@@ -16163,6 +16177,10 @@ mod tests {
         let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
         assert!(session.end_ts.is_none());
         assert!(session.sqlite.is_none());
+        assert_eq!((session.connects, session.closes), (None, None));
+        conn.execute("UPDATE sessions SET connects='damaged'", [])
+            .unwrap();
+        assert!(query_session(&conn, &ctx.run_id).is_err());
         conn.execute_batch("DROP TRIGGER ignore_outcome").unwrap();
         finalize_session(&mut conn, &ctx.run_id, 3, 2, &outcome).unwrap();
         let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
@@ -16170,7 +16188,13 @@ mod tests {
         let saved = session.sqlite.unwrap();
         assert!(saved.failed);
         assert_eq!(
-            (saved.observed, saved.persisted, saved.queue_lost, saved.write_lost, saved.metadata_lost),
+            (
+                saved.observed,
+                saved.persisted,
+                saved.queue_lost,
+                saved.write_lost,
+                saved.metadata_lost
+            ),
             (5, 2, 1, 2, 1)
         );
     }

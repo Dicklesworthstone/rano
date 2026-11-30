@@ -477,10 +477,13 @@ for name in ['normal50', 'abort', 'ignore', 'finalize', 'ignore_finalize', 'unav
             run_id = conn.execute('SELECT run_id FROM sessions ORDER BY rowid DESC LIMIT 1').fetchone()[0]
             report = subprocess.run([binary, 'report', '--sqlite', str(database), '--run-id', run_id,
                                      '--json'], check=True, capture_output=True, text=True)
-            saved = json.loads(report.stdout)['session']['sqlite']
+            session = json.loads(report.stdout)['session']
+            saved = session['sqlite']
             if name in ['finalize', 'ignore_finalize']:
                 assert saved is None, 'failed finalization published completed accounting'
+                assert session['connects'] is None and session['closes'] is None, 'unknown final totals reported as zero'
             else:
+                assert (session['connects'], session['closes']) == (count, count), 'final monitor totals diverged'
                 keys = ('observed', 'persisted', 'queue_lost', 'write_lost', 'metadata_lost', 'failed')
                 assert saved == {key: accounting[key] for key in keys}, 'report and writer accounting diverged'
         if name != 'full_file':
