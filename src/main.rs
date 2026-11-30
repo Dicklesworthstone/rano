@@ -1155,8 +1155,7 @@ struct ConnKey {
 struct ConnInfo {
     pid: u32,
     comm: String,
-    cmdline: String,
-    log_cmdline: String,
+    cmdline: ObservedCommandLine,
     ownership_json: String,
     observation_id: String,
     capture_floor: SystemTime,
@@ -1784,6 +1783,55 @@ fn parse_redact_mode(value: &str) -> Result<RedactMode, String> {
 }
 
 #[derive(Clone, Debug)]
+struct ObservedCommandLine {
+    display: Arc<str>,
+    durable: Arc<str>,
+}
+
+/// An agent can open thousands of sockets with the same large argv. Keep
+/// one copy of each live rendering across sockets, polls and SQLite batches.
+#[derive(Default)]
+struct CommandLinePool {
+    strings: HashSet<Arc<str>>,
+    this_poll: HashMap<ProcessIdentity, ObservedCommandLine>,
+}
+
+impl CommandLinePool {
+    fn begin_poll(&mut self) {
+        // A process can change argv without changing its PID or start time.
+        self.this_poll.clear();
+        self.strings.retain(|s| Arc::strong_count(s) > 1);
+    }
+
+    fn intern(strings: &mut HashSet<Arc<str>>, value: &str) -> Arc<str> {
+        if let Some(existing) = strings.get(value) {
+            return Arc::clone(existing);
+        }
+        let text = Arc::<str>::from(value);
+        strings.insert(Arc::clone(&text));
+        text
+    }
+
+    fn observed(
+        &mut self,
+        process: ProcessIdentity,
+        meta: &PidMeta,
+        mode: RedactMode,
+    ) -> &ObservedCommandLine {
+        self.this_poll.entry(process).or_insert_with(|| {
+            let display = Self::intern(&mut self.strings, &meta.cmdline);
+            let durable = if mode == RedactMode::Off {
+                Arc::clone(&display)
+            } else {
+                // Equal joined displays can have different argv boundaries.
+                Self::intern(&mut self.strings, &redact_argv(&meta.argv, mode))
+            };
+            ObservedCommandLine { display, durable }
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 struct SqliteEvent {
     ts: String,
     run_id: String,
@@ -1791,7 +1839,7 @@ struct SqliteEvent {
     key: ConnKey,
     pid: Option<u32>,
     comm: String,
-    cmdline: String,
+    cmdline: Arc<str>,
     provider: Provider,
     domain: Option<String>,
     domain_source: Option<String>,
@@ -2699,6 +2747,7 @@ fn main() {
     let mut ancestry_cache = AncestryCache::new(Duration::from_secs(ANCESTRY_CACHE_TTL_SECS));
 
     let mut active: HashMap<ConnKey, ConnInfo> = HashMap::new();
+    let mut command_lines = CommandLinePool::default();
     let mut stats = Stats::default();
     let mut alert_state = AlertState::default();
     let mut retry_tracker = RetryTracker::new(args.retry_threshold, args.retry_window_ms);
@@ -2821,6 +2870,7 @@ fn main() {
         }
 
         let poll_started = SystemTime::now();
+        command_lines.begin_poll();
         if let Some(resolver) = &mut dns_cache {
             resolver.maintain();
         }
@@ -3047,7 +3097,7 @@ fn main() {
                 };
 
                 // Durable sinks get the masked cmdline; display keeps the original.
-                let log_cmdline = redact_argv(&meta.argv, args.redact_cmdline);
+                let cmdline = command_lines.observed(identity, meta, args.redact_cmdline);
                 let ownership_json = format_socket_ownership_json(
                     entry.inode,
                     identity,
@@ -3063,8 +3113,7 @@ fn main() {
                 let info = ConnInfo {
                     pid,
                     comm: meta.comm.clone(),
-                    cmdline: meta.cmdline.clone(),
-                    log_cmdline: log_cmdline.clone(),
+                    cmdline: cmdline.clone(),
                     ownership_json: ownership_json.clone(),
                     observation_id: observation_id.clone(),
                     capture_floor,
@@ -3089,8 +3138,8 @@ fn main() {
                         &key,
                         pid,
                         &meta.comm,
-                        &meta.cmdline,
-                        Some(&log_cmdline),
+                        &cmdline.display,
+                        Some(&cmdline.durable),
                         meta.provider,
                         domain.as_deref(),
                         domain_source,
@@ -3156,7 +3205,7 @@ fn main() {
                         run_id: run_ctx.run_id.clone(),
                         event: kind.event().to_string(),
                         key: key.clone(),
-                        cmdline: log_cmdline.clone(),
+                        cmdline: Arc::clone(&cmdline.durable),
                         pid: Some(pid),
                         comm: meta.comm.clone(),
                         provider: meta.provider,
@@ -3234,8 +3283,8 @@ fn main() {
                             &key,
                             info.pid,
                             &info.comm,
-                            &info.cmdline,
-                            Some(&info.log_cmdline),
+                            &info.cmdline.display,
+                            Some(&info.cmdline.durable),
                             info.provider,
                             info.domain.as_deref(),
                             info.domain_source.as_deref(),
@@ -3375,8 +3424,6 @@ fn main() {
                 }
 
                 // Durable sinks get the masked cmdline; display keeps the original.
-                let close_log_cmdline = &info.log_cmdline;
-
                 if !args.summary_only {
                     emit_event(
                         &ts,
@@ -3385,8 +3432,8 @@ fn main() {
                         &key,
                         info.pid,
                         &info.comm,
-                        &info.cmdline,
-                        Some(close_log_cmdline),
+                        &info.cmdline.display,
+                        Some(&info.cmdline.durable),
                         info.provider,
                         info.domain.as_deref(),
                         info.domain_source.as_deref(),
@@ -3434,7 +3481,7 @@ fn main() {
                         key: key.clone(),
                         pid: Some(info.pid),
                         comm: info.comm.clone(),
-                        cmdline: close_log_cmdline.clone(),
+                        cmdline: Arc::clone(&info.cmdline.durable),
                         provider: info.provider,
                         domain: info.domain.clone(),
                         domain_source: info.domain_source.clone(),
@@ -5957,7 +6004,7 @@ fn synthesized_alert_event(ts: &str, run_id: &str, provider: Provider) -> Sqlite
         },
         pid: None,
         comm: String::new(),
-        cmdline: String::new(),
+        cmdline: Arc::default(),
         provider,
         domain: None,
         domain_source: None,
@@ -13173,7 +13220,7 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
             event.provider.label(),
             event.pid,
             &event.comm,
-            &event.cmdline,
+            event.cmdline.as_ref(),
             proto,
             event.key.local_ip.to_string(),
             event.key.local_port as i64,
@@ -15909,7 +15956,7 @@ mod tests {
             },
             pid: Some(1234),
             comm: "testproc".to_string(),
-            cmdline: "/usr/bin/testproc".to_string(),
+            cmdline: Arc::from("/usr/bin/testproc"),
             provider,
             domain: Some("test.example.com".to_string()),
             domain_source: None,
@@ -17204,8 +17251,10 @@ mod tests {
         let mk_info = || ConnInfo {
             pid: 4242,
             comm: "claude".to_string(),
-            cmdline: "claude".to_string(),
-            log_cmdline: "claude".to_string(),
+            cmdline: ObservedCommandLine {
+                display: Arc::from("claude"),
+                durable: Arc::from("claude"),
+            },
             ownership_json: String::new(),
             observation_id: "test-observation".to_string(),
             capture_floor: UNIX_EPOCH,
@@ -20544,6 +20593,48 @@ mod tests {
 
         let err_sub = parse_config_args(&["unknown-cmd".to_string()]);
         assert!(err_sub.is_err());
+    }
+
+    #[test]
+    fn live_command_lines_share_storage_and_keep_episode_specific_redaction() {
+        let snapshot = topology_fixture(&[(1, 0, 100, "agent")]);
+        let process = snapshot.stat[&1].identity;
+        let mut meta = snapshot.meta[&1].clone();
+        meta.argv = ["agent", "--password", "first tail"]
+            .map(String::from)
+            .into();
+        meta.cmdline = meta.argv.join(" ");
+        let mut pool = CommandLinePool::default();
+        let first = pool.observed(process, &meta, RedactMode::Secrets).clone();
+        // Simulate independent active sockets and an outstanding writer batch.
+        let queued = Arc::clone(&first.durable);
+        for _ in 0..1024 {
+            let sibling = pool.observed(process, &meta, RedactMode::Secrets);
+            assert!(Arc::ptr_eq(&first.display, &sibling.display));
+            assert!(Arc::ptr_eq(&queued, &sibling.durable));
+        }
+        pool.begin_poll();
+        let later = pool.observed(process, &meta, RedactMode::Secrets);
+        assert!(Arc::ptr_eq(&first.display, &later.display));
+        assert!(Arc::ptr_eq(&first.durable, &later.durable));
+
+        pool.begin_poll();
+        meta.argv = ["agent", "--password", "first", "tail"]
+            .map(String::from)
+            .into();
+        let changed = pool.observed(process, &meta, RedactMode::Secrets);
+        assert!(Arc::ptr_eq(&first.display, &changed.display));
+        assert_eq!(&*changed.durable, "agent --password <redacted> tail");
+        assert_eq!(&*first.durable, "agent --password <redacted>");
+        drop(first);
+        pool.begin_poll();
+        assert_eq!(pool.strings.len(), 1);
+        assert!(pool.strings.contains(queued.as_ref()));
+        drop(queued);
+        pool.begin_poll();
+        assert!(pool.strings.is_empty());
+        let plain = pool.observed(process, &meta, RedactMode::Off);
+        assert!(Arc::ptr_eq(&plain.display, &plain.durable));
     }
 
     #[test]
