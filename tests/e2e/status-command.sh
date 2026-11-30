@@ -305,11 +305,14 @@ python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "live status state matri
 import json,os,pathlib,signal,socket,sqlite3,statistics,subprocess,sys,time
 binary=sys.argv[1];root=pathlib.Path(sys.argv[2])/'live-status';root.mkdir();database=root/'events.sqlite'
 code=r'''
-import json,os,socket,sys
+import ctypes,json,os,socket,sys
 listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
 client=socket.create_connection(listener.getsockname());accepted,_=listener.accept()
 print(json.dumps({'pid':os.getpid(),'port':listener.getsockname()[1]}),flush=True)
-sys.stdin.read(1)
+while (command := sys.stdin.read(1)) in ('h','r'):
+    # PR_SET_DUMPABLE controls access to /proc/<pid>/fd and /ns/net.
+    assert ctypes.CDLL(None).prctl(4, int(command == 'r'), 0, 0, 0) == 0
+    print('ready',flush=True)
 '''
 # Keep the fixture's provider marker independent of the interpreter install path.
 holder=subprocess.Popen(['python3','-u','-c',code,'claude'],executable=sys.executable,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
@@ -389,6 +392,26 @@ try:
     summary=next(row['summary'] for row in map(json.loads,(root/'metadata-busy.jsonl').read_text().splitlines()) if 'summary' in row)
     outcome=summary['sqlite'];assert outcome['observed']==outcome['persisted']==2 and outcome['queue_lost']==outcome['write_lost']==0 and outcome['metadata_lost']>=1 and outcome['failed'],'metadata failure changed or hid event loss'
     print('PASS real persistent write lock: degraded0 current activity, preserved2 durable observations, explicit metadata loss and nonzero exit',flush=True)
+
+    # Observation visibility can recover even though the session's error history persists.
+    database=root/'visibility.sqlite';name='visibility'
+    stdout=open(root/'visibility.jsonl','w');stderr=open(root/'visibility.stderr','w')
+    observer=[binary,'--no-config','--pid',str(ready['pid']),'--no-descendants','--no-dns','--no-banner',
+              '--json','--interval-ms','50','--sqlite',str(database),'--session-name',name]
+    caps=int(next(line.split()[1] for line in pathlib.Path('/proc/self/status').read_text().splitlines() if line.startswith('CapEff:')),16)
+    if caps & (1 << 19):
+        # A privileged observer could still inspect the non-dumpable holder.
+        observer=['setpriv','--bounding-set=-sys_ptrace','--inh-caps=-sys_ptrace','--ambient-caps=-sys_ptrace','--']+observer
+    monitor=subprocess.Popen(observer,stdout=stdout,stderr=stderr)
+    expected=['2','2','2',name,'fresh'];await_state(expected,'visible')
+    for command,state,label in [('h',['0','2','2',name,'degraded'],'hidden'),('r',expected,'restored')]:
+        holder.stdin.write(command);holder.stdin.flush();assert holder.stdout.readline().strip()=='ready'
+        await_state(state,label)
+    monitor.send_signal(signal.SIGTERM);assert monitor.wait(timeout=15)==1,'session hid past observation failures'
+    stdout.close();stderr.close()
+    summary=next(row['summary'] for row in map(json.loads,(root/'visibility.jsonl').read_text().splitlines()) if 'summary' in row)
+    assert summary['observation_errors']>0 and summary['connects']==2 and summary['closes']==0,summary
+    print('PASS visible2 -> hidden/degraded0 -> restored/fresh2; held episodes and lifetime failure preserved',flush=True)
 finally:
     if monitor is not None and monitor.poll() is None:
         monitor.send_signal(signal.SIGCONT);monitor.send_signal(signal.SIGTERM)

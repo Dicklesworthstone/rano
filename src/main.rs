@@ -2764,7 +2764,9 @@ fn main() {
     let mut last_cycle = SystemTime::now();
     let mut stats_view_index: usize = 0;
     let mut reported_observation_errors = HashSet::new();
-    let mut first_poll = true;
+    // A requested PID that has never been seen is still an unsatisfied target.
+    // Once its identity has been observed, a definite exit is a valid empty sample.
+    let mut unseen_requested: HashSet<u32> = args.pids.iter().copied().collect();
     let mut previous_poll_started = UNIX_EPOCH;
 
     loop {
@@ -2873,9 +2875,10 @@ fn main() {
             observation_errors.push(error);
         }
         for pid in &args.pids {
-            if !snapshot.stat.contains_key(pid)
-                && !excluded.contains(pid)
-                && (first_poll || process_exists(*pid))
+            if snapshot.stat.contains_key(pid) {
+                unseen_requested.remove(pid);
+            } else if !excluded.contains(pid)
+                && (unseen_requested.contains(pid) || process_exists(*pid))
             {
                 unobservable.insert(*pid);
                 observation_errors.push(format!("cannot observe requested PID {}: process absent, unreadable or changed during poll", pid));
@@ -2906,6 +2909,7 @@ fn main() {
                 Vec::new()
             }
         };
+        let poll_valid = observation_errors.is_empty();
         stats.observation_errors += observation_errors.len() as u64;
         for error in new_observation_errors(&mut reported_observation_errors, observation_errors) {
             if args.json {
@@ -2920,7 +2924,6 @@ fn main() {
                 writer.warning(&error);
             }
         }
-        first_poll = false;
         if table_failed {
             // Missing evidence cannot establish that an earlier socket closed.
             if let Some(writer) = &sqlite_writer {
@@ -3472,7 +3475,7 @@ fn main() {
             writer.publish_poll(
                 &run_ctx.run_id,
                 stats.active,
-                stats.observation_errors == 0,
+                poll_valid,
                 poll_started,
                 domain_label,
             );
