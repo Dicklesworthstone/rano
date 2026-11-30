@@ -7608,12 +7608,20 @@ fn find_root_pids(
     explicit_pids: &[u32],
     snapshot: &ProcessSnapshot,
 ) -> Vec<u32> {
+    // The observer's own argv contains every --pattern value, and its PTR
+    // workers create real UDP sockets. Neither an argv match nor an explicit
+    // PID may turn that observer traffic into a monitored workload.
+    let observer_pid = std::process::id();
     let lowered: Vec<String> = patterns.iter().map(|p| p.to_lowercase()).collect();
     let mut roots = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
 
     for pid in explicit_pids {
-        if snapshot.stat.contains_key(pid) && !excluded.contains(pid) && seen.insert(*pid) {
+        if *pid != observer_pid
+            && snapshot.stat.contains_key(pid)
+            && !excluded.contains(pid)
+            && seen.insert(*pid)
+        {
             roots.push(*pid);
         }
     }
@@ -7623,7 +7631,11 @@ fn find_root_pids(
     }
 
     for (&pid, meta) in &snapshot.meta {
-        if !excluded.contains(&pid) && matches_process(meta, &lowered) && seen.insert(pid) {
+        if pid != observer_pid
+            && !excluded.contains(&pid)
+            && matches_process(meta, &lowered)
+            && seen.insert(pid)
+        {
             roots.push(pid);
         }
     }
@@ -7679,15 +7691,22 @@ fn monitored_roots(
     snapshot: &ProcessSnapshot,
     excluded: &HashSet<u32>,
 ) -> HashMap<u32, ProcessIdentity> {
-    let root_set: HashSet<_> = roots.iter().copied().collect();
+    let observer_pid = std::process::id();
+    let root_set: HashSet<_> = roots
+        .iter()
+        .copied()
+        .filter(|pid| *pid != observer_pid)
+        .collect();
     let candidates = if no_descendants {
         root_set.clone()
     } else {
-        collect_descendants(roots, snapshot)
+        collect_descendants(&root_set.iter().copied().collect::<Vec<_>>(), snapshot)
     };
     let mut result = HashMap::new();
     for pid in candidates {
-        if excluded.contains(&pid) {
+        // A monitored AI process can launch rano itself. Omit only this PID;
+        // its parent, siblings and other descendants remain observable.
+        if pid == observer_pid || excluded.contains(&pid) {
             continue;
         }
         let mut current = pid;
@@ -17226,6 +17245,78 @@ mod tests {
                 .copied()
                 .collect::<Vec<_>>(),
             [2]
+        );
+    }
+
+    #[test]
+    fn observer_is_not_selected_by_its_pattern_arguments_or_explicit_pid() {
+        let observer = std::process::id();
+        let parent = observer + 1;
+        let peer = observer + 2;
+        let mut snapshot = topology_fixture(&[
+            (parent, 0, 10, "claude"),
+            (observer, parent, 20, "rano"),
+            (peer, parent, 30, "claude"),
+        ]);
+        let meta = snapshot.meta.get_mut(&observer).unwrap();
+        meta.argv = vec![
+            "rano".to_string(),
+            "--pattern".to_string(),
+            "claude".to_string(),
+        ];
+        meta.cmdline = meta.argv.join(" ");
+        let pattern = ["claude".to_string()];
+        assert!(matches_process(meta, &pattern));
+        let excluded = HashSet::new();
+        assert_eq!(
+            find_root_pids(&pattern, &excluded, &[observer], &snapshot),
+            [parent, peer]
+        );
+        assert_eq!(
+            find_root_pids(&[], &excluded, &[observer, peer], &snapshot),
+            [peer]
+        );
+        assert!(find_root_pids(&[], &excluded, &[observer], &snapshot).is_empty());
+        for no_descendants in [false, true] {
+            assert!(
+                monitored_roots(&[observer], no_descendants, &snapshot, &excluded).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn observer_exclusion_preserves_its_monitored_parent_and_other_descendants() {
+        let observer = std::process::id();
+        let parent = observer + 1;
+        let sibling = observer + 2;
+        let sibling_child = observer + 3;
+        let observer_child = observer + 4;
+        let snapshot = topology_fixture(&[
+            (parent, 0, 10, "claude"),
+            (observer, parent, 20, "rano"),
+            (sibling, parent, 30, "helper"),
+            (sibling_child, sibling, 40, "worker"),
+            (observer_child, observer, 50, "child"),
+        ]);
+        let excluded = HashSet::new();
+        let selected = monitored_roots(&[parent, observer], false, &snapshot, &excluded);
+        assert_eq!(
+            selected.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([parent, sibling, sibling_child, observer_child])
+        );
+        for identity in selected.values() {
+            assert_eq!(*identity, snapshot.stat[&parent].identity);
+        }
+        assert_eq!(
+            monitored_roots(&[parent, observer], true, &snapshot, &excluded),
+            HashMap::from([(parent, snapshot.stat[&parent].identity)])
+        );
+        assert_eq!(
+            monitored_roots(&[parent], false, &snapshot, &HashSet::from([sibling, sibling_child]))
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>(),
+            HashSet::from([parent, observer_child])
         );
     }
 

@@ -138,6 +138,8 @@ The monitor checks its backend before starting capture or creating SQLite/file o
 
 Target-specific visibility failures during monitoring remain explicit observation errors and may coexist with valid observations of other targets. On macOS, an unprivileged observer cannot list the descriptors of other users' processes (root daemons, for example). Each such target is reported as an observation error, like an unreadable `/proc/<pid>/fd` on Linux.
 
+The running observer always excludes its own PID from monitored targets, including explicit PID selection and descendant expansion. Its `--pattern` arguments and PTR lookup sockets therefore cannot create apparent AI traffic. Monitored parents, siblings and other descendants remain observable.
+
 | Command | Linux | macOS |
 |---------|-------|-------|
 | Monitor (default command) | Requires readable Linux procfs and target visibility | libproc backend; targets must belong to the observing user (or run rano as root) |
