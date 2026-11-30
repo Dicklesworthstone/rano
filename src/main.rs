@@ -16,7 +16,7 @@ use asupersync::runtime::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
@@ -31,6 +31,7 @@ use std::net::Ipv6Addr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -732,14 +733,29 @@ enum AlertSignature {
 }
 
 /// State for tracking alert cooldowns and counts.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct AlertState {
-    /// Last alert time per alert signature
-    last_alert: HashMap<AlertSignature, SystemTime>,
+    /// Emitted signatures in lookup and expiration order. Suppression never
+    /// extends a cooldown, so each live signature occurs in the queue once.
+    cooling: HashSet<Rc<AlertSignature>>,
+    emitted: VecDeque<(Instant, Rc<AlertSignature>)>,
     /// Total alerts triggered this session
     alert_count: u64,
     /// Alerts suppressed due to cooldown
     suppressed_count: u64,
+}
+
+impl AlertState {
+    fn expire(&mut self, now: Instant, cooldown: Duration) {
+        while self
+            .emitted
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= cooldown)
+        {
+            let (_, signature) = self.emitted.pop_front().expect("checked front");
+            self.cooling.remove(&signature);
+        }
+    }
 }
 
 /// Warning returned when a retry pattern is detected
@@ -758,14 +774,44 @@ struct RetryWarning {
 
 /// Tracks connection observations by endpoint, transport and stable process identity.
 struct RetryTracker {
-    /// Recent connection timestamps, separated across PID reuse and TCP/UDP.
-    recent: HashMap<(IpAddr, u16, Proto, ProcessIdentity), Vec<Instant>>,
+    recent: HashMap<(IpAddr, u16, Proto, ProcessIdentity), RetryWindow>,
     /// Warning cooldowns use the same identity as the detection window.
     last_warn: HashMap<(IpAddr, u16, Proto, ProcessIdentity), Instant>,
     /// Number of connections that trigger a warning
     threshold: usize,
     /// Time window in milliseconds
     window_ms: u64,
+}
+
+#[derive(Default)]
+struct RetryWindow {
+    // Socket closes from a single poll share one observation time.
+    polls: VecDeque<(Instant, usize)>,
+    total: usize,
+}
+
+impl RetryWindow {
+    fn expire(&mut self, now: Instant, window: Duration) {
+        while self
+            .polls
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= window)
+        {
+            let (_, count) = self.polls.pop_front().expect("checked front");
+            self.total -= count;
+        }
+    }
+
+    fn record(&mut self, now: Instant) {
+        if let Some((time, count)) = self.polls.back_mut()
+            && *time == now
+        {
+            *count += 1;
+        } else {
+            self.polls.push_back((now, 1));
+        }
+        self.total += 1;
+    }
 }
 
 impl RetryTracker {
@@ -778,8 +824,7 @@ impl RetryTracker {
         }
     }
 
-    /// Track a connection close event and return a warning if retry pattern detected.
-    /// Call this after a close event to detect rapid reconnection patterns.
+    #[cfg(test)]
     fn track_connection(
         &mut self,
         remote_ip: IpAddr,
@@ -787,23 +832,29 @@ impl RetryTracker {
         proto: Proto,
         process: ProcessIdentity,
     ) -> Option<RetryWarning> {
+        self.track_connection_at(remote_ip, remote_port, proto, process, Instant::now())
+    }
+
+    fn track_connection_at(
+        &mut self,
+        remote_ip: IpAddr,
+        remote_port: u16,
+        proto: Proto,
+        process: ProcessIdentity,
+        now: Instant,
+    ) -> Option<RetryWarning> {
         let key = (remote_ip, remote_port, proto, process);
-        let now = Instant::now();
         let window = Duration::from_millis(self.window_ms);
-
-        // Get or create the entry
-        let timestamps = self.recent.entry(key).or_default();
-
-        // Add current timestamp
-        timestamps.push(now);
-
-        // Expire this source's window here. The polling loop prunes all sources
-        // once per poll, so a burst of closes does not rescan unrelated streams.
-        timestamps.retain(|ts| now.duration_since(*ts) < window);
+        if window.is_zero() {
+            return None;
+        }
+        let recent = self.recent.entry(key).or_default();
+        recent.expire(now, window);
+        recent.record(now);
 
         // Check if count >= threshold, honoring an endpoint-level cooldown equal to
         // the detection window so sustained storms do not re-warn on every close.
-        if timestamps.len() >= self.threshold {
+        if recent.total >= self.threshold {
             if let Some(last) = self.last_warn.get(&key) {
                 if now.duration_since(*last) < window {
                     return None;
@@ -811,7 +862,7 @@ impl RetryTracker {
             }
             self.last_warn.insert(key, now);
             Some(RetryWarning {
-                count: timestamps.len(),
+                count: recent.total,
                 window_seconds: self.window_ms as f64 / 1000.0,
                 endpoint: (remote_ip, remote_port),
                 proto,
@@ -827,9 +878,9 @@ impl RetryTracker {
         let now = Instant::now();
         let window = Duration::from_millis(self.window_ms);
 
-        self.recent.retain(|_, timestamps| {
-            timestamps.retain(|ts| now.duration_since(*ts) < window);
-            !timestamps.is_empty()
+        self.recent.retain(|_, recent| {
+            recent.expire(now, window);
+            recent.total != 0
         });
         self.last_warn
             .retain(|_, timestamp| now.duration_since(*timestamp) < window);
@@ -2559,11 +2610,7 @@ fn main() {
 
     let mut active: HashMap<ConnKey, ConnInfo> = HashMap::new();
     let mut stats = Stats::default();
-    let mut alert_state = AlertState {
-        last_alert: HashMap::new(),
-        alert_count: 0,
-        suppressed_count: 0,
-    };
+    let mut alert_state = AlertState::default();
     let mut retry_tracker = RetryTracker::new(args.retry_threshold, args.retry_window_ms);
 
     let resolved_log_format = log_format_for_output(args.json, args.log_format);
@@ -2686,6 +2733,10 @@ fn main() {
             resolver.maintain();
         }
         retry_tracker.prune_stale();
+        alert_state.expire(
+            Instant::now(),
+            Duration::from_millis(args.alert.cooldown_ms),
+        );
         let capture_floor = previous_poll_started;
         previous_poll_started = poll_started;
         let snapshot = collect_process_snapshot_for_scope(&provider_matcher, &args);
@@ -3141,6 +3192,7 @@ fn main() {
         } else {
             seen_keys.iter().map(observed_socket_key).collect()
         };
+        let close_observed_at = Instant::now();
         for key in stale_keys {
             if let Some(info) = active.remove(&key) {
                 let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
@@ -3160,11 +3212,12 @@ fn main() {
                 let retry_warning = (key.socket_kind == SocketKind::Connection
                     && !socket_continues)
                     .then(|| {
-                        retry_tracker.track_connection(
+                        retry_tracker.track_connection_at(
                             key.remote_ip,
                             key.remote_port,
                             key.proto,
                             key.process,
+                            close_observed_at,
                         )
                     })
                     .flatten();
@@ -5350,25 +5403,17 @@ fn log_format_for_output(json_mode: bool, log_format: LogFormat) -> LogFormat {
 
 /// Check if an alert should be emitted (respecting cooldown).
 fn should_emit_alert(state: &mut AlertState, sig: &AlertSignature, cooldown_ms: u64) -> bool {
-    let now = SystemTime::now();
-
-    // Prevent memory leak from stale keys
-    if state.last_alert.len() > 5000 {
-        let window = Duration::from_millis(cooldown_ms);
-        state
-            .last_alert
-            .retain(|_, ts| now.duration_since(*ts).unwrap_or_default() < window);
-    }
-
-    if let Some(last) = state.last_alert.get(sig) {
-        if let Ok(elapsed) = now.duration_since(*last) {
-            if elapsed.as_millis() < cooldown_ms as u128 {
-                state.suppressed_count += 1;
-                return false;
-            }
+    let now = Instant::now();
+    state.expire(now, Duration::from_millis(cooldown_ms));
+    if cooldown_ms > 0 {
+        if state.cooling.contains(sig) {
+            state.suppressed_count += 1;
+            return false;
         }
+        let signature = Rc::new(sig.clone());
+        state.cooling.insert(Rc::clone(&signature));
+        state.emitted.push_back((now, signature));
     }
-    state.last_alert.insert(sig.clone(), now);
     state.alert_count += 1;
     true
 }
@@ -16443,11 +16488,7 @@ mod tests {
             cooldown_ms: 60_000,
             ..AlertConfig::default()
         };
-        let mut state = AlertState {
-            last_alert: HashMap::new(),
-            alert_count: 0,
-            suppressed_count: 0,
-        };
+        let mut state = AlertState::default();
         let key = ConnKey {
             inode: 0,
             process: ProcessIdentity {
@@ -16544,11 +16585,7 @@ mod tests {
             max_connections: Some(1),
             ..AlertConfig::default()
         };
-        let mut state = AlertState {
-            last_alert: HashMap::new(),
-            alert_count: 0,
-            suppressed_count: 0,
-        };
+        let mut state = AlertState::default();
         let stats = Stats {
             connects: 0,
             listens: 0,
@@ -16640,11 +16677,7 @@ mod tests {
             max_per_provider: Some(2),
             ..AlertConfig::default()
         };
-        let mut state = AlertState {
-            last_alert: HashMap::new(),
-            alert_count: 0,
-            suppressed_count: 0,
-        };
+        let mut state = AlertState::default();
         let style = OutputStyle {
             color: false,
             theme: Theme::Mono,
@@ -16687,11 +16720,7 @@ mod tests {
             cooldown_ms: 1000,
             ..AlertConfig::default()
         };
-        let mut state = AlertState {
-            last_alert: HashMap::new(),
-            alert_count: 0,
-            suppressed_count: 0,
-        };
+        let mut state = AlertState::default();
         let style = OutputStyle {
             color: false,
             theme: Theme::Mono,
@@ -16705,9 +16734,10 @@ mod tests {
             check_threshold_alerts(&config, &mut state, &stats, "run", "ts", true, style, None)
                 .is_empty()
         );
-        for timestamp in state.last_alert.values_mut() {
-            *timestamp = SystemTime::now() - Duration::from_secs(2);
-        }
+        state.expire(
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(config.cooldown_ms),
+        );
         assert_eq!(
             check_threshold_alerts(&config, &mut state, &stats, "run", "ts", true, style, None)
                 .len(),
@@ -16759,11 +16789,7 @@ mod tests {
 
     #[test]
     fn alert_cooldown_prevents_spam() {
-        let mut state = AlertState {
-            last_alert: HashMap::new(),
-            alert_count: 0,
-            suppressed_count: 0,
-        };
+        let mut state = AlertState::default();
 
         let sig = AlertSignature::MaxConnections;
         let cooldown_ms = 10000; // 10 seconds
@@ -18356,6 +18382,64 @@ mod tests {
     }
 
     #[test]
+    fn alert_expiry_discards_idle_signatures_and_zero_cooldown_stores_none() {
+        let mut state = AlertState::default();
+        for address in 0..6000u32 {
+            let sig = AlertSignature::UnknownDomain {
+                remote_ip: IpAddr::V4(Ipv4Addr::from(address)),
+            };
+            assert!(should_emit_alert(&mut state, &sig, 60_000));
+            assert!(!should_emit_alert(&mut state, &sig, 60_000));
+        }
+        assert_eq!((state.cooling.len(), state.emitted.len()), (6000, 6000));
+        state.expire(
+            Instant::now() + Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        assert!(state.cooling.is_empty() && state.emitted.is_empty());
+        for _ in 0..2 {
+            assert!(should_emit_alert(
+                &mut state,
+                &AlertSignature::MaxConnections,
+                0
+            ));
+        }
+        assert!(state.cooling.is_empty() && state.emitted.is_empty());
+        assert_eq!((state.alert_count, state.suppressed_count), (6002, 6000));
+    }
+
+    #[test]
+    fn retry_burst_keeps_one_count_per_sample_and_expires_at_window_boundary() {
+        let mut tracker = RetryTracker::new(3, 1000);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let process = ProcessIdentity {
+            pid: 7,
+            start_time: 1,
+        };
+        let start = Instant::now();
+        let track = |tracker: &mut RetryTracker, now| {
+            tracker.track_connection_at(ip, 443, Proto::Tcp, process, now)
+        };
+        let key = (ip, 443, Proto::Tcp, process);
+        let emitted: Vec<_> = (0..10_000)
+            .filter_map(|_| track(&mut tracker, start).map(|warning| warning.count))
+            .collect();
+        assert_eq!(emitted, [3]);
+        assert_eq!(tracker.recent[&key].polls.len(), 1);
+        assert_eq!(tracker.recent[&key].total, 10_000);
+        let later = start + Duration::from_millis(900);
+        for _ in 0..5 {
+            assert!(track(&mut tracker, later).is_none());
+        }
+        assert_eq!(tracker.recent[&key].polls.len(), 2);
+        // The first batch and its warning expire precisely at 1000 ms; the five
+        // closes seen in the next sample still contribute to the new warning.
+        let warning = track(&mut tracker, start + Duration::from_secs(1)).unwrap();
+        assert_eq!(warning.count, 6);
+        assert_eq!(tracker.recent[&key].polls.len(), 2);
+    }
+
+    #[test]
     fn retry_cooldown_suppresses_repeated_warnings() {
         let mut tracker = RetryTracker::new(2, 40);
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9));
@@ -18421,7 +18505,7 @@ mod tests {
             );
         }
         assert!(
-            tracker.recent.values().all(Vec::is_empty),
+            tracker.recent.is_empty(),
             "expired endpoints must not accumulate timestamps"
         );
         tracker.prune_stale();
