@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# E2E: bounded TCP reassembly with actual held socket observations.
+# Uses offline Ethernet captures and OpenSSL ClientHello bytes. The socket
+# fixture needs permission to bind an unused loopback address on TCP port 443.
+set -euo pipefail
+
+RANO="${RANO:-${E2E_RANO_DEBUG}}"
+if [ ! -x "${RANO}" ]; then
+  e2e_fail "Compiled pcap-enabled rano not found: ${RANO}"
+fi
+
+e2e_section "Split DNS/TLS records retain exact socket attribution"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "TCP stream attribution proof failed; inspect retained captures"
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='pcap-streams-', dir=sys.argv[2]))
+print(f'retained stream fixtures={root}', flush=True)
+holder_source = '''import json,os,socket,sys
+listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+listener.bind(('127.77.0.1',443));listener.listen()
+client=socket.create_connection(listener.getsockname());accepted,_=listener.accept()
+print(json.dumps({'pid':os.getpid(),'local':client.getsockname(),'remote':client.getpeername()}),flush=True)
+sys.stdin.read(1)
+'''
+holder = subprocess.Popen(['python3', '-u', '-c', holder_source, 'claude'],
+                          executable=sys.executable, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+def tls_hello(name):
+    output = ssl.MemoryBIO()
+    session = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), output, server_hostname=name)
+    try:
+        session.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return output.read()
+
+def dns_reply(name, address, ttl=300):
+    encoded = b''.join(bytes([len(label)]) + label.encode('ascii') for label in name.split('.')) + b'\0'
+    message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + encoded
+               + struct.pack('!HH', 1, 1) + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, ttl, 4)
+               + socket.inet_aton(address))
+    return struct.pack('!H', len(message)) + message
+
+def tcp_frame(flow, sequence, payload=b'', flags=0x18):
+    source, source_port, destination, destination_port = flow
+    transport = (struct.pack('!HHIIBBHHH', source_port, destination_port, sequence & 0xffffffff,
+                             0, 0x50, flags, 65535, 0, 0) + payload)
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(transport), 1, 0x4000, 64, 6, 0,
+                     socket.inet_aton(source), socket.inet_aton(destination))
+    return bytes(12) + b'\x08\x00' + ip + transport
+
+def segmented(flow, data, cuts, sequence=4000):
+    packets = [tcp_frame(flow, sequence, flags=0x12 if flow[1] == 53 else 0x02)]
+    start = 0
+    for end in [*cuts, len(data)]:
+        assert start < end <= len(data), 'invalid independent segment fixture'
+        packets.append(tcp_frame(flow, sequence + 1 + start, data[start:end]))
+        start = end
+    return packets
+
+def capture(label, packets, ages=None):
+    path = root / f'{label}.pcap'
+    now = time.time()
+    with path.open('wb') as output:
+        output.write(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        for index, packet in enumerate(packets):
+            timestamp = now - (ages[index] if ages is not None else 0)
+            seconds = int(timestamp)
+            output.write(struct.pack('<IIII', seconds, int((timestamp - seconds) * 1_000_000),
+                                     len(packet), len(packet)))
+            output.write(packet)
+    return path
+
+def observe(label, fixture, expected_name, expected_source, mappings, executable=binary):
+    database = root / f'{label}.sqlite'
+    file_log = root / f'{label}.file.jsonl'
+    args = [executable, '--no-config', '--pcap', '--once', '--no-dns', '--json', '--no-banner',
+            '--no-descendants', '--pid', str(holder.pid), '--sqlite', str(database),
+            '--log-file', str(file_log), '--log-format', 'json']
+    result = subprocess.run(args, env=dict(os.environ, RANO_PCAP_FILE=str(fixture)),
+                            capture_output=True, text=True, timeout=30)
+    (root / f'{label}.stdout.jsonl').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode == 0, f'{label}: exit={result.returncode}, stderr={result.stderr}'
+    stdout = [json.loads(line) for line in result.stdout.splitlines()]
+    logged = [json.loads(line) for line in file_log.read_text().splitlines()]
+    summaries = [row['summary'] for row in stdout if 'summary' in row]
+    assert len(summaries) == 1 and summaries[0]['domain_mode'] == 'pcap', 'pcap-enabled binary required'
+    summary = summaries[0]
+    assert summary['connects'] == summary['active'] == 2 and summary['observation_errors'] == 0, summary
+    assert [row['summary'] for row in logged if 'summary' in row] == summaries, 'file health differs'
+    health = summary['pcap']
+    assert health['offline'] and health['state'] == 'complete' and not health['unhealthy'], health
+    assert health['mappings'] == health['delivered'] == health['drained'] == mappings, health
+    assert health['mapping_lost'] == 0, health
+    for rows in [stdout, logged]:
+        outgoing = [row for row in rows if row.get('event') == 'connect'
+                    and row['local'] == local_endpoint and row['remote'] == remote_endpoint]
+        assert len(outgoing) == 1, f'{label}: exact held client tuple absent'
+        row = outgoing[0]
+        assert row['pid'] == holder.pid and row['proto'] == 'tcp', row
+        assert row['domain'] == expected_name and row.get('domain_source') == expected_source, row
+        if expected_source is not None:
+            evidence = json.loads(row['ownership_json'])['domain_evidence']
+            assert evidence['capture_kind'] == 'offline', evidence
+    with sqlite3.connect(database) as connection:
+        durable = connection.execute(
+            "SELECT domain,domain_source FROM events WHERE event='connect' AND local_port=? AND remote_port=443",
+            (ready['local'][1],),
+        ).fetchall()
+        assert durable == [(expected_name, expected_source)], f'{label}: SQLite attribution differs: {durable}'
+    receipt = {'label': label, 'binary': executable, 'pcap_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(),
+               'expected_domain': expected_name, 'expected_source': expected_source, 'summary': summary}
+    (root / f'{label}.receipt.json').write_text(json.dumps(receipt, indent=2))
+    print(f'PASS {label}: held tuple={local_endpoint}->{remote_endpoint}, domain={expected_name}, mappings={mappings}', flush=True)
+
+try:
+    assert select.select([holder.stdout], [], [], 5)[0], 'loopback443 socket fixture not ready'
+    readiness = holder.stdout.readline()
+    assert readiness, f'cannot bind loopback443 fixture: {holder.stderr.read()}'
+    ready = json.loads(readiness)
+    assert ready['pid'] == holder.pid and ready['remote'] == ['127.77.0.1', 443], ready
+    (root / 'holder-ready.json').write_text(json.dumps(ready))
+    local_endpoint = f"{ready['local'][0]}:{ready['local'][1]}"
+    remote_endpoint = '127.77.0.1:443'
+    flow = (*ready['local'], *ready['remote'])
+    dns_flow = ('192.0.2.53', 53, '127.0.0.1', 53000)
+    hello = tls_hello('split.fixture.test')
+    split_tls = segmented(flow, hello, [2, 5, 37])
+    tls_fixture = capture('split-tls', split_tls)
+    observe('split-tls', tls_fixture, 'split.fixture.test', 'sni', 1)
+    observe('tls-sequence-wrap', capture('tls-sequence-wrap', segmented(flow, hello, [2, 5], 0xfffffffe)),
+            'split.fixture.test', 'sni', 1)
+    observe('tls-retransmission', capture('tls-retransmission', [*split_tls[:2], split_tls[1], *split_tls[2:]]),
+            'split.fixture.test', 'sni', 1)
+    observe('complete-without-syn', capture('complete-without-syn', [tcp_frame(flow, 100, hello)]),
+            'split.fixture.test', 'sni', 1)
+    observe('split-without-syn', capture('split-without-syn', split_tls[1:]), 'unknown', None, 0)
+
+    conflicting = tcp_frame(flow, 4001, b'\x17' + hello[1:2])
+    observe('conflicting-overlap', capture('conflicting-overlap', [*split_tls[:2], conflicting, *split_tls[2:]]),
+            'unknown', None, 0)
+    observe('gap-does-not-restart-parser', capture('gap-does-not-restart-parser',
+            [*split_tls[:2], tcp_frame(flow, 5000, hello)]), 'unknown', None, 0)
+    fresh = tls_hello('new-generation.fixture.test')
+    observe('new-syn-resets-partial', capture('new-syn-resets-partial',
+            [*split_tls[:3], *segmented(flow, fresh, [3, 9], 9000)]), 'new-generation.fixture.test', 'sni', 1)
+
+    reply = dns_reply('dns-split.fixture.test', ready['remote'][0])
+    extra = dns_reply('unrelated.fixture.test', '192.0.2.9')
+    split_dns = segmented(dns_flow, reply + extra, [1, 11, len(reply) + 1])
+    dns_fixture = capture('split-dns', split_dns)
+    observe('split-dns', dns_fixture, 'dns-split.fixture.test', 'dns', 2)
+    expired = segmented(dns_flow, dns_reply('expired.fixture.test', ready['remote'][0], ttl=1), [1])
+    observe('dns-first-byte-ttl', capture('dns-first-byte-ttl', expired, [10, 10, 0]), 'unknown', None, 1)
+    observe('offline-idle-expiry', capture('offline-idle-expiry', expired, [40, 40, 0]), 'unknown', None, 0)
+
+    baseline = os.environ.get('RANO_PCAP_STREAM_BASELINE')
+    if baseline:
+        observe('baseline-split-tls', tls_fixture, 'unknown', None, 0, str(Path(baseline).resolve()))
+        observe('baseline-split-dns', dns_fixture, 'unknown', None, 0, str(Path(baseline).resolve()))
+        print('PASS same-capture compiled baseline misses split DNS/TLS evidence; candidate resolves real held socket', flush=True)
+finally:
+    holder.stdin.close()
+    try:
+        holder.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        holder.kill()
+        holder.wait(timeout=5)
+PY
+
+e2e_info "TCP stream boundaries, provenance, reuse, expiry and durable attribution passed"

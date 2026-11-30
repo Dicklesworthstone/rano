@@ -331,10 +331,20 @@ with `--no-dns`) and ends with a nonzero status while preserving valid socket
 observations. Offline EOF is successful completion; truncated-file read errors
 are failures. Queue delivery/drain counters describe parsed messages, not a
 guarantee that every message contains unexpired hostname evidence.
-DNS-over-TCP capture processes every complete length-prefixed message in a captured
-segment, including coalesced replies. Each response keeps its own hostname and TTL.
-An incomplete trailing message does not discard earlier complete replies, but TCP
-stream reassembly across segments remains unsupported.
+DNS-over-TCP capture processes coalesced replies and can reassemble length prefixes
+and message bodies split across ordered TCP segments after an observed SYN. TLS
+capture can likewise assemble the first visible ClientHello record across TCP
+segments. Each completed DNS message or TLS record retains its first-byte capture
+time, so delayed replay does not refresh old evidence.
+
+Reassembly tracks at most 128 directional flows and reserves at most 4 MiB of
+payload buffers, with a 30-second idle limit in both processing and capture time.
+Individual buffers are bounded by the DNS length field or the 16 KiB TLS record
+limit. Identical retransmissions are accepted; gaps, conflicting overlaps and
+inconsistent connection generations cannot supply assembled hostname evidence.
+Starting capture midstream still permits complete messages in one packet, but
+fragmented messages require a captured SYN. These fixed reassembly limits are
+separate from the DNS/SNI cache controlled by `--pcap-cache-max`.
 Examples:
 
 ```bash
@@ -362,11 +372,12 @@ abandoned under backpressure remains visible in capture loss counters. An
 uninterrupted replay consumes the complete queue through producer disconnection,
 so a completion-state race cannot discard its final mappings.
 
-The pcap E2E script generates current packet fixtures for real held sockets and
-also tests real live capture inside a private Linux network namespace. TLS
-extraction requires a complete visible ClientHello in one captured transport
-payload. Segmented handshakes, encrypted ClientHello inner names and encrypted
-DNS are not reconstructed; an outer SNI name is not proof of an ECH inner name.
+The pcap E2E scripts generate current packet fixtures for real held sockets and
+also test real live capture inside a private Linux network namespace. TLS
+extraction requires the visible ClientHello to fit within one TLS record, which
+may span multiple ordered TCP segments. Out-of-order buffering, handshakes split
+across multiple TLS records, encrypted ClientHello inner names and encrypted DNS
+are not reconstructed; an outer SNI name is not proof of an ECH inner name.
 
 ### `rano update`
 
@@ -1485,6 +1496,17 @@ The pcap test uses the shared harness for current offline packets and live captu
 ```bash
 scripts/e2e/run.sh pcap-attribution scripts/e2e/pcap-attribution.sh
 ```
+
+The stream-specific proof uses offline captures, OpenSSL-generated ClientHello
+bytes and a real held loopback TCP socket. It needs permission to bind the fixture
+at `127.77.0.1:443`, but does not open a live capture device:
+
+```bash
+scripts/e2e/run.sh pcap-streams scripts/e2e/pcap-streams.sh
+```
+
+Set `RANO_PCAP_STREAM_BASELINE` to a pre-reassembly binary to run the same split
+DNS/TLS captures against both versions and check the missing-evidence regression.
 
 Logs:
 - `logs/e2e/pcap-attribution-<timestamp>.log`

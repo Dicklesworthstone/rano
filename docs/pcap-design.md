@@ -24,6 +24,16 @@
 > extensions/names, malformed trailing data and invalid vector framing do not
 > create flow evidence.
 
+> **Bounded TCP reassembly:** Observed SYNs anchor directional sequence state for
+> DNS length-framed messages and the first visible TLS record. Ordered segments
+> and identical retransmissions are accepted; gaps, conflicting overlaps and
+> incompatible SYN/SYN-ACK epochs do not produce assembled names. First-byte
+> capture timestamps survive framing. At most 128 directions and 4 MiB of reserved
+> buffers are retained, with 30-second processing/capture idle limits. DNS frames
+> are limited by their 16-bit wire length; TLS plaintext records by 16 KiB. The
+> complete-packet path remains available when no SYN was observed. Out-of-order
+> buffering and ClientHello assembly across TLS records remain unsupported.
+
 # Pcap Domain Attribution Design
 
 Status: implemented capture contract with historical design sketches for bead rust_agent_network_observer-35w.1.1. Per-flow correlation and capture-health repairs are tracked by reality-check tasks .9/.10; independent verification remains open. Code blocks below illustrate the design and are not substitute source definitions.
@@ -217,7 +227,9 @@ extensions, including identical duplicates. Unknown well-framed extensions may
 appear before or after SNI, and later TLS records in the same TCP segment do not
 invalidate the first complete ClientHello. This validates the extraction
 boundary; it does not authenticate the peer or establish that a TLS handshake
-succeeded. Unknown server-name types and segmented ClientHellos remain unresolved.
+succeeded. Unknown server-name types and ClientHellos spanning multiple TLS records
+remain unresolved. A single record split across ordered TCP segments can be
+assembled when its connection's SYN was observed.
 
 ### Minimal Parsing Approach
 
@@ -258,7 +270,8 @@ Both are stored in the same cache; `IpAddr` enum handles distinction.
 ### TLS SNI
 - **TCP port 443**: Standard HTTPS
 - **TCP other ports**: Not selected; `--pcap-sni-ports` is not implemented
-- Implementation: Complete visible ClientHello transport payload; no stream reassembly
+- Implementation: Complete visible ClientHello within one TLS record; bounded,
+  SYN-anchored reassembly across ordered TCP segments
 
 ## Integration with Main Loop
 
@@ -363,8 +376,10 @@ Live drains are bounded per poll and idle timeouts continue capture. Final
 JSON/pretty/file summaries expose packets, rejected frames, mappings, delivery,
 drain, loss, kernel/interface drop snapshots, state and error. These counters
 describe parser messages; expired evidence can remain unresolved after draining.
-Malformed lengths and unsupported fragments cannot supply DNS/SNI, and TLS
-extraction requires a complete visible ClientHello transport payload.
+Malformed lengths and unsupported IP fragments cannot supply DNS/SNI. TCP
+reassembly never invents missing bytes: sequence gaps, unverifiable overlapping
+extensions and conflicting retransmissions stop that stream until a fresh
+connection epoch. TLS extraction requires one complete visible ClientHello record.
 
 ## Performance Considerations
 
