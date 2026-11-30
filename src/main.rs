@@ -2636,7 +2636,10 @@ fn main() {
         }
 
         if let (Some(handle), Some(cache)) = (pcap_handle.as_ref(), domain_cache.as_mut()) {
-            handle.drain_into(cache);
+            handle.drain_into(cache, || RUNNING.load(Ordering::SeqCst));
+        }
+        if !RUNNING.load(Ordering::SeqCst) {
+            break;
         }
         if let Some(handle) = &pcap_handle {
             let health = handle.health();
@@ -13459,11 +13462,17 @@ mod tests {
             }
         }
         fs::write(&path, [0xff, b'\n']).unwrap();
-        assert!(read_net_file(path_str, Proto::Tcp, true)
-            .unwrap_err()
-            .contains("cannot read"));
+        assert!(
+            read_net_file(path_str, Proto::Tcp, true)
+                .unwrap_err()
+                .contains("cannot read")
+        );
         fs::write(&path, "sl local_address inode\n").unwrap();
-        assert!(read_net_file(path_str, Proto::Tcp, true).unwrap().is_empty());
+        assert!(
+            read_net_file(path_str, Proto::Tcp, true)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -13491,9 +13500,11 @@ mod tests {
         fs::write(&path, "").unwrap();
         assert!(read_net_file(path_str, Proto::Tcp, false).is_err());
         fs::write(&path, "sl local_address inode\nbroken socket row\n").unwrap();
-        assert!(read_net_file(path_str, Proto::Tcp, false)
-            .unwrap_err()
-            .contains("line 2"));
+        assert!(
+            read_net_file(path_str, Proto::Tcp, false)
+                .unwrap_err()
+                .contains("line 2")
+        );
     }
 
     #[test]
@@ -17372,9 +17383,7 @@ mod tests {
         );
         assert!(find_root_pids(&[], &excluded, &[observer], &snapshot).is_empty());
         for no_descendants in [false, true] {
-            assert!(
-                monitored_roots(&[observer], no_descendants, &snapshot, &excluded).is_empty()
-            );
+            assert!(monitored_roots(&[observer], no_descendants, &snapshot, &excluded).is_empty());
         }
     }
 
@@ -17406,10 +17415,15 @@ mod tests {
             HashMap::from([(parent, snapshot.stat[&parent].identity)])
         );
         assert_eq!(
-            monitored_roots(&[parent], false, &snapshot, &HashSet::from([sibling, sibling_child]))
-                .keys()
-                .copied()
-                .collect::<HashSet<_>>(),
+            monitored_roots(
+                &[parent],
+                false,
+                &snapshot,
+                &HashSet::from([sibling, sibling_child])
+            )
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>(),
             HashSet::from([parent, observer_child])
         );
     }

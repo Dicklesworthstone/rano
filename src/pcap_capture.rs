@@ -540,21 +540,35 @@ pub struct PcapHandle {
 
 impl PcapHandle {
     #[cfg(feature = "pcap")]
-    pub fn drain_into(&self, cache: &mut DomainCache) -> usize {
+    pub fn drain_into(
+        &self,
+        cache: &mut DomainCache,
+        mut keep_running: impl FnMut() -> bool,
+    ) -> usize {
         let mut count = 0;
         loop {
+            if !keep_running() {
+                self.stop_capture();
+                break;
+            }
             let message = if self.counters.offline {
                 // Complete a finite regular-file replay through bounded
                 // backpressure, including --once, without losing its tail.
+                // Cancellation is checked between messages and idle waits.
                 match self.receiver.recv_timeout(Duration::from_millis(50)) {
                     Ok(message) => Some(message),
-                    Err(RecvTimeoutError::Disconnected) => None,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if self.counters.state.load(Ordering::Acquire) != 0 {
-                            break;
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if self.counters.state.load(Ordering::Acquire) == 0 {
+                            self.counters.fail(
+                                "pcap producer disconnected without a terminal state".to_string(),
+                            );
                         }
-                        continue;
+                        None
                     }
+                    // The producer can enqueue its tail and publish completion
+                    // after this receive times out. Only a disconnected channel
+                    // proves all delivered mappings have been drained.
+                    Err(RecvTimeoutError::Timeout) => continue,
                 }
             } else {
                 if count >= CHANNEL_CAPACITY {
@@ -586,7 +600,11 @@ impl PcapHandle {
     }
 
     #[cfg(not(feature = "pcap"))]
-    pub fn drain_into(&self, _cache: &mut DomainCache) -> usize {
+    pub fn drain_into(
+        &self,
+        _cache: &mut DomainCache,
+        _keep_running: impl FnMut() -> bool,
+    ) -> usize {
         0
     }
 
@@ -618,7 +636,9 @@ impl PcapHandle {
             }
         }
         if let Some(cache) = cache {
-            self.drain_into(cache);
+            // The producer has stopped; account for everything it delivered
+            // even when the monitor's continuation predicate cancelled replay.
+            self.drain_into(cache, || true);
         } else {
             while self.receiver.try_recv().is_ok() {
                 self.counters.mapping_lost.fetch_add(1, Ordering::Relaxed);
@@ -1600,6 +1620,232 @@ mod tests {
             (3, 3, 0)
         );
         assert!(!health.unhealthy());
+    }
+
+    #[test]
+    #[cfg(feature = "pcap")]
+    fn offline_replay_checks_cancellation_while_idle() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(CaptureCounters {
+            offline: true,
+            ..CaptureCounters::default()
+        });
+        let worker_stop = stop.clone();
+        let worker_counters = counters.clone();
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !worker_stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            worker_counters.state.store(2, Ordering::Release);
+            drop(sender);
+        });
+        let handle = PcapHandle {
+            receiver,
+            stop,
+            counters,
+            handle: Some(worker),
+        };
+        let mut cache = DomainCache::with_max_entries(100);
+        let started = std::time::Instant::now();
+        let mut checks = 0;
+        let drained = handle.drain_into(&mut cache, || {
+            checks += 1;
+            checks == 1
+        });
+        let stop_requested = handle.stop.load(Ordering::Acquire);
+        let health = handle.shutdown(Some(&mut cache));
+        assert_eq!(drained, 0);
+        assert_eq!(
+            checks, 2,
+            "an idle receive must return to the continuation predicate"
+        );
+        assert!(stop_requested);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(health.state, "stopped");
+        assert_eq!(health.drained, 0);
+        assert!(!health.unhealthy());
+    }
+
+    #[test]
+    #[cfg(feature = "pcap")]
+    fn cancelled_offline_replay_stops_backpressure_and_shutdown_accounts_for_queue() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(CaptureCounters {
+            offline: true,
+            ..CaptureCounters::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_counters = counters.clone();
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || {
+            for hostname in ["queued.test", "blocked.test"] {
+                send_mapping(
+                    PcapMsg::DnsMapping {
+                        ip: "127.0.0.1".parse().unwrap(),
+                        hostname: hostname.to_string(),
+                        captured_at: SystemTime::now(),
+                        ttl_seconds: 300,
+                        offline: true,
+                    },
+                    &sender,
+                    &worker_stop,
+                    &worker_counters,
+                );
+                if hostname == "queued.test" {
+                    ready_sender.send(()).unwrap();
+                }
+            }
+            worker_counters.state.store(2, Ordering::Release);
+        });
+        let handle = PcapHandle {
+            receiver,
+            stop,
+            counters,
+            handle: Some(worker),
+        };
+        ready_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut cache = DomainCache::with_max_entries(100);
+        let started = std::time::Instant::now();
+        assert_eq!(handle.drain_into(&mut cache, || false), 0);
+        let health = handle.shutdown(Some(&mut cache));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(health.state, "stopped");
+        assert!(health.error.is_none());
+        assert_eq!(
+            (
+                health.mappings,
+                health.delivered,
+                health.drained,
+                health.mapping_lost
+            ),
+            (2, 1, 1, 1),
+            "the cancelled mapping is lost, but the already delivered mapping must be drained"
+        );
+        let evidence = cache.lookup_dns("127.0.0.1".parse().unwrap());
+        assert_eq!(evidence.hostname.as_deref(), Some("queued.test"));
+    }
+
+    #[test]
+    #[cfg(feature = "pcap")]
+    fn offline_replay_drains_past_the_live_budget_before_completion() {
+        let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let counters = Arc::new(CaptureCounters {
+            offline: true,
+            ..CaptureCounters::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_counters = counters.clone();
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || {
+            for index in 1..=1003u32 {
+                send_mapping(
+                    PcapMsg::DnsMapping {
+                        ip: IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + index)),
+                        hostname: format!("{index}.test"),
+                        captured_at: SystemTime::now(),
+                        ttl_seconds: 300,
+                        offline: true,
+                    },
+                    &sender,
+                    &worker_stop,
+                    &worker_counters,
+                );
+            }
+            worker_counters.state.store(1, Ordering::Release);
+        });
+        let handle = PcapHandle {
+            receiver,
+            stop,
+            counters,
+            handle: Some(worker),
+        };
+        let mut cache = DomainCache::with_max_entries(1100);
+        let drained = handle.drain_into(&mut cache, || true);
+        let evidence = cache.lookup_dns("10.0.3.235".parse().unwrap());
+        let health = handle.shutdown(Some(&mut cache));
+        assert_eq!(drained, 1003);
+        assert_eq!(evidence.hostname.as_deref(), Some("1003.test"));
+        assert_eq!(health.state, "complete");
+        assert_eq!(
+            (
+                health.mappings,
+                health.delivered,
+                health.drained,
+                health.mapping_lost
+            ),
+            (1003, 1003, 1003, 0)
+        );
+        assert!(!health.unhealthy());
+    }
+
+    #[test]
+    #[cfg(feature = "pcap")]
+    fn offline_terminal_status_is_not_channel_eof() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (release_sender, release_receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(CaptureCounters {
+            offline: true,
+            state: AtomicU8::new(1),
+            ..CaptureCounters::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_counters = counters.clone();
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || {
+            // Exercise the consumer boundary independently of producer ordering:
+            // a terminal health snapshot is not proof that the channel is empty.
+            // Release the tail only after the consumer completes an idle wait.
+            if release_receiver
+                .recv_timeout(Duration::from_secs(5))
+                .is_err()
+            {
+                worker_counters.fail("test tail was never released".to_string());
+                return;
+            }
+            send_mapping(
+                PcapMsg::DnsMapping {
+                    ip: "127.0.0.1".parse().unwrap(),
+                    hostname: "tail.test".to_string(),
+                    captured_at: SystemTime::now(),
+                    ttl_seconds: 300,
+                    offline: true,
+                },
+                &sender,
+                &worker_stop,
+                &worker_counters,
+            );
+        });
+        let handle = PcapHandle {
+            receiver,
+            stop,
+            counters,
+            handle: Some(worker),
+        };
+        let mut cache = DomainCache::with_max_entries(100);
+        let mut checks = 0;
+        let drained = handle.drain_into(&mut cache, || {
+            checks += 1;
+            if checks == 2 {
+                let _ = release_sender.try_send(());
+            }
+            true
+        });
+        // A regression can return before the second continuation check. Release
+        // the worker before joining so the negative case cannot strand it.
+        let _ = release_sender.try_send(());
+        let evidence = cache.lookup_dns("127.0.0.1".parse().unwrap());
+        let health = handle.shutdown(Some(&mut cache));
+        assert!(checks >= 2, "the channel must survive an idle receive");
+        assert_eq!(drained, 1);
+        assert_eq!(evidence.hostname.as_deref(), Some("tail.test"));
+        assert_eq!(health.state, "complete");
+        assert_eq!(
+            (health.delivered, health.drained, health.mapping_lost),
+            (1, 1, 0)
+        );
     }
 
     #[test]

@@ -356,6 +356,12 @@ RANO_PCAP_FILE=tests/fixtures/pcap/dns-fixture.pcap \
   rano --pcap --once --json --no-banner
 ```
 
+Ctrl-C interrupts replay between mappings and during idle queue waits. Shutdown
+stops the capture worker and drains the mappings it already delivered; any mapping
+abandoned under backpressure remains visible in capture loss counters. An
+uninterrupted replay consumes the complete queue through producer disconnection,
+so a completion-state race cannot discard its final mappings.
+
 The pcap E2E script generates current packet fixtures for real held sockets and
 also tests real live capture inside a private Linux network namespace. TLS
 extraction requires a complete visible ClientHello in one captured transport

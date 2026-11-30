@@ -353,7 +353,13 @@ offline regular file needs neither root nor a live capture interface.
 
 Regular-file replay streams through bounded backpressure before the first socket
 poll, including `--once`; fixtures larger than the 1000-message queue retain their
-tail. Live drains are bounded per poll and idle timeouts continue capture. Final
+tail. The drain checks the monitor's continuation predicate between mappings and
+after each bounded idle wait; cancellation stops the worker, then shutdown joins
+it and drains everything already delivered. A mapping abandoned while the queue
+is full is counted as loss. Successful replay ends on channel disconnection,
+which proves the tail was consumed; a separately observed terminal state cannot
+serve as EOF because the producer may enqueue its tail after a receive timeout.
+Live drains are bounded per poll and idle timeouts continue capture. Final
 JSON/pretty/file summaries expose packets, rejected frames, mappings, delivery,
 drain, loss, kernel/interface drop snapshots, state and error. These counters
 describe parser messages; expired evidence can remain unresolved after draining.
