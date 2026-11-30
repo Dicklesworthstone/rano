@@ -11185,16 +11185,6 @@ fn get_status_data(conn: &Connection) -> Result<StatusData, String> {
         None => return Ok(data), // No events yet
     };
 
-    // Get total connections for this session (count of connect events)
-    let total: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE run_id = ? AND event = 'connect'",
-            [&run_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| format!("Failed to query historical status total: {}", error))?;
-    data.total = total;
-
     let (active, state) = current_session_activity(conn, &run_id)?;
     data.active = active;
     data.state = Some(state);
@@ -11213,10 +11203,11 @@ fn get_status_data(conn: &Connection) -> Result<StatusData, String> {
     for row in rows {
         let (provider, count) =
             row.map_err(|error| format!("Failed to read provider status: {}", error))?;
+        data.total += count;
         match provider.to_lowercase().as_str() {
-            "anthropic" => data.anthropic = count,
-            "openai" => data.openai = count,
-            "google" => data.google = count,
+            "anthropic" => data.anthropic += count,
+            "openai" => data.openai += count,
+            "google" => data.google += count,
             _ => {}
         }
     }
@@ -13142,6 +13133,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
         "
         CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
         CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
+        CREATE INDEX IF NOT EXISTS idx_events_status_connects ON events(run_id, provider) WHERE event='connect';
         CREATE INDEX IF NOT EXISTS idx_events_observation_id ON events(run_id, observation_id, event);
         CREATE INDEX IF NOT EXISTS idx_events_provider ON events(provider);
         CREATE INDEX IF NOT EXISTS idx_events_remote_ip ON events(remote_ip);
@@ -15423,6 +15415,29 @@ mod tests {
             find_latest_session(&conn).unwrap().as_deref(),
             Some("empty")
         );
+    }
+
+    #[test]
+    fn status_counts_mixed_case_providers_and_unknowns_in_one_session() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        for (provider, event) in [
+            ("OpenAI", "connect"),
+            ("openai", "connect"),
+            ("anthropic", "connect"),
+            ("custom", "connect"),
+            ("unknown", "connect"),
+            ("openai", "close"),
+        ] {
+            conn.execute(
+                "INSERT INTO events(ts,run_id,event,provider) VALUES(?1,?2,?3,?4)",
+                params![ctx.start_ts, ctx.run_id, event, provider],
+            )
+            .unwrap();
+        }
+        let data = get_status_data(&conn).unwrap();
+        assert_eq!((data.total, data.openai, data.anthropic, data.google), (5, 2, 1, 0));
     }
 
     #[test]
