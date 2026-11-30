@@ -36,9 +36,13 @@ sys.stdin.read(1);c.close();a.close();s.close();sys.stdin.read(1)
 fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'ghp_FAKE0123456789abcdefghijklmnop',
         'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.FAKE0123456789abcd',
-        'sk-ant-api03-FAKE0123456789abcdef']
+        'sk-ant-api03-FAKE0123456789abcdef',
+        'quiet apricot', 'small plum', 'mild pear', 'pale fig']
 holder_argv = [sys.executable, '-u', '-c', holder_code, 'claude', '--password', fake[0],
-               f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words']
+               f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
+               '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
+               f'-HX-API-Key: {fake[7]}', f'--proxy-header=Proxy-Authorization: Basic {fake[8]}',
+               '--header=Accept: text/plain']
 
 def read_records(path):
     # The last record may still be being written by the monitor.
@@ -116,6 +120,8 @@ for mode in ['secrets', 'off', 'all', 'audit']:
                 assert not any(secret in value for secret in fake), 'credential leaked (value withheld)'
                 assert 'MULTIWORD' not in value and 'CREDENTIAL' not in value, 'partial-value leak'
             assert all('--model two words' in value for value in durable), 'benign argument changed'
+            assert all('--header=Accept: text/plain' in value for value in durable), 'benign header changed'
+            assert all('Authorization: <redacted>' in value for value in durable), 'header mask missing'
             assert all('<redacted>' in value for value in durable), 'mask missing'
         if mode != 'audit':
             assert any(fake[0] in row.get('cmdline', '') for row in live), 'live display policy changed'

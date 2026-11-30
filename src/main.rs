@@ -1666,7 +1666,35 @@ fn high_entropy_token(token: &str) -> bool {
     has_digit && has_alpha && mixed_case
 }
 
+/// Return the option and field name up to the colon, keeping the complete
+/// credential value (including spaces, equals signs and newlines) out of it.
+fn credential_header_prefix(token: &str) -> Option<&str> {
+    let (prefix, _) = token.split_once(':')?;
+    let field = prefix.trim_start();
+    let field = field
+        .strip_prefix("--proxy-header=")
+        .or_else(|| field.strip_prefix("--header="))
+        .or_else(|| field.strip_prefix("-H"))
+        .unwrap_or(field)
+        .trim()
+        .trim_start_matches(['\'', '"']);
+    [
+        "Authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "Set-Cookie",
+        "X-API-Key",
+        "API-Key",
+    ]
+    .iter()
+    .any(|name| field.eq_ignore_ascii_case(name))
+    .then_some(prefix)
+}
+
 fn mask_token(token: &str) -> String {
+    if let Some(prefix) = credential_header_prefix(token) {
+        return format!("{prefix}: {REDACTED_PLACEHOLDER}");
+    }
     // KEY=value assignment style
     if let Some(eq) = token.find('=') {
         let name = &token[..eq];
@@ -9575,10 +9603,15 @@ struct ExportFilter {
 }
 
 fn redact_config_text(value: &str) -> String {
-    if value.split_whitespace().any(|part| {
-        part.starts_with('-')
-            && looks_like_secret_key(part.trim_start_matches('-').split('=').next().unwrap_or(""))
-    }) {
+    // Free text has no argv boundaries. Once a header is found, its value
+    // may consume the rest of the string, including whitespace and newlines.
+    if credential_header_prefix(value).is_some()
+        || value.split_whitespace().any(|part| {
+            credential_header_prefix(part).is_some()
+                || (part.starts_with('-')
+                    && looks_like_secret_key(part.trim_start_matches('-').split('=').next().unwrap_or("")))
+        })
+    {
         return REDACTED_PLACEHOLDER.to_string();
     }
     let mut result = String::new();
@@ -20144,6 +20177,31 @@ mod tests {
             redact_argv(&["--password"], RedactMode::Secrets),
             "--password"
         );
+    }
+
+    #[test]
+    fn credential_headers_redact_the_entire_value_and_preserve_benign_fields() {
+        let argv = [
+            "curl", "-H", "AUTHORIZATION: Bearer quiet\nblue", "--header",
+            "Cookie: uid=plain; sid=secret", "-HProxy-Authorization: Basic short",
+            "--header=Set-Cookie: session=low; Path=/", "--proxy-header=x-api-key: tiny",
+            "Api-Key: abc", "-H", "Accept: text/plain", "--header=X-Request-Id: hello",
+        ];
+        assert_eq!(
+            redact_argv(&argv, RedactMode::Secrets),
+            "curl -H AUTHORIZATION: <redacted> --header Cookie: <redacted> -HProxy-Authorization: <redacted> --header=Set-Cookie: <redacted> --proxy-header=x-api-key: <redacted> Api-Key: <redacted> -H Accept: text/plain --header=X-Request-Id: hello"
+        );
+        assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+        for value in [
+            "aUtHoRiZaTiOn: Bearer quiet blue",
+            "curl --header='Cookie: session=low; Path=/'",
+            "curl -H \"Authorization: Basic short\"",
+        ] {
+            assert_eq!(redact_config_text(value), REDACTED_PLACEHOLDER);
+        }
+        for value in ["Accept: text/plain", "/tmp/Authorization: archive", "CookieJar: plain"] {
+            assert_eq!(redact_config_text(value), value);
+        }
     }
 
     #[test]

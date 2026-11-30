@@ -688,8 +688,13 @@ Masking preserves `/proc` argument boundaries, including empty arguments and val
 | Mode | Behavior |
 |------|----------|
 | `off` *(default)* | Store cmdlines verbatim |
-| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, `--api-key <value>` / `--token=value` style flags, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
+| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, `--api-key <value>` / `--token=value` style flags, credential-bearing HTTP headers, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
 | `all` | Replace the whole cmdline with `<redacted:N args>` |
+
+For HTTP headers, `secrets` recognizes `Authorization`, `Proxy-Authorization`,
+`Cookie`, `Set-Cookie`, `X-API-Key`, and `API-Key` case-insensitively. It masks
+the complete field value in a header argument, including attached forms such as
+`-HAuthorization: …` and `--proxy-header=Proxy-Authorization: …`.
 
 ```bash
 # Audit preset enables this by default; equivalently:
@@ -1076,7 +1081,7 @@ explicitly requested presets still load. Missing explicit or environment-selecte
 sources are errors.
 
 Inspection omits raw source contents and masks recognized credential flags,
-assignments and token shapes even when monitoring uses `redact_cmdline=off`.
+assignments, credential-bearing headers and token shapes even when monitoring uses `redact_cmdline=off`.
 Original values still drive matching. Arbitrary credentials embedded in unrecognized
 free text or filenames remain outside this heuristic policy.
 
