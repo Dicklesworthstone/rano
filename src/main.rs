@@ -2391,26 +2391,49 @@ fn check_monitor_backend(
     };
     for table in tables {
         let path = proc_root.join("net").join(table);
-        let file = fs::File::open(&path)
-            .map_err(|error| unavailable(&path, format!("{:?}: {error}", error.kind())))?;
-        let header = BufReader::new(file)
-            .lines()
-            .next()
-            .transpose()
-            .map_err(|error| unavailable(&path, format!("{:?}: {error}", error.kind())))?;
-        if header.as_ref().is_none_or(|header| {
-            !header
-                .split_ascii_whitespace()
-                .any(|word| word == "local_address")
-                || !header.split_ascii_whitespace().any(|word| word == "inode")
-        }) {
-            return Err(unavailable(
-                &path,
-                "invalid Linux socket-table header".to_string(),
-            ));
-        }
+        open_socket_table(&path, table.ends_with('6'))
+            .map_err(|error| unavailable(&path, error))?;
     }
     Ok(())
+}
+
+/// IPv6 tables do not exist when the kernel has no IPv6 support loaded. Only
+/// their absence is optional: unreadable or malformed tables remain failures,
+/// because missing evidence must never manufacture socket closes.
+fn open_socket_table(
+    path: &Path,
+    optional_ipv6: bool,
+) -> Result<Option<BufReader<fs::File>>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if optional_ipv6 && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot observe {}: {:?}: {}",
+                path.display(),
+                error.kind(),
+                error
+            ));
+        }
+    };
+    let mut reader = BufReader::new(file);
+    let mut header = String::new();
+    reader
+        .read_line(&mut header)
+        .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
+    if !header
+        .split_ascii_whitespace()
+        .any(|word| word == "local_address")
+        || !header.split_ascii_whitespace().any(|word| word == "inode")
+    {
+        return Err(format!(
+            "invalid Linux socket-table header in {}",
+            path.display()
+        ));
+    }
+    Ok(Some(reader))
 }
 
 fn main() {
@@ -8398,17 +8421,14 @@ fn gather_net_entries(include_udp: bool) -> Result<Vec<(Proto, NetEntry)>, Strin
 #[cfg(not(target_os = "macos"))]
 fn read_net_file(path: &str, proto: Proto, ipv6: bool) -> Result<Vec<(Proto, NetEntry)>, String> {
     let mut result = Vec::new();
-    let file =
-        fs::File::open(path).map_err(|error| format!("cannot observe {}: {}", path, error))?;
-    let reader = BufReader::new(file);
+    let Some(reader) = open_socket_table(Path::new(path), ipv6)? else {
+        return Ok(result);
+    };
 
     for (idx, line_result) in reader.lines().enumerate() {
-        if idx == 0 {
-            continue;
-        }
         let line = line_result.map_err(|error| format!("cannot read {}: {}", path, error))?;
         let entry = parse_net_entry(&line, ipv6)
-            .ok_or_else(|| format!("malformed socket row in {} at line {}", path, idx + 1))?;
+            .ok_or_else(|| format!("malformed socket row in {} at line {}", path, idx + 2))?;
         result.push((proto, entry));
     }
     Ok(result)
@@ -13393,13 +13413,81 @@ mod tests {
         let error = check_monitor_backend("linux", &root, false).unwrap_err();
         assert!(error.contains("invalid Linux socket-table header"));
         fs::write(root.join("net/tcp"), "sl local_address inode\n").unwrap();
+        // IPv4-only kernels have no tcp6/udp6 tables. Their absence must not
+        // prevent observing the supported IPv4 protocols.
+        check_monitor_backend("linux", &root, false).unwrap();
+        fs::write(root.join("net/tcp6"), "invalid IPv6 header\n").unwrap();
+        let error = check_monitor_backend("linux", &root, false).unwrap_err();
+        assert!(error.contains("net/tcp6") && error.contains("invalid Linux socket-table header"));
         fs::write(root.join("net/tcp6"), "sl local_address inode\n").unwrap();
         check_monitor_backend("linux", &root, false).unwrap();
         let error = check_monitor_backend("linux", &root, true).unwrap_err();
         assert!(error.contains("net/udp") && error.contains("NotFound"));
         fs::write(root.join("net/udp"), "sl local_address inode\n").unwrap();
+        check_monitor_backend("linux", &root, true).unwrap();
         fs::write(root.join("net/udp6"), "sl local_address inode\n").unwrap();
         check_monitor_backend("linux", &root, true).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn socket_table_reads_tolerate_only_absent_ipv6_tables() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let path = root.join("socket-table");
+        let path_str = path.to_str().unwrap();
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert!(read_net_file(path_str, proto, true).unwrap().is_empty());
+            let error = read_net_file(path_str, proto, false).unwrap_err();
+            assert!(error.contains("NotFound"));
+        }
+        // An existing but unreadable/malformed optional table is not evidence
+        // that all earlier IPv6 sockets have closed.
+        let directory = root.join("directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(read_net_file(directory.to_str().unwrap(), Proto::Tcp, true).is_err());
+        for content in ["", "not a socket table\n", "sl local_address\n"] {
+            fs::write(&path, content).unwrap();
+            for ipv6 in [false, true] {
+                let error = read_net_file(path_str, Proto::Tcp, ipv6).unwrap_err();
+                assert!(error.contains("invalid Linux socket-table header"));
+            }
+        }
+        fs::write(&path, [0xff, b'\n']).unwrap();
+        assert!(read_net_file(path_str, Proto::Tcp, true)
+            .unwrap_err()
+            .contains("cannot read"));
+        fs::write(&path, "sl local_address inode\n").unwrap();
+        assert!(read_net_file(path_str, Proto::Tcp, true).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn socket_table_reads_validate_every_poll_and_preserve_first_socket() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let path = root.join("tcp");
+        let path_str = path.to_str().unwrap();
+        fs::write(
+            &path,
+            "sl local_address inode\n0: 0100007F:3039 0200007F:01BB 01 0:0 0:0 0 1000 0 42\n",
+        )
+        .unwrap();
+        let entries = read_net_file(path_str, Proto::Tcp, false).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (proto, entry) = &entries[0];
+        assert_eq!(*proto, Proto::Tcp);
+        assert_eq!(entry.local_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(entry.local_port, 12345);
+        assert_eq!(entry.remote_ip, "127.0.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(entry.remote_port, 443);
+        assert_eq!(entry.inode, 42);
+        // Startup validation is insufficient: a later empty/truncated read
+        // must remain an observation failure instead of a successful empty poll.
+        fs::write(&path, "").unwrap();
+        assert!(read_net_file(path_str, Proto::Tcp, false).is_err());
+        fs::write(&path, "sl local_address inode\nbroken socket row\n").unwrap();
+        assert!(read_net_file(path_str, Proto::Tcp, false)
+            .unwrap_err()
+            .contains("line 2"));
     }
 
     #[test]

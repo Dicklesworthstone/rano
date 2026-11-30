@@ -133,7 +133,7 @@ Native monitoring has two backends with the same events and output:
 
 The monitor checks its backend before starting capture or creating SQLite/file output, and refuses with an actionable error (`backend_unavailable` in JSON diagnostics) if the check fails:
 
-- **Linux:** readable self process identity, descriptors, network namespace and the selected TCP/UDP tables.
+- **Linux:** readable self process identity, descriptors, network namespace and the selected TCP/UDP tables. IPv4-only kernels may omit `tcp6`/`udp6`; missing IPv4 tables, unreadable tables and invalid headers still fail explicitly. Socket-table headers are checked on every poll so a failed read cannot masquerade as all sockets closing.
 - **macOS:** its own process record, plus a loopback UDP probe socket (connected, never sent on) that must decode with the expected addresses, ports and protocol. A future kernel with a different socket record layout therefore fails closed instead of reporting zero sockets.
 
 Target-specific visibility failures during monitoring remain explicit observation errors and may coexist with valid observations of other targets. On macOS, an unprivileged observer cannot list the descriptors of other users' processes (root daemons, for example). Each such target is reported as an observation error, like an unreadable `/proc/<pid>/fd` on Linux.
