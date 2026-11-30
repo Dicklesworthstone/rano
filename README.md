@@ -331,6 +331,10 @@ with `--no-dns`) and ends with a nonzero status while preserving valid socket
 observations. Offline EOF is successful completion; truncated-file read errors
 are failures. Queue delivery/drain counters describe parsed messages, not a
 guarantee that every message contains unexpired hostname evidence.
+DNS-over-TCP capture processes every complete length-prefixed message in a captured
+segment, including coalesced replies. Each response keeps its own hostname and TTL.
+An incomplete trailing message does not discard earlier complete replies, but TCP
+stream reassembly across segments remains unsupported.
 Examples:
 
 ```bash

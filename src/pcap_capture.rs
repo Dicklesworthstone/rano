@@ -888,66 +888,43 @@ fn handle_transport_packet(
     stop: &AtomicBool,
     counters: &CaptureCounters,
 ) {
-    match packet.proto {
-        TransportProto::Udp => {
-            if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
-                if let Some(response) = parse_dns_packet(packet.payload, false) {
-                    for (ip, ttl_seconds) in response.answers {
-                        send_mapping(
-                            PcapMsg::DnsMapping {
-                                ip,
-                                hostname: response.hostname.clone(),
-                                captured_at,
-                                ttl_seconds,
-                                offline: counters.offline,
-                            },
-                            sender,
-                            stop,
-                            counters,
-                        );
-                    }
-                }
+    let tcp = matches!(packet.proto, TransportProto::Tcp);
+    if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
+        for response in parse_dns_responses(packet.payload, tcp) {
+            for (ip, ttl_seconds) in response.answers {
+                send_mapping(
+                    PcapMsg::DnsMapping {
+                        ip,
+                        hostname: response.hostname.clone(),
+                        captured_at,
+                        ttl_seconds,
+                        offline: counters.offline,
+                    },
+                    sender,
+                    stop,
+                    counters,
+                );
             }
         }
-        TransportProto::Tcp => {
-            if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
-                if let Some(response) = parse_dns_packet(packet.payload, true) {
-                    for (ip, ttl_seconds) in response.answers {
-                        send_mapping(
-                            PcapMsg::DnsMapping {
-                                ip,
-                                hostname: response.hostname.clone(),
-                                captured_at,
-                                ttl_seconds,
-                                offline: counters.offline,
-                            },
-                            sender,
-                            stop,
-                            counters,
-                        );
-                    }
-                }
-            }
-            if packet.dst_port == TLS_SNI_PORT {
-                if let Some(hostname) = parse_tls_sni(packet.payload) {
-                    send_mapping(
-                        PcapMsg::SniMapping {
-                            flow: FlowKey {
-                                local_ip: packet.src_ip,
-                                local_port: packet.src_port,
-                                remote_ip: packet.dst_ip,
-                                remote_port: packet.dst_port,
-                            },
-                            hostname,
-                            captured_at,
-                            offline: counters.offline,
-                        },
-                        sender,
-                        stop,
-                        counters,
-                    );
-                }
-            }
+    }
+    if tcp && packet.dst_port == TLS_SNI_PORT {
+        if let Some(hostname) = parse_tls_sni(packet.payload) {
+            send_mapping(
+                PcapMsg::SniMapping {
+                    flow: FlowKey {
+                        local_ip: packet.src_ip,
+                        local_port: packet.src_port,
+                        remote_ip: packet.dst_ip,
+                        remote_port: packet.dst_port,
+                    },
+                    hostname,
+                    captured_at,
+                    offline: counters.offline,
+                },
+                sender,
+                stop,
+                counters,
+            );
         }
     }
 }
@@ -1168,21 +1145,39 @@ fn parse_tcp_segment(
 }
 
 #[cfg(feature = "pcap")]
-fn parse_dns_packet(payload: &[u8], tcp: bool) -> Option<DnsResponse> {
-    let data = if tcp {
-        if payload.len() < 2 {
-            return None;
+fn parse_dns_responses(mut payload: &[u8], tcp: bool) -> impl Iterator<Item = DnsResponse> + '_ {
+    std::iter::from_fn(move || {
+        while !payload.is_empty() {
+            let data = if tcp {
+                if payload.len() < 2 {
+                    payload = &[];
+                    return None;
+                }
+                let len = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+                if payload.len() < 2 + len {
+                    // Keep earlier complete responses, but never search for a
+                    // new frame inside an incomplete message. TCP stream
+                    // reassembly across captured segments remains unsupported.
+                    payload = &[];
+                    return None;
+                }
+                let data = &payload[2..2 + len];
+                payload = &payload[2 + len..];
+                data
+            } else {
+                let data = payload;
+                payload = &[];
+                data
+            };
+            // A TCP segment can contain several length-prefixed messages.
+            // Skip a complete invalid/non-response message without losing the
+            // independently framed responses that follow it.
+            if let Some(response) = parse_dns_response(data) {
+                return Some(response);
+            }
         }
-        let len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        if payload.len() < 2 + len {
-            return None;
-        }
-        &payload[2..2 + len]
-    } else {
-        payload
-    };
-
-    parse_dns_response(data)
+        None
+    })
 }
 
 #[cfg(feature = "pcap")]
@@ -2785,6 +2780,157 @@ mod tests {
     // ============================================================
     // Integration tests for the full pipeline
     // ============================================================
+
+    #[cfg(feature = "pcap")]
+    fn frame_tcp_dns(messages: &[&[u8]]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for message in messages {
+            payload.extend_from_slice(&u16::try_from(message.len()).unwrap().to_be_bytes());
+            payload.extend_from_slice(message);
+        }
+        payload
+    }
+
+    #[cfg(feature = "pcap")]
+    fn capture_tcp_dns_messages(payload: &[u8]) -> (Vec<PcapMsg>, CaptureHealth) {
+        let mut packet = build_test_tcp_packet_ipv4();
+        packet[34..36].copy_from_slice(&53u16.to_be_bytes());
+        packet[36..38].copy_from_slice(&54321u16.to_be_bytes());
+        packet[47] = 0x18; // PSH + ACK
+        packet.extend_from_slice(payload);
+        let total = u16::try_from(packet.len() - 14).unwrap();
+        packet[16..18].copy_from_slice(&total.to_be_bytes());
+        let transport = parse_transport_packet(&packet).expect("complete TCP DNS segment");
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let counters = CaptureCounters::default();
+        handle_transport_packet(
+            transport,
+            SystemTime::now(),
+            &sender,
+            &AtomicBool::new(false),
+            &counters,
+        );
+        (receiver.try_iter().collect(), counters.snapshot())
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn coalesced_tcp_dns_responses_preserve_each_hostname_and_ttl() {
+        let first = dns_response_with_records(
+            "first.test",
+            1,
+            &[("first.test", 1, 120, vec![203, 0, 113, 10])],
+        );
+        let second = dns_response_with_records(
+            "second.test",
+            28,
+            &[("second.test", 28, 45, Ipv6Addr::LOCALHOST.octets().to_vec())],
+        );
+        let captured_at = SystemTime::now();
+        let payload = frame_tcp_dns(&[&first, &second]);
+        let (messages, health) = capture_tcp_dns_messages(&payload);
+        assert_eq!(
+            (health.mappings, health.delivered, health.mapping_lost),
+            (2, 2, 0)
+        );
+        let mut observed = Vec::new();
+        let mut cache = DomainCache::with_max_entries(100);
+        for message in messages {
+            match &message {
+                PcapMsg::DnsMapping {
+                    ip,
+                    hostname,
+                    ttl_seconds,
+                    captured_at: timestamp,
+                    offline,
+                } => {
+                    assert!(*timestamp >= captured_at);
+                    assert!(!offline);
+                    observed.push((*ip, hostname.clone(), *ttl_seconds));
+                }
+                _ => panic!("DNS TCP traffic must not produce SNI evidence"),
+            }
+            cache.apply_msg(message);
+        }
+        assert_eq!(
+            observed,
+            [
+                (
+                    "203.0.113.10".parse().unwrap(),
+                    "first.test".to_string(),
+                    120
+                ),
+                ("::1".parse().unwrap(), "second.test".to_string(), 45),
+            ]
+        );
+        for (ip, expected) in [("203.0.113.10", "first.test"), ("::1", "second.test")] {
+            let evidence = cache.lookup_dns(ip.parse().unwrap());
+            assert_eq!(evidence.hostname.as_deref(), Some(expected));
+            assert_eq!(evidence.source, Some(DomainSource::Dns));
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_dns_keeps_complete_responses_around_invalid_messages_and_truncated_tail() {
+        let first = dns_response_with_records(
+            "first.test",
+            1,
+            &[("first.test", 1, 60, vec![203, 0, 113, 1])],
+        );
+        let second = dns_response_with_records(
+            "second.test",
+            1,
+            &[("second.test", 1, 90, vec![203, 0, 113, 2])],
+        );
+        let mut query = first.clone();
+        query[2] &= 0x7f;
+        for tail in [vec![], vec![0], vec![0, 20, 0x12, 0x34]] {
+            let mut payload = frame_tcp_dns(&[&first, &[0, 1, 2], &[], &query, &second]);
+            payload.extend_from_slice(&tail);
+            let (messages, health) = capture_tcp_dns_messages(&payload);
+            let names: Vec<_> = messages
+                .into_iter()
+                .map(|message| match message {
+                    PcapMsg::DnsMapping { hostname, .. } => hostname,
+                    _ => panic!("unexpected SNI mapping"),
+                })
+                .collect();
+            assert_eq!(names, ["first.test", "second.test"]);
+            assert_eq!(
+                (health.mappings, health.delivered, health.mapping_lost),
+                (2, 2, 0)
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn truncated_tcp_dns_frame_cannot_resynchronize_at_embedded_response() {
+        let good = dns_response_with_records(
+            "complete.test",
+            1,
+            &[("complete.test", 1, 60, vec![203, 0, 113, 1])],
+        );
+        let embedded = frame_tcp_dns(&[&good]);
+        let mut partial = vec![0xff, 0xff];
+        partial.extend_from_slice(&embedded);
+        assert!(capture_tcp_dns_messages(&partial).0.is_empty());
+        let mut payload = embedded;
+        payload.extend_from_slice(&partial);
+        let (messages, health) = capture_tcp_dns_messages(&payload);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            (health.mappings, health.delivered, health.mapping_lost),
+            (1, 1, 0)
+        );
+        // UDP supplies one datagram, not a sequence of TCP length prefixes.
+        assert_eq!(parse_dns_responses(&good, false).count(), 1);
+        assert_eq!(
+            parse_dns_responses(&frame_tcp_dns(&[&good, &good]), false).count(),
+            0
+        );
+    }
 
     #[cfg(feature = "pcap")]
     #[test]
