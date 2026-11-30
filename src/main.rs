@@ -12890,8 +12890,8 @@ fn configure_query_connection(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 fn insert_session(conn: &mut Connection, ctx: &RunContext) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO sessions (run_id, start_ts, host, user, patterns, domain_mode, args, interval_ms, stats_interval_ms, session_name, observer_pid, observer_start_time)
+    let changed = conn.execute(
+        "INSERT INTO sessions (run_id, start_ts, host, user, patterns, domain_mode, args, interval_ms, stats_interval_ms, session_name, observer_pid, observer_start_time)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             &ctx.run_id,
@@ -12908,7 +12908,7 @@ fn insert_session(conn: &mut Connection, ctx: &RunContext) -> rusqlite::Result<(
             ctx.observer.map(|identity| identity.start_time.to_string()),
         ],
     )?;
-    Ok(())
+    expect_single_row(changed)
 }
 
 fn finalize_session(
@@ -12918,11 +12918,22 @@ fn finalize_session(
     closes: u64,
 ) -> rusqlite::Result<()> {
     let end_ts = now_rfc3339();
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3 WHERE run_id = ?4",
         params![end_ts, connects as i64, closes as i64, run_id],
     )?;
-    Ok(())
+    expect_single_row(changed)
+}
+
+// SQLite can return success with zero affected rows, including when a BEFORE
+// trigger uses RAISE(IGNORE). Only acknowledge an observation or its session
+// metadata after the expected row was actually inserted or updated.
+fn expect_single_row(changed: usize) -> rusqlite::Result<()> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::StatementChangedRows(changed))
+    }
 }
 
 fn ensure_column(
@@ -12953,7 +12964,7 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
     let (is_private, ip_version) = ip_flags(event.key.remote_ip);
     let domain = (event.key.socket_kind == SocketKind::Connection)
         .then(|| event.domain.as_deref().unwrap_or("unknown"));
-    conn.execute(
+    let changed = conn.execute(
         "INSERT INTO events (ts, run_id, event, provider, pid, comm, cmdline, proto, local_ip, local_port, remote_ip, remote_port, domain, domain_source, ancestry_path, remote_is_private, ip_version, duration_ms, alert, retry_count, ownership_json, observation_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
@@ -12981,7 +12992,7 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
             event.observation_id.as_deref(),
         ],
     )?;
-    Ok(())
+    expect_single_row(changed)
 }
 
 fn ip_flags(ip: IpAddr) -> (bool, i64) {
@@ -15480,6 +15491,48 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("failed to open in-memory db");
         init_sqlite(&mut conn).expect("failed to init schema");
         conn
+    }
+
+    #[test]
+    fn ignored_event_rolls_back_other_rows_in_the_same_batch() {
+        let mut conn = setup_test_db();
+        conn.execute_batch("CREATE TRIGGER skip_close BEFORE INSERT ON events WHEN NEW.event='close' BEGIN SELECT RAISE(IGNORE); END").unwrap();
+        let counters = SqliteCounters::default();
+        let batch = [
+            create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic),
+            create_test_event("2026-01-20T12:00:01Z", "close", Provider::Anthropic),
+        ];
+        counters.observed.store(2, Ordering::Relaxed);
+        flush_sqlite_batch(&mut conn, &batch, &counters, None);
+        let outcome = counters.outcome();
+        assert!(outcome.failed);
+        assert_eq!((outcome.persisted, outcome.write_lost), (0, 2));
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn session_writes_detect_missing_rows_and_preserve_colliding_sessions() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        assert!(matches!(
+            finalize_session(&mut conn, &ctx.run_id, 0, 0),
+            Err(rusqlite::Error::StatementChangedRows(0))
+        ));
+        insert_session(&mut conn, &ctx).unwrap();
+        finalize_session(&mut conn, &ctx.run_id, 8, 3).unwrap();
+        assert!(insert_session(&mut conn, &ctx).is_err());
+        let connects: i64 = conn
+            .query_row("SELECT connects FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(connects, 8);
+        conn.execute_batch("CREATE TRIGGER skip_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(IGNORE); END").unwrap();
+        assert!(matches!(
+            insert_session(&mut conn, &ctx),
+            Err(rusqlite::Error::StatementChangedRows(0))
+        ));
     }
 
     #[test]

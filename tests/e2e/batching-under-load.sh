@@ -395,7 +395,7 @@ def until(predicate, monitor, description):
         time.sleep(0.02)
     raise AssertionError(f'no {description}; fixtures retained')
 
-for name in ['normal50', 'abort', 'finalize', 'unavailable_db', 'unavailable_file', 'full_file', 'queue_saturation']:
+for name in ['normal50', 'abort', 'ignore', 'finalize', 'ignore_finalize', 'unavailable_db', 'unavailable_file', 'full_file', 'queue_saturation']:
     case = root / name
     case.mkdir()
     count = 50 if name in ['normal50', 'queue_saturation'] else 1
@@ -408,8 +408,12 @@ for name in ['normal50', 'abort', 'finalize', 'unavailable_db', 'unavailable_fil
     conn = sqlite3.connect(database, timeout=1)
     if name == 'abort':
         conn.execute("CREATE TRIGGER force_abort BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'forced E2E batch failure'); END")
+    if name == 'ignore':
+        conn.execute("CREATE TRIGGER ignore_event BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END")
     if name == 'finalize':
         conn.execute("CREATE TRIGGER force_finalize BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'forced E2E finalize failure'); END")
+    if name == 'ignore_finalize':
+        conn.execute("CREATE TRIGGER ignore_finalize BEFORE UPDATE OF end_ts ON sessions BEGIN SELECT RAISE(IGNORE); END")
     conn.commit()
     server = socket.socket()
     server.bind(('127.0.0.1', 0)); server.listen(128)
@@ -459,10 +463,12 @@ for name in ['normal50', 'abort', 'finalize', 'unavailable_db', 'unavailable_fil
             assert not accounting['failed'] and not summary['log_failed'], 'normal sink reported failure'
         else:
             assert code != 0, 'failed sink reported success'
-        if name in ['abort', 'unavailable_db']:
+        if name in ['abort', 'ignore', 'unavailable_db']:
             assert persisted == 0 and accounting['write_lost'] == 2 and accounting['failed'], 'failed writes disappeared'
         if name == 'finalize':
             assert persisted == 2 and accounting['failed'] and 'forced E2E finalize failure' in accounting['error'], 'finalization error disappeared'
+        if name == 'ignore_finalize':
+            assert persisted == 2 and accounting['failed'] and 'sqlite finalize failed' in accounting['error'], 'ignored finalization reported success'
         if name == 'queue_saturation':
             assert accounting['queue_lost'] > 0 and accounting['failed'], 'queue loss not exercised'
         if name == 'full_file':
