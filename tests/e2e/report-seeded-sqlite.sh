@@ -131,6 +131,41 @@ event_count=$(sqlite3 "${SQLITE_PATH}" "SELECT COUNT(*) FROM events")
 session_count=$(sqlite3 "${SQLITE_PATH}" "SELECT COUNT(*) FROM sessions")
 e2e_info "Verified: ${event_count} events, ${session_count} sessions"
 
+e2e_section "Read legacy capture without migrating its schema"
+python3 - "${RANO_BIN}" "${SQLITE_PATH}" "${TMP_DIR}" <<'PY' || e2e_fail "legacy archive query changed history or lost data"
+import csv
+import io
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+binary, fixture, directory = sys.argv[1:]
+archive = Path(directory) / "archive.sqlite"
+with sqlite3.connect(fixture) as source, sqlite3.connect(archive) as target:
+    source.backup(target)
+    target.execute("PRAGMA journal_mode=DELETE")
+archive.chmod(0o444)
+original = archive.read_bytes()
+
+def run(*args):
+    result = subprocess.run([binary, *args, "--sqlite", str(archive)],
+                            text=True, capture_output=True, timeout=20, check=True)
+    assert archive.read_bytes() == original, f"{args[0]} modified the archived database"
+    return result.stdout
+
+report = json.loads(run("report", "--json"))
+assert report["summary"]["total_events"] == 16
+assert any(row["domain"] == "api.anthropic.com" for row in report["top_domains"])
+rows = [json.loads(line) for line in run("export", "--format", "jsonl").splitlines()]
+assert len(rows) == 16 and any(row["remote_port"] == 443 for row in rows)
+assert all("domain_source" not in row and "ownership_json" not in row for row in rows)
+csv_rows = list(csv.reader(io.StringIO(run("export", "--format", "csv", "--fields", "domain_source,domain"))))
+assert csv_rows[0] == ["domain_source", "domain"]
+assert len(csv_rows) == 17 and all(source == "" and domain for source, domain in csv_rows[1:])
+PY
+
 # =============================================================================
 # Test 1: Report without filters (all data)
 # =============================================================================

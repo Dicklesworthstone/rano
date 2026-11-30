@@ -9903,17 +9903,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         return Err(format!("SQLite file not found: {}", args.sqlite_path));
     }
 
-    let conn = Connection::open(path).map_err(|e| format!("Failed to open database: {}", e))?;
-    configure_query_connection(&conn)
-        .map_err(|error| format!("Failed to configure SQLite queries: {}", error))?;
-    // Late-added columns: migrate idempotently so exports from older
-    // databases still prepare their default-field SELECT.
-    let mut conn = conn;
-    let _ = ensure_column(&mut conn, "events", "domain_source", "TEXT");
-    let _ = ensure_column(&mut conn, "events", "retry_count", "INTEGER");
-    let _ = ensure_column(&mut conn, "events", "alert", "INTEGER");
-    let _ = ensure_column(&mut conn, "events", "ancestry_path", "TEXT");
-    let _ = ensure_column(&mut conn, "events", "ownership_json", "TEXT");
+    let mut conn = open_history(path)?;
 
     let has_events = table_exists(&conn, "events")?;
     if !has_events {
@@ -9952,7 +9942,25 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         domain_patterns,
     };
 
-    let (sql, params) = build_export_query(&filter, &fields);
+    // Project unavailable historical fields as NULL so CSV and JSONL use
+    // their usual missing-value representation without migrating the archive.
+    let mut projection = fields.clone();
+    for field in &mut projection {
+        if matches!(
+            field.as_str(),
+            "run_id"
+                | "domain_source"
+                | "retry_count"
+                | "alert"
+                | "duration_ms"
+                | "ancestry_path"
+                | "ownership_json"
+        ) && !column_exists(conn, "events", field)?
+        {
+            *field = "NULL".to_string();
+        }
+    }
+    let (sql, params) = build_export_query(&filter, &projection);
 
     setup_signal_handler();
 
@@ -10328,9 +10336,7 @@ fn run_diff(args: DiffArgs) -> Result<(), String> {
         return Err(format!("SQLite file not found: {}", args.sqlite_path));
     }
 
-    let conn = Connection::open(path).map_err(|e| format!("Failed to open database: {}", e))?;
-    configure_query_connection(&conn)
-        .map_err(|error| format!("Failed to configure SQLite queries: {}", error))?;
+    let conn = open_history(path)?;
 
     let has_events = table_exists(&conn, "events")?;
     if !has_events {
@@ -10847,9 +10853,7 @@ fn run_status(args: StatusArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let conn = Connection::open(path).map_err(|e| format!("Failed to open database: {}", e))?;
-    configure_query_connection(&conn)
-        .map_err(|error| format!("Failed to configure SQLite queries: {}", error))?;
+    let conn = open_history(path)?;
 
     // Check if events table exists
     let has_events = table_exists(&conn, "events")?;
@@ -11059,13 +11063,7 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
         return Err(format!("SQLite file not found: {}", args.sqlite_path));
     }
 
-    let mut conn = Connection::open(path).map_err(|e| format!("Failed to open database: {}", e))?;
-    configure_query_connection(&conn)
-        .map_err(|error| format!("Failed to configure SQLite queries: {}", error))?;
-
-    // Late-added column: migrate idempotently so reports on pre-provenance
-    // databases still prepare their queries.
-    let _ = ensure_column(&mut conn, "events", "domain_source", "TEXT");
+    let mut conn = open_history(path)?;
 
     // Check schema
     let has_events = table_exists(&conn, "events")?;
@@ -12597,7 +12595,8 @@ fn query_top_domains(
     top: usize,
 ) -> Result<Vec<DomainStats>, String> {
     let endpoint = report_endpoint_predicate(conn)?;
-    let (sql, params) = build_domains_query(filter, top, &endpoint);
+    let has_source = column_exists(conn, "events", "domain_source")?;
+    let (sql, params) = build_domains_query(filter, top, &endpoint, has_source);
     let params_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
@@ -12623,14 +12622,24 @@ fn query_top_domains(
     Ok(results)
 }
 
-fn build_domains_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String, Vec<String>) {
+fn build_domains_query(
+    filter: &ReportFilter,
+    top: usize,
+    endpoint: &str,
+    has_source: bool,
+) -> (String, Vec<String>) {
     // A mixed group must not promote every event to its strongest source.
+    let source = if has_source {
+        "CASE WHEN COUNT(DISTINCT CASE WHEN domain_source IN ('sni','dns','ptr') THEN domain_source ELSE 'none' END)>1 THEN 'mixed'
+              ELSE MAX(CASE WHEN domain_source IN ('sni','dns','ptr') THEN domain_source END) END"
+    } else {
+        "NULL"
+    };
     let mut sql = format!(
         "SELECT COALESCE(domain, 'unknown') as domain,
                 COUNT(*) as events,
                 provider,
-                CASE WHEN COUNT(DISTINCT CASE WHEN domain_source IN ('sni','dns','ptr') THEN domain_source ELSE 'none' END)>1 THEN 'mixed'
-                     ELSE MAX(CASE WHEN domain_source IN ('sni','dns','ptr') THEN domain_source END) END as source
+                {source} as source
          FROM events WHERE domain IS NOT NULL AND domain != '' AND ({endpoint})",
     );
     let mut params: Vec<String> = Vec::new();
@@ -12850,6 +12859,16 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
         ",
     ))?;
     Ok(())
+}
+
+fn open_history(path: &Path) -> Result<Connection, String> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|error| format!("Failed to open database: {error}"))?;
+    configure_query_connection(&conn)
+        .map_err(|error| format!("Failed to configure SQLite queries: {error}"))?;
+    Ok(conn)
 }
 
 /// Allow concurrent readers (report/export/diff/status) to wait briefly instead of
@@ -14573,7 +14592,7 @@ mod tests {
             since: None,
             until: None,
         };
-        let (sql, params) = build_domains_query(&filter, 5, "event IN ('connect','close')");
+        let (sql, params) = build_domains_query(&filter, 5, "event IN ('connect','close')", true);
         assert!(sql.contains("run_id = ?"));
         assert!(sql.contains("LIMIT 5"));
         assert_eq!(params, vec!["run-2".to_string()]);
