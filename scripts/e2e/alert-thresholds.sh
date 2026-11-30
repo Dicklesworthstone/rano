@@ -312,6 +312,101 @@ for line in sys.stdin:
         holder.terminate();holder.wait(timeout=5)
         if accepted is not None: accepted.close()
         listener.close()
+
+    # A process can temporarily leave pattern/exclusion scope while its socket
+    # remains established. Ending those attribution episodes is not a retry.
+    # A separate exited-process case ensures genuine ownership loss still counts.
+    scope_holder_code = '''import ctypes,json,os,socket,sys
+proto=sys.argv[2]
+current=socket.socket(socket.AF_INET,socket.SOCK_STREAM if proto=='tcp' else socket.SOCK_DGRAM)
+current.connect(('127.0.0.1',int(sys.argv[1])))
+libc=ctypes.CDLL(None)
+for line in sys.stdin:
+ name=line.strip()
+ assert libc.prctl(15,name.encode(),0,0,0)==0
+ print(json.dumps({'pid':os.getpid(),'comm':name,'inode':os.fstat(current.fileno()).st_ino,'local':current.getsockname(),'remote':current.getpeername()}),flush=True)
+'''
+    for selection, proto in [('pattern', 'tcp'), ('exclusion', 'udp'), ('exit', 'tcp')]:
+        case = root / f'retry-scope-{selection}'; case.mkdir()
+        listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
+        listener.settimeout(5)
+        holder = subprocess.Popen(['python3', '-u', '-c', scope_holder_code,
+            str(listener.getsockname()[1]), proto], executable=sys.executable,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        accepted = None
+        monitor = None
+        identities = []
+        try:
+            if proto == 'tcp': accepted = listener.accept()[0]
+            active_name = f'rnin{holder.pid}'
+            inactive_name = f'rnout{holder.pid}'
+            def rename(name):
+                holder.stdin.write(name+'\n');holder.stdin.flush()
+                identities.append(json.loads(holder.stdout.readline()))
+            def verify_held():
+                inode = identities[-1]['inode']
+                rows = [line.split() for line in Path(f'/proc/{holder.pid}/net/{proto}').read_text().splitlines()[1:]
+                    if line.split()[9] == str(inode)]
+                assert len(rows) == 1 and rows[0][3] == '01', f'{selection}: fixture stopped being connected'
+                identities[-1]['kernel_tuple'] = rows[0][1:3]
+                assert len({item['inode'] for item in identities}) == 1, 'scope fixture reconnected'
+                assert len({tuple(item['local']) for item in identities}) == 1
+                assert len({tuple(item['remote']) for item in identities}) == 1
+                assert len({tuple(item['kernel_tuple']) for item in identities}) == 1
+            rename(active_name)
+            scope_flags = (['--pattern', active_name] if selection == 'pattern' else
+                ['--pid', str(holder.pid), '--exclude-pattern', inactive_name])
+            threshold = '1' if selection == 'exit' else '3'
+            command = [binary, '--no-config', *scope_flags, '--no-descendants', '--interval-ms', '20',
+                '--json', '--no-banner', '--no-dns', '--stats-interval-ms', '0',
+                '--sqlite', str(case/'events.sqlite'), '--log-format', 'json', '--log-file', str(case/'file.jsonl'),
+                '--retry-threshold', threshold, '--retry-window-ms', '60000']
+            episodes = 1 if selection == 'exit' else 4
+            with (case/'stdout.jsonl').open('w') as stdout, (case/'stderr').open('w') as stderr:
+                monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+                for episode in range(1, episodes+1):
+                    until(lambda: sum(row.get('event')=='connect' for row in records(case/'stdout.jsonl')) == episode
+                        and sum(row.get('event')=='close' for row in records(case/'stdout.jsonl')) == episode-1,
+                        monitor, f'{selection}: selected episode {episode}')
+                    verify_held()
+                    if episode < episodes:
+                        rename(inactive_name)
+                        until(lambda: sum(row.get('event')=='close' for row in records(case/'stdout.jsonl')) == episode,
+                            monitor, f'{selection}: scope close {episode}')
+                        verify_held()
+                        rename(active_name)
+                (case/'held-identities.json').write_text(json.dumps(identities, indent=2))
+                assert not any(row.get('type') == 'retry_warning' for row in records(case/'stdout.jsonl')), \
+                    f'{selection}: scope changes on one held socket produced false retries'
+                if selection == 'exit':
+                    holder.terminate();holder.wait(timeout=5)
+                    until(lambda: sum(row.get('event')=='close' for row in records(case/'stdout.jsonl')) == 1,
+                        monitor, 'confirmed process exit close')
+                monitor.send_signal(signal.SIGTERM);assert monitor.wait(timeout=5) == 0
+            output = records(case/'stdout.jsonl')
+            warnings = [row for row in output if row.get('type') == 'retry_warning']
+            expected_warnings = 1 if selection == 'exit' else 0
+            assert len(warnings) == expected_warnings, f'{selection}: wrong retry count'
+            if warnings:
+                assert warnings[0]['count'] == 1 and warnings[0]['proto'] == proto and warnings[0]['pid'] == holder.pid
+            assert [row for row in records(case/'file.jsonl') if row.get('type')=='retry_warning'] == warnings
+            with sqlite3.connect(case/'events.sqlite') as conn:
+                total = conn.execute('SELECT count(*) FROM events').fetchone()[0]
+                retries = conn.execute('SELECT retry_count FROM events WHERE retry_count IS NOT NULL').fetchall()
+            assert retries == ([(1,)] if selection == 'exit' else []), f'{selection}: durable false retry'
+            expected_rows = 2 if selection == 'exit' else episodes*2-1
+            summary = next(row['summary'] for row in reversed(output) if 'summary' in row)
+            assert total == expected_rows and summary['sqlite']['persisted'] == expected_rows
+            assert summary['sqlite_dropped'] == 0 and summary['observation_errors'] == 0
+            print(f'  PASS {selection}: {episodes} attribution episodes, {expected_warnings} genuine retries, durable rows={total}')
+        finally:
+            if monitor is not None and monitor.poll() is None:
+                monitor.send_signal(signal.SIGTERM)
+                try: monitor.wait(timeout=5)
+                except subprocess.TimeoutExpired: monitor.kill();monitor.wait()
+            if holder.poll() is None: holder.terminate();holder.wait(timeout=5)
+            if accepted is not None: accepted.close()
+            listener.close()
 else:
     print('  SKIP held-socket provider turnover: requires Linux prctl and /proc socket identity')
 

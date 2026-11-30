@@ -3262,6 +3262,25 @@ fn main() {
         } else {
             seen_keys.iter().map(observed_socket_key).collect()
         };
+        // Losing a pattern/root match ends an attribution episode without
+        // observing the process's descriptors. Do not turn that missing
+        // evidence into a network retry. Resolve exit/visibility once per
+        // process generation, even when it owns many stale sockets.
+        let observable_closures: HashSet<_> = stale_keys
+            .iter()
+            .map(|key| key.process)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|process| {
+                socket_close_is_observable(
+                    *process,
+                    &targets,
+                    &unobservable,
+                    &snapshot,
+                    process_exists,
+                )
+            })
+            .collect();
         let close_observed_at = Instant::now();
         for key in stale_keys {
             if let Some(info) = active.remove(&key) {
@@ -3278,19 +3297,21 @@ fn main() {
 
                 let ts = now_rfc3339();
                 // A closed attribution episode is not a retry when the same
-                // sampled socket is still present under another owner/provider.
+                // sampled socket is still present under another owner/provider,
+                // or when a live process simply left the monitored scope.
                 let retry_warning = (key.socket_kind == SocketKind::Connection
-                    && !socket_continues)
-                    .then(|| {
-                        retry_tracker.track_connection_at(
-                            key.remote_ip,
-                            key.remote_port,
-                            key.proto,
-                            key.process,
-                            close_observed_at,
-                        )
-                    })
-                    .flatten();
+                    && !socket_continues
+                    && observable_closures.contains(&key.process))
+                .then(|| {
+                    retry_tracker.track_connection_at(
+                        key.remote_ip,
+                        key.remote_port,
+                        key.proto,
+                        key.process,
+                        close_observed_at,
+                    )
+                })
+                .flatten();
                 let retry_count = retry_warning.as_ref().map(|w| w.count);
 
                 // Emit retry warning if detected
@@ -8478,6 +8499,24 @@ fn socket_flow(key: &ConnKey) -> pcap_capture::FlowKey {
 
 fn observed_socket_key(key: &ConnKey) -> (u64, Proto, SocketKind, pcap_capture::FlowKey) {
     (key.inode, key.proto, key.socket_kind, socket_flow(key))
+}
+
+/// Whether absence from this poll's socket observations can establish a close
+/// for this process generation. Scope changes and inaccessible live processes
+/// supply no descriptor evidence; an observed replacement or confirmed exit
+/// does establish that the old process no longer owns the socket.
+fn socket_close_is_observable(
+    process: ProcessIdentity,
+    targets: &HashSet<u32>,
+    unobservable: &HashSet<u32>,
+    snapshot: &ProcessSnapshot,
+    mut exists: impl FnMut(u32) -> bool,
+) -> bool {
+    match snapshot.stat.get(&process.pid) {
+        Some(current) if current.identity != process => true,
+        Some(_) => targets.contains(&process.pid) && !unobservable.contains(&process.pid),
+        None => !exists(process.pid),
+    }
 }
 
 fn resolve_observed_domain(
@@ -19085,6 +19124,72 @@ mod tests {
                 "a different {label} must not hide a sampled socket closure"
             );
         }
+    }
+
+    #[test]
+    fn socket_closes_require_observed_descriptors_or_a_retired_process_generation() {
+        let snapshot = topology_fixture(&[(30, 0, 100, "claude")]);
+        let process = snapshot.stat[&30].identity;
+        let targets = HashSet::from([30]);
+        let empty = HashSet::new();
+        assert!(socket_close_is_observable(
+            process,
+            &targets,
+            &empty,
+            &snapshot,
+            |_| panic!("the selected process already has a stable snapshot"),
+        ));
+        assert!(!socket_close_is_observable(
+            process,
+            &empty,
+            &empty,
+            &snapshot,
+            |_| panic!("losing selection does not establish process exit"),
+        ));
+        assert!(!socket_close_is_observable(
+            process,
+            &targets,
+            &targets,
+            &snapshot,
+            |_| panic!("unreadable descriptors are not closure evidence"),
+        ));
+
+        let absent = ProcessSnapshot::default();
+        let mut checked_pid = None;
+        assert!(!socket_close_is_observable(
+            process,
+            &empty,
+            &empty,
+            &absent,
+            |pid| {
+                checked_pid = Some(pid);
+                true
+            },
+        ));
+        assert_eq!(checked_pid, Some(process.pid));
+        assert!(socket_close_is_observable(
+            process,
+            &empty,
+            &empty,
+            &absent,
+            |_| false,
+        ));
+
+        let replacement = topology_fixture(&[(30, 0, 200, "claude")]);
+        assert!(socket_close_is_observable(
+            process,
+            &empty,
+            &targets,
+            &replacement,
+            |_| panic!("a replacement proves the old generation has exited"),
+        ));
+        assert!(!socket_close_is_observable(
+            replacement.stat[&30].identity,
+            &empty,
+            &empty,
+            &replacement,
+            |_| true,
+        ));
     }
 
     #[test]

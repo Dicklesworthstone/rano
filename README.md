@@ -658,6 +658,9 @@ rano watches for connection-churn storms (rapid reconnects to the same endpoint 
 Changes to a socket's owner, monitored root or provider can create new attribution
 episodes in the event history. Those changes do not enter retry history while
 the same kernel socket, transport and local/remote endpoints remain observed.
+Leaving pattern or exclusion scope also ends an attribution episode without
+proving a network close; retry history requires readable socket observations
+or a confirmed exit/replacement of the owning process.
 Retry detection uses sampled socket closures; reconnects entirely between polls
 can still be missed.
 
