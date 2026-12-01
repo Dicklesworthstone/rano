@@ -3068,7 +3068,7 @@ fn main() {
         // A delayed capture may not have created a cache inode binding before
         // its old socket disappears and another inode reuses the same tuple.
         let prior_tcp_inodes = if domain_cache.is_some() {
-            observed_tcp_inodes(active.keys())
+            observed_tcp_inodes(active.iter().map(|(key, info)| (key, info.capture_floor)))
         } else {
             HashMap::new()
         };
@@ -3401,11 +3401,7 @@ fn main() {
                     );
                 }
                 let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
-                if key.proto == Proto::Tcp && !socket_continues {
-                    if let Some(cache) = &mut domain_cache {
-                        cache.retire_flow(socket_flow(&key), key.inode, now);
-                    }
-                }
+                retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
                 let duration_ms = now
                     .duration_since(info.opened_at)
                     .map(|d| d.as_millis() as u64)
@@ -8746,16 +8742,33 @@ fn canonical_socket_flow(key: &ConnKey) -> pcap_capture::FlowKey {
     }
 }
 
-type TcpInodesByFlow = HashMap<pcap_capture::FlowKey, HashSet<u64>>;
+fn retire_socket_capture(
+    key: &ConnKey,
+    socket_continues: bool,
+    cache: Option<&mut pcap_capture::DomainCache>,
+    observed_at: SystemTime,
+) {
+    if key.proto == Proto::Tcp && key.socket_kind == SocketKind::Connection && !socket_continues {
+        if let Some(cache) = cache {
+            cache.retire_flow(socket_flow(key), key.inode, observed_at);
+        }
+    }
+}
 
-fn observed_tcp_inodes<'a>(keys: impl IntoIterator<Item = &'a ConnKey>) -> TcpInodesByFlow {
+type TcpInodesByFlow = HashMap<pcap_capture::FlowKey, HashMap<u64, SystemTime>>;
+
+fn observed_tcp_inodes<'a>(
+    observations: impl IntoIterator<Item = (&'a ConnKey, SystemTime)>,
+) -> TcpInodesByFlow {
     let mut prior = TcpInodesByFlow::new();
-    for key in keys {
+    for (key, capture_floor) in observations {
         if key.proto == Proto::Tcp && key.socket_kind == SocketKind::Connection {
             prior
                 .entry(canonical_socket_flow(key))
                 .or_default()
-                .insert(key.inode);
+                .entry(key.inode)
+                .and_modify(|floor| *floor = (*floor).max(capture_floor))
+                .or_insert(capture_floor);
         }
     }
     prior
@@ -8764,25 +8777,28 @@ fn observed_tcp_inodes<'a>(keys: impl IntoIterator<Item = &'a ConnKey>) -> TcpIn
 /// A newly observed inode cannot claim an earlier tuple user's captures. The
 /// active socket snapshot supplies this guard even when the bounded SNI cache
 /// never bound the old inode, or evicted that binding under pressure.
+/// Same-inode attribution changes cannot weaken an earlier reuse boundary.
 fn new_socket_capture_floor(
     key: &ConnKey,
     prior_tcp_inodes: &TcpInodesByFlow,
     capture_floor: SystemTime,
     observed_at: SystemTime,
 ) -> SystemTime {
-    if key.proto == Proto::Tcp
-        && key.socket_kind == SocketKind::Connection
-        && prior_tcp_inodes
-            .get(&canonical_socket_flow(key))
-            .is_some_and(|inodes| !inodes.contains(&key.inode))
-    {
-        return capture_floor.max(observed_at);
+    if key.proto == Proto::Tcp && key.socket_kind == SocketKind::Connection {
+        if let Some(inodes) = prior_tcp_inodes.get(&canonical_socket_flow(key)) {
+            return capture_floor.max(inodes.get(&key.inode).copied().unwrap_or(observed_at));
+        }
     }
     capture_floor
 }
 
 fn observed_socket_key(key: &ConnKey) -> (u64, Proto, SocketKind, pcap_capture::FlowKey) {
-    (key.inode, key.proto, key.socket_kind, socket_flow(key))
+    (
+        key.inode,
+        key.proto,
+        key.socket_kind,
+        canonical_socket_flow(key),
+    )
 }
 
 /// Whether absence from this poll's socket observations can establish a close
@@ -14352,7 +14368,8 @@ mod tests {
                 old_info.opened_at = now - Duration::from_secs(20);
                 old_info.last_seen = old_last_seen;
                 let active = HashMap::from([(old.clone(), old_info.clone())]);
-                let prior = observed_tcp_inodes(active.keys());
+                let prior =
+                    observed_tcp_inodes(active.iter().map(|(key, info)| (key, info.capture_floor)));
                 let mut replacement = old.clone();
                 replacement.inode = 202;
                 if mapped {
@@ -14483,7 +14500,11 @@ mod tests {
         previous_episode.provider = Provider::OpenAI;
         let mut stale_generation = original.clone();
         stale_generation.inode = 99;
-        let prior = observed_tcp_inodes([&original, &previous_episode, &stale_generation]);
+        let prior = observed_tcp_inodes([
+            (&original, UNIX_EPOCH),
+            (&previous_episode, UNIX_EPOCH),
+            (&stale_generation, UNIX_EPOCH),
+        ]);
         assert_eq!(prior.len(), 1);
         assert_eq!(prior[&canonical_socket_flow(&original)].len(), 2);
         let mut next_episode = original.clone();
@@ -14565,13 +14586,17 @@ mod tests {
         listener.socket_kind = SocketKind::Listener;
         let mut bound = udp.clone();
         bound.socket_kind = SocketKind::BoundUdp;
-        let non_tcp = observed_tcp_inodes([&udp, &listener, &bound]);
+        let non_tcp = observed_tcp_inodes([
+            (&udp, UNIX_EPOCH),
+            (&listener, UNIX_EPOCH),
+            (&bound, UNIX_EPOCH),
+        ]);
         assert!(non_tcp.is_empty());
         assert_eq!(
             new_socket_capture_floor(&tcp, &non_tcp, previous_poll, observed_at),
             previous_poll
         );
-        let prior = observed_tcp_inodes([&tcp]);
+        let prior = observed_tcp_inodes([(&tcp, UNIX_EPOCH)]);
         for key in [&udp, &listener, &bound] {
             assert_eq!(
                 new_socket_capture_floor(key, &prior, previous_poll, observed_at),
@@ -14614,6 +14639,242 @@ mod tests {
         );
         assert_eq!(tcp_evidence.hostname.as_deref(), Some("tcp.test"));
         assert_eq!(tcp_evidence.source, Some(pcap_capture::DomainSource::Sni));
+    }
+
+    #[test]
+    fn retired_tcp_tuple_rejects_capture_queued_after_the_closing_poll_drain() {
+        let now = SystemTime::now();
+        let closing_poll_started = now - Duration::from_secs(10);
+        let queued_capture = now - Duration::from_secs(9);
+        let closed_at = now - Duration::from_secs(8);
+        for cache_state in ["absent", "unbound", "evicted-retirement"] {
+            let (opening, mut old_info) = alert_test_connection();
+            let mut old = opening.key;
+            old.inode = 101;
+            old_info.opened_at = now - Duration::from_secs(30);
+            old_info.last_seen = now - Duration::from_secs(20);
+            let mut active = HashMap::from([(old.clone(), old_info)]);
+            let mut cache = pcap_capture::DomainCache::with_max_entries(3);
+            if cache_state == "unbound" {
+                cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                    flow: socket_flow(&old),
+                    hostname: "queued-old.test".to_string(),
+                    captured_at: queued_capture,
+                    offline: false,
+                });
+            }
+            let mut closed = active.remove(&old).unwrap();
+            let mut stats = Stats::default();
+            stats.observed_open(closed.provider, old.socket_kind);
+            assert!(!reconcile_captured_observation(
+                &old,
+                &mut closed,
+                Some(&cache),
+                &mut stats
+            ));
+            retire_socket_capture(&old, false, Some(&mut cache), closed_at);
+            stats.observed_close(closed.provider, old.socket_kind);
+            if cache_state == "evicted-retirement" {
+                for local_port in 46001..=46004 {
+                    cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                        flow: pcap_capture::FlowKey {
+                            local_port,
+                            ..socket_flow(&old)
+                        },
+                        hostname: "unrelated.test".to_string(),
+                        captured_at: SystemTime::now(),
+                        offline: false,
+                    });
+                }
+            }
+            // The previous socket has already left active before this poll.
+            // Its packet was captured after the prior drain/poll start, but
+            // before absence was observed, and is only delivered now.
+            let mut replacement = old.clone();
+            replacement.inode = 202;
+            let prior =
+                observed_tcp_inodes(active.iter().map(|(key, info)| (key, info.capture_floor)));
+            assert!(prior.is_empty());
+            let floor = new_socket_capture_floor(
+                &replacement,
+                &prior,
+                closing_poll_started,
+                SystemTime::now(),
+            );
+            assert_eq!(floor, closing_poll_started);
+            assert!(queued_capture >= floor && queued_capture < closed_at);
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&old),
+                hostname: "queued-old.test".to_string(),
+                captured_at: queued_capture,
+                offline: false,
+            });
+            let mut resolver = None;
+            let rejected = resolve_observed_domain(
+                &replacement,
+                None,
+                Some(&mut cache),
+                &mut resolver,
+                false,
+                floor,
+            );
+            assert!(rejected.hostname.is_none(), "cache_state={cache_state}");
+            assert!(rejected.source.is_none() && rejected.sni_captured_at.is_none());
+            let fresh_at = SystemTime::now();
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&replacement),
+                hostname: "replacement.test".to_string(),
+                captured_at: fresh_at,
+                offline: false,
+            });
+            let fresh = resolve_observed_domain(
+                &replacement,
+                Some(&rejected),
+                Some(&mut cache),
+                &mut resolver,
+                false,
+                floor,
+            );
+            assert_eq!(fresh.hostname.as_deref(), Some("replacement.test"));
+            assert_eq!(fresh.source, Some(pcap_capture::DomainSource::Sni));
+            assert_eq!(fresh.captured_at, Some(fresh_at));
+            assert_eq!((stats.connects, stats.closes, stats.active), (1, 1, 0));
+        }
+    }
+
+    #[test]
+    fn capture_retirement_preserves_continuing_tcp_and_other_socket_kinds() {
+        let now = SystemTime::now();
+        let captured_at = now - Duration::from_secs(5);
+        let retired_at = now - Duration::from_secs(1);
+        let mut tcp = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
+        tcp.inode = 101;
+        for (proto, kind, continues) in [
+            (Proto::Tcp, SocketKind::Connection, true),
+            (Proto::Udp, SocketKind::Connection, false),
+            (Proto::Tcp, SocketKind::Listener, false),
+            (Proto::Udp, SocketKind::BoundUdp, false),
+        ] {
+            let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+            let mut closing = tcp.clone();
+            closing.proto = proto;
+            closing.socket_kind = kind;
+            retire_socket_capture(&closing, continues, Some(&mut cache), retired_at);
+            // A continuing socket or another transport/kind must not create a
+            // TCP retirement guard that rejects unrelated queued TLS evidence.
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&tcp),
+                hostname: "continuing.test".to_string(),
+                captured_at,
+                offline: false,
+            });
+            let mut resolver = None;
+            let evidence = resolve_observed_domain(
+                &tcp,
+                None,
+                Some(&mut cache),
+                &mut resolver,
+                false,
+                UNIX_EPOCH,
+            );
+            assert_eq!(evidence.hostname.as_deref(), Some("continuing.test"));
+            assert_eq!(evidence.source, Some(pcap_capture::DomainSource::Sni));
+            retire_socket_capture(&closing, continues, Some(&mut cache), SystemTime::now());
+            let retained = resolve_observed_domain(
+                &tcp,
+                None,
+                Some(&mut cache),
+                &mut resolver,
+                false,
+                UNIX_EPOCH,
+            );
+            assert_eq!(retained.hostname, evidence.hostname);
+            assert_eq!(retained.captured_at, Some(captured_at));
+        }
+    }
+
+    #[test]
+    fn same_inode_episode_keeps_reuse_floor_without_a_cache_binding() {
+        let (opening, _) = alert_test_connection();
+        let now = SystemTime::now();
+        let prior_poll = now - Duration::from_secs(10);
+        let delayed_old_capture = now - Duration::from_secs(7);
+        let replacement_observed = now - Duration::from_secs(5);
+        let mut old = opening.key;
+        old.inode = 101;
+        let mut replacement = old.clone();
+        replacement.inode = 202;
+        let initial_floor = new_socket_capture_floor(
+            &replacement,
+            &observed_tcp_inodes([(&old, UNIX_EPOCH)]),
+            prior_poll,
+            replacement_observed,
+        );
+        assert_eq!(initial_floor, replacement_observed);
+        let mut weaker_episode = replacement.clone();
+        weaker_episode.provider = Provider::OpenAI;
+        let mut next_episode = replacement.clone();
+        next_episode.process.pid += 1;
+        next_episode.provider = Provider::Google;
+        next_episode.local_ip = "::ffff:127.0.0.1".parse().unwrap();
+        next_episode.remote_ip = "::ffff:8.8.8.8".parse().unwrap();
+        // The cache has never contained a binding for this inode. The active
+        // observation must carry its stronger reuse floor across owner/provider
+        // turnover, irrespective of which retained episode is visited first.
+        for observations in [
+            [(&replacement, initial_floor), (&weaker_episode, prior_poll)],
+            [(&weaker_episode, prior_poll), (&replacement, initial_floor)],
+        ] {
+            let prior = observed_tcp_inodes(observations);
+            let floor = new_socket_capture_floor(&next_episode, &prior, prior_poll, now);
+            assert_eq!(floor, initial_floor);
+            assert!(delayed_old_capture >= prior_poll && delayed_old_capture < floor);
+            let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&old),
+                hostname: "old-generation.test".to_string(),
+                captured_at: delayed_old_capture,
+                offline: false,
+            });
+            let rejected = resolve_observed_domain(
+                &next_episode,
+                None,
+                Some(&mut cache),
+                &mut None,
+                false,
+                floor,
+            );
+            assert!(rejected.hostname.is_none());
+            let weaker_lookup = resolve_observed_domain(
+                &replacement,
+                None,
+                Some(&mut cache),
+                &mut None,
+                false,
+                prior_poll,
+            );
+            assert!(
+                weaker_lookup.hostname.is_none(),
+                "cache binding weakened its observed floor"
+            );
+            let fresh_at = SystemTime::now();
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&replacement),
+                hostname: "fresh-generation.test".to_string(),
+                captured_at: fresh_at,
+                offline: false,
+            });
+            let fresh = resolve_observed_domain(
+                &next_episode,
+                None,
+                Some(&mut cache),
+                &mut None,
+                false,
+                floor,
+            );
+            assert_eq!(fresh.hostname.as_deref(), Some("fresh-generation.test"));
+            assert_eq!(fresh.source, Some(pcap_capture::DomainSource::Sni));
+        }
     }
 
     #[test]
@@ -14738,6 +14999,39 @@ mod tests {
                     .sni_captured_at
                     .is_none()
             );
+            for captured_at in [older_at, observed_at] {
+                cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                    flow: socket_flow(&key),
+                    hostname: "rejected-after-eviction.test".to_string(),
+                    captured_at,
+                    offline: false,
+                });
+                assert!(
+                    cache
+                        .lookup_observed(
+                            socket_flow(&key),
+                            key.inode,
+                            UNIX_EPOCH,
+                            SystemTime::now()
+                        )
+                        .sni_captured_at
+                        .is_none()
+                );
+                let protected = resolve_observed_domain(
+                    &key,
+                    Some(&observed),
+                    Some(&mut cache),
+                    &mut resolver,
+                    ptr_enabled,
+                    UNIX_EPOCH,
+                );
+                assert_eq!(protected.hostname, observed.hostname);
+                assert_eq!(protected.sni_captured_at, Some(observed_at));
+            }
+            // The real eviction guard above rejects stale mappings at admission.
+            // An independent cache view without that generation history lets us
+            // exercise the observation's separate merge defense and fallbacks.
+            let mut cache = pcap_capture::DomainCache::with_max_entries(3);
             if fallback == "dns" {
                 cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
                     ip: key.remote_ip,
@@ -21441,7 +21735,7 @@ mod tests {
         let mut original =
             create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
         original.inode = 123;
-        let changes: [ConnKeyChange; 6] = [
+        let changes: [ConnKeyChange; 7] = [
             ("primary owner", |key| key.process.pid += 1),
             ("process start time", |key| key.process.start_time += 1),
             ("monitored root", |key| key.root.pid += 1),
@@ -21449,6 +21743,10 @@ mod tests {
             ("provider", |key| key.provider = Provider::OpenAI),
             ("provider origin", |key| {
                 key.provider_origin = Some(key.root)
+            }),
+            ("mapped IPv4 spelling", |key| {
+                key.local_ip = "::ffff:127.0.0.1".parse().unwrap();
+                key.remote_ip = "::ffff:8.8.8.8".parse().unwrap();
             }),
         ];
         for (label, change) in changes {
@@ -21484,7 +21782,7 @@ mod tests {
             );
         }
 
-        let changes: [ConnKeyChange; 7] = [
+        let changes: [ConnKeyChange; 8] = [
             ("inode", |key| key.inode += 1),
             ("transport", |key| key.proto = Proto::Udp),
             ("socket kind", |key| key.socket_kind = SocketKind::Listener),
@@ -21496,6 +21794,10 @@ mod tests {
                 key.remote_ip = "8.8.4.4".parse().unwrap()
             }),
             ("remote port", |key| key.remote_port += 1),
+            ("native IPv6", |key| {
+                key.local_ip = "2001:db8::1".parse().unwrap();
+                key.remote_ip = "2001:db8::2".parse().unwrap();
+            }),
         ];
         for (label, change) in changes {
             let mut current = original.clone();

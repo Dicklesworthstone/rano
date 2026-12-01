@@ -1,7 +1,7 @@
 #![cfg_attr(not(feature = "pcap"), allow(dead_code))]
 #![allow(clippy::collapsible_if)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::net::IpAddr;
 #[cfg(feature = "pcap")]
 use std::time::UNIX_EPOCH;
@@ -205,6 +205,16 @@ struct FlowMapping {
     ambiguous: bool,
 }
 
+impl FlowMapping {
+    fn lost_guard_floor(&self, now: SystemTime) -> Option<SystemTime> {
+        if self.inode.is_some() {
+            Some(now.max(self.last_seen).max(self.not_before.unwrap_or(now)))
+        } else {
+            self.not_before
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DnsExpiry {
     captured_at: SystemTime,
@@ -254,6 +264,11 @@ pub struct DomainCache {
     // watermark prevents retrospective lookups from treating forgotten names
     // or TTL versions as proof that a surviving candidate was unique.
     dns_history_lost_at: Option<SystemTime>,
+    // A forgotten inode or retirement guard cannot become a history-free flow
+    // again. Only subsequently created records inherit this conservative floor.
+    // Keep it for the session: clock rollback can make old capture times valid
+    // again even after their original wall-clock TTL elapsed.
+    sni_forgotten_before: Option<SystemTime>,
     last_cleanup: SystemTime,
     max_entries: usize,
 }
@@ -269,6 +284,7 @@ impl DomainCache {
             dns_entries: 0,
             dns_evicted: None,
             dns_history_lost_at: None,
+            sni_forgotten_before: None,
             last_cleanup: SystemTime::now(),
             max_entries,
         }
@@ -291,11 +307,21 @@ impl DomainCache {
                 // A new kernel socket cannot inherit an earlier association.
                 // Require a new capture after this reuse was actually observed.
                 record.mapping = None;
-                record.not_before = Some(now);
+                record.not_before = Some(
+                    now.max(record.last_seen)
+                        .max(record.not_before.unwrap_or(now)),
+                );
                 record.ambiguous = false;
             }
+            // A later attribution episode may supply a weaker ordinary poll
+            // floor for this same inode. Keep the strongest proven boundary.
+            record.not_before = Some(
+                record
+                    .not_before
+                    .map_or(not_before, |floor| floor.max(not_before)),
+            );
             record.inode = Some(inode);
-            record.last_seen = now;
+            record.last_seen = record.last_seen.max(now);
             if let Some(mapping) = &record.mapping {
                 let floor = record
                     .not_before
@@ -445,15 +471,30 @@ impl DomainCache {
     }
 
     pub fn retire_flow(&mut self, flow: FlowKey, inode: u64, observed_at: SystemTime) {
-        if let Some(record) = self.by_flow.get_mut(&flow.canonical()) {
-            if record.inode == Some(inode) {
-                record.mapping = None;
-                record.inode = None;
-                record.not_before = Some(observed_at);
-                record.last_seen = observed_at;
-                record.ambiguous = false;
-            }
+        let inherited_floor = self.sni_forgotten_before;
+        let record = self
+            .by_flow
+            .entry(flow.canonical())
+            .or_insert_with(|| FlowMapping {
+                mapping: None,
+                inode: None,
+                not_before: inherited_floor,
+                last_seen: observed_at,
+                ambiguous: false,
+            });
+        if record.inode.is_some_and(|bound| bound != inode) {
+            // The same poll may already have observed the replacement socket.
+            return;
         }
+        let floor = observed_at
+            .max(record.last_seen)
+            .max(record.not_before.unwrap_or(observed_at));
+        record.mapping = None;
+        record.inode = None;
+        record.not_before = Some(floor);
+        record.last_seen = floor;
+        record.ambiguous = false;
+        self.prune_if_needed();
     }
 
     pub fn apply_msg(&mut self, msg: PcapMsg) {
@@ -572,13 +613,24 @@ impl DomainCache {
         {
             return;
         }
-        let record = self.by_flow.entry(flow).or_insert_with(|| FlowMapping {
-            mapping: None,
-            inode: None,
-            not_before: None,
-            last_seen: now,
-            ambiguous: false,
-        });
+        let inherited_floor = self.sni_forgotten_before;
+        let record = match self.by_flow.entry(flow) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                // Reject before allocating: a stream of old mappings must not
+                // grow the cache or evict useful, continuously retained flows.
+                if inherited_floor.is_some_and(|floor| captured_at < floor) {
+                    return;
+                }
+                entry.insert(FlowMapping {
+                    mapping: None,
+                    inode: None,
+                    not_before: inherited_floor,
+                    last_seen: now,
+                    ambiguous: false,
+                })
+            }
+        };
         if record.not_before.is_some_and(|floor| captured_at < floor) {
             return;
         }
@@ -601,7 +653,7 @@ impl DomainCache {
             offline,
         };
         record.mapping = Some(mapping);
-        record.last_seen = now;
+        record.last_seen = record.last_seen.max(now);
         record.ambiguous = false;
         self.prune_if_needed();
     }
@@ -626,10 +678,19 @@ impl DomainCache {
                 self.forget_dns_history_through(now);
             }
             self.dns_entries = remaining;
+            let mut forgotten = self.sni_forgotten_before;
             self.by_flow.retain(|_, record| {
-                now.duration_since(record.last_seen)
-                    .is_ok_and(|elapsed| elapsed.as_secs() < SNI_TTL_SECS)
+                let retain = now
+                    .duration_since(record.last_seen)
+                    .map_or(true, |elapsed| elapsed.as_secs() < SNI_TTL_SECS);
+                if !retain {
+                    if let Some(floor) = record.lost_guard_floor(now) {
+                        forgotten = Some(forgotten.map_or(floor, |previous| previous.max(floor)));
+                    }
+                }
+                retain
             });
+            self.sni_forgotten_before = forgotten;
             self.last_cleanup = now;
         }
     }
@@ -700,7 +761,14 @@ impl DomainCache {
                     }
                 }
                 OldestKey::Flow(flow) => {
-                    self.by_flow.remove(&flow);
+                    if let Some(record) = self.by_flow.remove(&flow) {
+                        if let Some(floor) = record.lost_guard_floor(SystemTime::now()) {
+                            self.sni_forgotten_before = Some(
+                                self.sni_forgotten_before
+                                    .map_or(floor, |previous| previous.max(floor)),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3414,6 +3482,302 @@ mod tests {
     }
 
     #[test]
+    fn retirement_records_missing_and_unbound_flows_before_delayed_capture() {
+        let now = SystemTime::now();
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mapped = FlowKey {
+            local_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            remote_ip: "::ffff:192.0.2.10".parse().unwrap(),
+            ..tuple
+        };
+        for unbound in [false, true] {
+            let mut cache = DomainCache::with_max_entries(100);
+            let old_capture = now - Duration::from_secs(3);
+            if unbound {
+                cache.insert_sni(tuple, "old.test".to_string(), old_capture, false);
+                assert!(cache.by_flow[&tuple].inode.is_none());
+            }
+            let retired_at = now - Duration::from_secs(1);
+            cache.retire_flow(mapped, 11, retired_at);
+            let record = &cache.by_flow[&tuple];
+            assert!(record.mapping.is_none() && record.inode.is_none());
+            assert!(record.not_before.is_some_and(|floor| floor >= retired_at));
+            assert_eq!(cache.by_flow.len(), 1);
+            // The packet reaches the queue after the closing poll's drain.
+            cache.insert_sni(tuple, "late-old.test".to_string(), old_capture, false);
+            assert!(cache.lookup(mapped, 22, UNIX_EPOCH).hostname.is_none());
+            let fresh_at = SystemTime::now();
+            cache.insert_sni(tuple, "fresh.test".to_string(), fresh_at, false);
+            let evidence = cache.lookup(mapped, 22, UNIX_EPOCH);
+            assert_eq!(evidence.hostname.as_deref(), Some("fresh.test"));
+            assert_eq!(evidence.source, Some(DomainSource::Sni));
+            assert_eq!(evidence.captured_at, Some(fresh_at));
+        }
+    }
+
+    #[test]
+    fn retirement_preserves_a_differently_bound_replacement() {
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mut cache = DomainCache::with_max_entries(100);
+        let captured_at = SystemTime::now() - Duration::from_secs(1);
+        cache.insert_sni(tuple, "replacement.test".to_string(), captured_at, false);
+        cache.lookup(tuple, 22, UNIX_EPOCH);
+        let last_seen = cache.by_flow[&tuple].last_seen;
+        cache.retire_flow(tuple, 11, SystemTime::now());
+        let record = &cache.by_flow[&tuple];
+        assert_eq!(record.inode, Some(22));
+        assert_eq!(record.last_seen, last_seen);
+        assert_eq!(record.not_before, Some(UNIX_EPOCH));
+        assert_eq!(record.mapping.as_ref().unwrap().captured_at, captured_at);
+        assert!(cache.sni_forgotten_before.is_none());
+        assert_eq!(
+            cache
+                .lookup_observed(tuple, 22, UNIX_EPOCH, SystemTime::now())
+                .hostname
+                .as_deref(),
+            Some("replacement.test")
+        );
+    }
+
+    #[test]
+    fn evicted_sni_guards_leave_a_floor_for_recreated_records() {
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        for bound in [false, true] {
+            let now = SystemTime::now();
+            let old_capture = now - Duration::from_secs(3);
+            let mut cache = DomainCache::with_max_entries(2);
+            if bound {
+                cache.insert_sni(tuple, "old.test".to_string(), old_capture, false);
+                cache.lookup(tuple, 11, UNIX_EPOCH);
+            } else {
+                cache.retire_flow(tuple, 11, now - Duration::from_secs(1));
+            }
+            let previous_bound = cache.by_flow[&tuple].last_seen;
+            for local_port in [40002, 40003] {
+                cache.insert_sni(
+                    FlowKey {
+                        local_port,
+                        ..tuple
+                    },
+                    "unrelated.test".to_string(),
+                    SystemTime::now(),
+                    false,
+                );
+            }
+            assert!(!cache.by_flow.contains_key(&tuple));
+            let forgotten = cache.sni_forgotten_before.unwrap();
+            assert!(forgotten >= previous_bound);
+            let retained = cache.by_flow.len();
+            cache.insert_sni(tuple, "late-old.test".to_string(), old_capture, false);
+            assert!(!cache.by_flow.contains_key(&tuple));
+            assert_eq!(cache.by_flow.len(), retained);
+            // New retirement records inherit the lost boundary as well.
+            cache.retire_flow(tuple, 11, now - Duration::from_secs(10));
+            if let Some(record) = cache.by_flow.get(&tuple) {
+                assert_eq!(record.not_before, Some(forgotten));
+            } else {
+                // A backdated tombstone can itself be the oldest entry. Its
+                // eviction must preserve the inherited boundary globally.
+                assert_eq!(cache.sni_forgotten_before, Some(forgotten));
+            }
+            let fresh_at = SystemTime::now();
+            cache.insert_sni(tuple, "fresh.test".to_string(), fresh_at, false);
+            assert_eq!(
+                cache.lookup(tuple, 22, UNIX_EPOCH).hostname.as_deref(),
+                Some("fresh.test")
+            );
+            assert!(cache.dns_entries + cache.by_flow.len() <= 2);
+        }
+    }
+
+    #[test]
+    fn forgotten_sni_floor_does_not_restrict_continuously_retained_flows() {
+        let now = SystemTime::now();
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let retained = FlowKey {
+            local_port: 40002,
+            ..tuple
+        };
+        let mut cache = DomainCache::with_max_entries(3);
+        cache.retire_flow(tuple, 11, now - Duration::from_secs(10));
+        cache.insert_sni(
+            retained,
+            "retained.test".to_string(),
+            now - Duration::from_secs(20),
+            false,
+        );
+        for local_port in [40003, 40004] {
+            cache.insert_sni(
+                FlowKey {
+                    local_port,
+                    ..tuple
+                },
+                "unrelated.test".to_string(),
+                SystemTime::now(),
+                false,
+            );
+        }
+        assert!(!cache.by_flow.contains_key(&tuple));
+        assert!(cache.sni_forgotten_before.is_some());
+        assert!(cache.by_flow[&retained].not_before.is_none());
+        let delayed_at = now - Duration::from_secs(15);
+        assert!(delayed_at < cache.sni_forgotten_before.unwrap());
+        cache.insert_sni(
+            retained,
+            "later-retained.test".to_string(),
+            delayed_at,
+            false,
+        );
+        assert_eq!(
+            cache.lookup(retained, 22, UNIX_EPOCH).hostname.as_deref(),
+            Some("later-retained.test")
+        );
+    }
+
+    #[test]
+    fn future_sni_guards_survive_rollback_lookup_retirement_and_eviction() {
+        let now = SystemTime::now();
+        let future = now + Duration::from_secs(10);
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        for bound in [false, true] {
+            let mut cache = DomainCache::with_max_entries(2);
+            cache.retire_flow(tuple, 11, future);
+            cache.last_cleanup = future;
+            cache.maybe_cleanup(now);
+            assert_eq!(cache.by_flow[&tuple].not_before, Some(future));
+            if bound {
+                assert!(cache.lookup(tuple, 22, UNIX_EPOCH).hostname.is_none());
+                cache.lookup(tuple, 33, UNIX_EPOCH);
+                assert_eq!(cache.by_flow[&tuple].not_before, Some(future));
+            } else {
+                cache.retire_flow(tuple, 11, now);
+            }
+            assert_eq!(cache.by_flow[&tuple].last_seen, future);
+            for (local_port, seconds) in [(40002, 1), (40003, 2)] {
+                cache.retire_flow(
+                    FlowKey {
+                        local_port,
+                        ..tuple
+                    },
+                    44,
+                    future + Duration::from_secs(seconds),
+                );
+            }
+            assert!(!cache.by_flow.contains_key(&tuple));
+            assert_eq!(cache.sni_forgotten_before, Some(future));
+            cache.insert_sni(
+                tuple,
+                "pre-retirement.test".to_string(),
+                now - Duration::from_secs(1),
+                false,
+            );
+            assert!(!cache.by_flow.contains_key(&tuple));
+            assert_eq!(cache.by_flow.len(), 2);
+        }
+    }
+
+    #[test]
+    fn expired_sni_guards_are_not_forgotten_after_clock_rolls_back() {
+        let now = SystemTime::now();
+        let retired_at = now + Duration::from_secs(10);
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        for bound in [false, true] {
+            let mut cache = DomainCache::with_max_entries(2);
+            cache.retire_flow(tuple, 11, retired_at);
+            if bound {
+                cache.lookup(tuple, 22, UNIX_EPOCH);
+            }
+            cache.last_cleanup = retired_at;
+            // Advance past TTL, then model a clock rollback to the actual now.
+            cache.maybe_cleanup(retired_at + Duration::from_secs(SNI_TTL_SECS));
+            assert!(cache.by_flow.is_empty());
+            let forgotten = cache.sni_forgotten_before.unwrap();
+            assert!(forgotten >= retired_at);
+            cache.maybe_cleanup(now);
+            let old_capture = now - Duration::from_secs(1);
+            assert!(now.duration_since(old_capture).unwrap().as_secs() < SNI_TTL_SECS);
+            cache.insert_sni(tuple, "late-old.test".to_string(), old_capture, false);
+            assert!(cache.by_flow.is_empty());
+            assert_eq!(cache.sni_forgotten_before, Some(forgotten));
+        }
+    }
+
+    #[test]
+    fn retirement_pressure_and_rejected_deliveries_stay_within_the_cache_cap() {
+        let now = SystemTime::now();
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mut cache = DomainCache::with_max_entries(3);
+        cache.insert_dns(
+            tuple.remote_ip,
+            "fallback.test".to_string(),
+            now,
+            300,
+            false,
+        );
+        for local_port in 41000..41256 {
+            cache.retire_flow(
+                FlowKey {
+                    local_port,
+                    ..tuple
+                },
+                u64::from(local_port),
+                now - Duration::from_secs(1),
+            );
+            assert!(cache.dns_entries + cache.by_flow.len() <= 3);
+        }
+        assert_eq!(cache.dns_entries, 1);
+        let retained: std::collections::HashSet<_> = cache.by_flow.keys().copied().collect();
+        let forgotten = cache.sni_forgotten_before.unwrap();
+        for local_port in 45000..45512 {
+            cache.insert_sni(
+                FlowKey {
+                    local_port,
+                    ..tuple
+                },
+                "rejected.test".to_string(),
+                now - Duration::from_secs(2),
+                false,
+            );
+        }
+        assert_eq!(
+            cache
+                .by_flow
+                .keys()
+                .copied()
+                .collect::<std::collections::HashSet<_>>(),
+            retained
+        );
+        assert_eq!(cache.sni_forgotten_before, Some(forgotten));
+        assert_eq!(cache.dns_entries, 1);
+        cache.insert_sni(tuple, "fresh.test".to_string(), SystemTime::now(), false);
+        let fresh = cache.lookup(tuple, 99, UNIX_EPOCH);
+        assert_eq!(fresh.hostname.as_deref(), Some("fresh.test"));
+        assert_eq!(fresh.source, Some(DomainSource::Sni));
+        assert!(cache.dns_entries + cache.by_flow.len() <= 3);
+    }
+
+    #[test]
+    fn first_binding_preserves_its_floor_across_weaker_same_inode_lookups() {
+        let now = SystemTime::now();
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let first_observed = now - Duration::from_secs(1);
+        let stale_capture = now - Duration::from_secs(2);
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_sni(tuple, "old.test".to_string(), stale_capture, false);
+        assert!(cache.lookup(tuple, 22, first_observed).hostname.is_none());
+        assert_eq!(cache.by_flow[&tuple].not_before, Some(first_observed));
+        cache.insert_sni(tuple, "late-old.test".to_string(), stale_capture, false);
+        assert!(cache.lookup(tuple, 22, UNIX_EPOCH).hostname.is_none());
+        assert_eq!(cache.by_flow[&tuple].not_before, Some(first_observed));
+        let fresh_at = SystemTime::now();
+        cache.insert_sni(tuple, "fresh.test".to_string(), fresh_at, false);
+        assert_eq!(
+            cache.lookup(tuple, 22, UNIX_EPOCH).hostname.as_deref(),
+            Some("fresh.test")
+        );
+    }
+
+    #[test]
     fn captured_ttl_future_clock_and_observation_floor_are_enforced() {
         let now = SystemTime::now();
         let ip = "127.0.0.1".parse().unwrap();
@@ -3871,7 +4235,7 @@ mod tests {
         assert!(other.hostname.is_none() && !other.sni_ambiguous);
         assert_eq!(cache.by_flow[&tuple].inode, Some(22));
         assert_eq!(cache.by_flow[&tuple].last_seen, record_seen);
-        assert!(cache.by_flow[&tuple].not_before.is_none());
+        assert_eq!(cache.by_flow[&tuple].not_before, Some(UNIX_EPOCH));
         assert_eq!(
             cache.by_flow[&tuple].mapping.as_ref().unwrap().hostname,
             "bound.test"
@@ -3891,7 +4255,7 @@ mod tests {
             assert!(evidence.hostname.is_none() && !evidence.sni_ambiguous);
         }
         assert_eq!(cache.by_flow[&tuple].inode, Some(22));
-        assert!(cache.by_flow[&tuple].not_before.is_none());
+        assert_eq!(cache.by_flow[&tuple].not_before, Some(UNIX_EPOCH));
         assert_eq!(
             cache.lookup(tuple, 22, UNIX_EPOCH).hostname.as_deref(),
             Some("replacement.test"),
@@ -3925,6 +4289,7 @@ mod tests {
         assert_eq!(earlier.source, Some(DomainSource::Dns));
 
         cache.lookup(tuple, 22, UNIX_EPOCH);
+        let last_binding = cache.by_flow[&tuple].last_seen;
         let other = cache.lookup_observed(tuple, 11, UNIX_EPOCH, now);
         assert!(!other.sni_ambiguous);
         assert_eq!(other.source, Some(DomainSource::Dns));
@@ -3936,7 +4301,10 @@ mod tests {
         assert!(!retired.sni_ambiguous);
         assert!(cache.by_flow[&tuple].mapping.is_none());
         assert!(cache.by_flow[&tuple].inode.is_none());
-        assert_eq!(cache.by_flow[&tuple].not_before, Some(retired_at));
+        assert_eq!(
+            cache.by_flow[&tuple].not_before,
+            Some(retired_at.max(last_binding))
+        );
     }
 
     #[test]
@@ -4238,6 +4606,7 @@ mod tests {
             dns_entries: 0,
             dns_evicted: None,
             dns_history_lost_at: None,
+            sni_forgotten_before: None,
             last_cleanup: SystemTime::now(),
             max_entries: 3,
         };

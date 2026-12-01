@@ -342,7 +342,12 @@ or after the first successful socket observation and at or before the last one;
 reconciliation never binds an absent inode or changes a replacement socket's
 cache entry. A newly observed inode reusing an active TCP tuple must wait for
 fresh evidence after reuse is observed, even if the old cache binding was absent
-or evicted. DNS evidence remains IP-scoped and is evaluated at the last socket
+or evicted. Retiring a TCP connection records a boundary even when its hostname
+mapping has not arrived, so a packet queued during the closing poll cannot name
+a replacement in a later poll. These records share the configured cache cap;
+when a recorded boundary is evicted or cleaned up, newly created flow records
+inherit a conservative time floor. A backward clock does not erase that boundary.
+DNS evidence remains IP-scoped and is evaluated at the last socket
 observation. Forgotten DNS versions, expired-history cleanup and cache eviction
 make historical candidate sets incomplete rather than establishing a unique name.
 
