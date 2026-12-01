@@ -1389,6 +1389,15 @@ SQLite records still follow the normal current-poll accounting, and the run
 reports `stdout_failed` with a nonzero exit status. While monitoring continues,
 slow readers retain ordinary backpressure without an unbounded output queue.
 
+On Unix, a requested `--log-file` that names a FIFO requires a reader to be open
+before startup. Without one, monitoring fails promptly with an actionable error.
+If that reader later stops consuming data, SIGINT or SIGTERM cancels a blocked
+log write. The failed sink stops receiving records, the summary reports
+`log_failed`, and the run exits unsuccessfully. Already observed events still
+finish their SQLite accounting and session finalization; writable stdout still
+receives the final summary. A cancelled file-log write can leave a partial
+record in the failed stream.
+
 ### Provider Configuration (`rano.toml`)
 
 Customize provider pattern matching without recompiling. rano searches for config at:

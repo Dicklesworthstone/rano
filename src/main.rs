@@ -1800,12 +1800,27 @@ struct LogWriter {
 
 impl LogWriter {
     fn write_line(&self, line: &str) {
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
         let result = self
             .file
             .lock()
             .map_err(|_| "file log lock poisoned".to_string())
-            .and_then(|mut file| {
-                writeln!(file, "{}", line).map_err(|err| format!("file log write failed: {}", err))
+            .and_then(|file| {
+                // An owned log descriptor has its own status flags. Keep the
+                // whole record under this mutex while shutdown can cancel a
+                // stalled reader, then let the current poll reach SQLite.
+                #[cfg(unix)]
+                let result = with_cancellable_fd_writer(&*file, &RUNNING, |writer| {
+                    writeln!(writer, "{}", line)
+                });
+                #[cfg(not(unix))]
+                let result = {
+                    let mut file = &*file;
+                    writeln!(file, "{}", line)
+                };
+                result.map_err(|err| format!("file log write failed: {}", err))
             });
         if let Err(err) = result {
             self.record_failure(&err);
@@ -7447,10 +7462,7 @@ fn open_log_writer(
                 .map_err(|err| format!("cannot create log directory {}: {}", dir.display(), err))?;
         }
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let file = open_output_file(OpenOptions::new().create(true).append(true), &path)
         .map_err(|err| format!("cannot open requested log {}: {}", path.display(), err))?;
     // Check the descriptor too: a hard link or a changed symlink must not
     // bypass the pre-open path check. No bytes have been appended yet.
@@ -19584,6 +19596,61 @@ mod tests {
         writer.warning("controlled write failure");
         writer.flush();
         assert!(writer.failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn requested_fifo_log_requires_reader_and_preserves_records() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let path = directory.join("events.fifo");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo is a NUL-terminated path in this test's own directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let args = MonitorArgs {
+            no_sqlite: true,
+            log_file: Some(path.clone()),
+            ..MonitorArgs::default()
+        };
+        let error = open_log_writer(&args, "disabled", LogFormat::Json)
+            .err()
+            .expect("a FIFO without a reader must fail before monitoring starts");
+        assert!(error.contains("cannot open requested log"), "{error}");
+        assert!(error.contains("reader"), "{error}");
+
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let reader_flags = monitor_test_fd_flags(&reader);
+        let writer = open_log_writer(&args, "disabled", LogFormat::Json)
+            .unwrap()
+            .expect("a live FIFO reader must remain a supported log destination");
+        assert_ne!(
+            monitor_test_fd_flags(&*writer.file.lock().unwrap()) & libc::O_NONBLOCK,
+            0,
+            "the owned descriptor must not block inside a kernel write"
+        );
+        writer.write_record(
+            r#"{"event":"connect","proof":"reader ready"}"#,
+            "connect reader ready",
+        );
+        writer.warning("retained diagnostic");
+        writer.flush();
+        let expected = concat!(
+            "{\"event\":\"connect\",\"proof\":\"reader ready\"}\n",
+            "{\"type\":\"warning\",\"message\":\"retained diagnostic\"}\n"
+        );
+        let mut received = vec![0; expected.len()];
+        reader.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected.as_bytes());
+        assert!(!writer.failed.load(Ordering::Relaxed));
+        assert_eq!(monitor_test_fd_flags(&reader), reader_flags);
+        drop(writer);
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

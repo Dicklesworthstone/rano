@@ -1013,6 +1013,238 @@ finally:
 PY
 # END OUTPUT_BACKPRESSURE_REGRESSION
 
+# BEGIN FILE_LOG_BACKPRESSURE_REGRESSION
+e2e_section "Requested FIFO logs fail promptly or cancel stalled writes without losing SQLite events"
+/usr/bin/python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_FILE_LOG_BACKPRESSURE_BASELINE:-}" <<'PY' || e2e_fail "file log backpressure regression failed; inspect retained captures"
+import array
+import fcntl
+import hashlib
+import json
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+assert sys.platform == 'linux', 'FIFO log qualification requires Linux pipe sizing and FIONREAD'
+root = Path(tempfile.mkdtemp(prefix='file-log-backpressure-', dir=sys.argv[2]))
+print(f'  retained FIFO log fixtures={root}', flush=True)
+holder_code = '''import json,socket,sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());accepted,_=server.accept()
+print(json.dumps({'endpoints':[[*s.getsockname(),*s.getpeername()] for s in [client,accepted]]}),flush=True)
+sys.stdin.read(1)
+'''
+holder = subprocess.Popen(['/usr/bin/python3', '-u', '-c', holder_code, 'claude', 'x' * 32768],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+monitor = None
+
+def queued(fd):
+    available = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, available, True)
+    return available[0]
+
+def complete_records(path):
+    if not path.exists(): return []
+    return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')]
+
+try:
+    assert select.select([holder.stdout], [], [], 5)[0], 'socket holder did not become ready'
+    manifest = json.loads(holder.stdout.readline())
+    expected = {(holder.pid, 'tcp', *endpoint) for endpoint in manifest['endpoints']}
+    assert len(expected) == 2, 'holder did not establish two distinct TCP endpoints'
+    (root / 'holder.json').write_text(json.dumps({'pid': holder.pid, 'benign_argument_bytes': 32768, **manifest}, indent=2))
+    variants = []
+    if sys.argv[3]: variants.append(('baseline', str(Path(sys.argv[3]).resolve()), True))
+    variants.append(('candidate', str(Path(sys.argv[1]).resolve()), False))
+    for variant, binary, baseline in variants:
+        assert Path(binary).is_file() and os.access(binary, os.X_OK), f'{variant}: missing executable {binary}'
+        binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+        for name in ('no-reader', 'stalled-reader', 'draining-reader'):
+            case = root / f'{variant}-{name}'; case.mkdir()
+            database = case / 'events.sqlite'
+            fifo = case / 'log.fifo'; os.mkfifo(fifo)
+            reader = writer = None
+            captured = bytearray()
+            monitor = None
+            result = {'variant': variant, 'case': name, 'binary': binary, 'binary_sha256': binary_sha256}
+
+            def save_result():
+                (case / 'result.json').write_text(json.dumps(result, indent=2))
+
+            def database_state():
+                if not database.exists(): return None
+                with sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1) as conn:
+                    conn.execute('BEGIN')
+                    return {'events': conn.execute('SELECT count(*) FROM events').fetchone()[0],
+                            'sessions': conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchall()}
+
+            def drain_until_exit():
+                deadline = time.monotonic() + 15
+                while monitor.poll() is None or queued(reader):
+                    assert time.monotonic() < deadline, f'{variant}-{name}: did not finish after the reader resumed'
+                    if select.select([reader], [], [], 0.05)[0]:
+                        captured.extend(os.read(reader, 65536))
+                monitor.wait(timeout=5)
+
+            try:
+                assert holder.poll() is None, f'{variant}-{name}: real socket holder exited early'
+                prefix = b''
+                if name != 'no-reader':
+                    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                    assert fcntl.fcntl(reader, fcntl.F_SETPIPE_SZ, 4096) == 4096
+                    # This independent writer keeps the FIFO open and provides
+                    # known pressure before the observer writes its first event.
+                    writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    result['parent_writer_flags'] = fcntl.fcntl(writer, fcntl.F_GETFL)
+                    if name == 'stalled-reader':
+                        prefix = b'p' * 4096
+                        assert os.write(writer, prefix) == len(prefix)
+                command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
+                    '--once', '--no-banner', '--domain-mode', 'ptr', '--json', '--interval-ms', '20',
+                    '--stats-interval-ms', '0', '--sqlite', str(database), '--log-file', str(fifo),
+                    '--log-format', 'json', '--db-batch-size', '200', '--db-flush-ms', '60000',
+                    '--db-queue-max', '1000', '--color', 'never']
+                result['command'] = command
+                save_result()
+                with (case / 'stdout.jsonl').open('wb') as output, (case / 'stderr.txt').open('wb') as errors:
+                    started = time.monotonic()
+                    monitor = subprocess.Popen(command, stdout=output, stderr=errors)
+                    if name == 'no-reader':
+                        try: monitor.wait(timeout=1)
+                        except subprocess.TimeoutExpired: pass
+                        result['startup_wait_seconds'] = time.monotonic() - started
+                        result['still_running_without_reader'] = monitor.poll() is None
+                        if baseline:
+                            assert monitor.poll() is None, 'baseline did not reproduce its blocking FIFO open'
+                            monitor.send_signal(signal.SIGTERM)
+                            try: monitor.wait(timeout=1)
+                            except subprocess.TimeoutExpired: pass
+                            result['still_running_after_signal'] = monitor.poll() is None
+                            save_result()
+                            assert monitor.poll() is None, 'baseline unexpectedly cancelled its blocking FIFO open'
+                            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                            drain_until_exit()
+                            assert monitor.returncode == 0, 'baseline did not recover after a reader was attached'
+                        else:
+                            assert monitor.returncode == 1, 'unavailable FIFO log did not fail promptly with a controlled status'
+                    elif name == 'stalled-reader':
+                        deadline = time.monotonic() + 15
+                        while time.monotonic() < deadline:
+                            assert monitor.poll() is None, f'{variant}-{name}: exited before the first blocked file event'
+                            if any(row.get('event') == 'connect' for row in complete_records(case / 'stdout.jsonl')): break
+                            time.sleep(0.01)
+                        else:
+                            raise AssertionError(f'{variant}-{name}: no real endpoint reached the stalled log')
+                        result['queued_before_signal'] = queued(reader)
+                        assert result['queued_before_signal'] == len(prefix), 'FIFO was not completely full'
+                        result['before_signal'] = database_state()
+                        assert result['before_signal']['events'] == 0 and result['before_signal']['sessions'][0][0] is None, \
+                            'fixture did not block inside the first observed endpoint'
+                        monitor.send_signal(signal.SIGTERM)
+                        sent = time.monotonic()
+                        try: monitor.wait(timeout=1 if baseline else 6.25)
+                        except subprocess.TimeoutExpired: pass
+                        result['signal_wait_seconds'] = time.monotonic() - sent
+                        result['still_running_after_signal'] = monitor.poll() is None
+                        result['after_wait'] = database_state()
+                        result['queued_after_wait'] = queued(reader)
+                        result['drained_before_exit'] = False
+                        save_result()
+                        assert result['queued_after_wait'] == len(prefix), 'reader progressed before the shutdown assertion'
+                        if baseline:
+                            assert monitor.poll() is None and result['after_wait']['sessions'][0][0] is None, \
+                                'baseline did not reproduce its blocked, unfinalized shutdown'
+                            assert result['after_wait']['events'] == 0, 'baseline accounted for the blocked endpoint'
+                            result['drained_before_exit'] = True
+                            drain_until_exit()
+                            assert monitor.returncode == 0, 'baseline did not finish after the reader resumed'
+                        else:
+                            assert monitor.returncode == 1, 'stalled FIFO log prevented controlled unsuccessful shutdown'
+                            assert result['after_wait']['sessions'][0][0], 'candidate exited before finalizing SQLite'
+                    else:
+                        drain_until_exit()
+                        assert monitor.returncode == 0, 'healthy FIFO reader caused an unsuccessful monitor exit'
+                result['exit_code'] = monitor.returncode
+                if writer is not None:
+                    assert fcntl.fcntl(writer, fcntl.F_GETFL) == result['parent_writer_flags'], 'independent FIFO writer flags changed'
+                    os.close(writer); writer = None
+                if reader is not None:
+                    while queued(reader): captured.extend(os.read(reader, 65536))
+                (case / 'fifo-bytes.bin').write_bytes(captured)
+                diagnostic = (case / 'stderr.txt').read_text()
+                assert 'panicked' not in diagnostic, f'{variant}-{name}: file-log failure panicked'
+                stdout_bytes = (case / 'stdout.jsonl').read_bytes()
+                assert stdout_bytes.endswith(b'\n'), f'{variant}-{name}: incomplete stdout record'
+                records = [json.loads(line) for line in stdout_bytes.splitlines()]
+                if name == 'no-reader' and not baseline:
+                    assert 'log' in diagnostic.lower() and 'reader' in diagnostic.lower(), 'missing actionable no-reader diagnostic'
+                    assert any(row.get('type') == 'error' for row in records), 'missing structured startup error'
+                    assert not any(row.get('event') == 'connect' for row in records), 'unavailable requested sink started monitoring'
+                else:
+                    expected_count = 0 if name == 'no-reader' else 2
+                    events = [row for row in records if row.get('event') == 'connect']
+                    summaries = [row['summary'] for row in records if 'summary' in row]
+                    assert len(events) == expected_count and len(summaries) == 1, 'lost stdout events or final summary'
+                    summary = summaries[0]; result['summary'] = summary
+                    failed = name == 'stalled-reader' and not baseline
+                    assert summary['connects'] == summary['active'] == summary['peak_active'] == expected_count and summary['closes'] == 0, summary
+                    assert summary['log_failed'] == failed and not summary['stdout_failed'], summary
+                    assert summary['observation_errors'] == 0, summary
+                    accounting = summary['sqlite']
+                    assert accounting['observed'] == accounting['persisted'] == expected_count and summary['sqlite_dropped'] == 0, accounting
+                    assert not accounting['failed'] and all(accounting[key] == 0 for key in ('queue_lost', 'write_lost', 'metadata_lost')), accounting
+                    if failed:
+                        assert diagnostic.count('file log write failed:') == 1, 'missing or repeated actionable file-log failure'
+                        assert bytes(captured) == prefix, 'failed sink unexpectedly received complete current-poll records'
+                    else:
+                        payload = bytes(captured)[len(prefix):]
+                        assert payload.endswith(b'\n'), 'healthy or resumed FIFO lost its final record'
+                        file_records = [json.loads(line) for line in payload.splitlines()]
+                        assert [row for row in file_records if row.get('event') == 'connect'] == events, 'FIFO event semantics differ from stdout'
+                        assert [row['summary'] for row in file_records if 'summary' in row] == [summary], 'FIFO lost or changed its summary'
+                    if events:
+                        assert all('x' * 32768 in row['cmdline'] for row in events), 'large benign argv absent from observed events'
+                        assert {(row['pid'], row['proto'], *row['local'].split(':'), *row['remote'].split(':')) for row in events} == {
+                            (pid, proto, local_ip, str(local_port), remote_ip, str(remote_port))
+                            for pid, proto, local_ip, local_port, remote_ip, remote_port in expected}, 'stdout endpoint identities differ from held sockets'
+                    with sqlite3.connect(database) as conn:
+                        stored = conn.execute("SELECT pid,proto,local_ip,local_port,remote_ip,remote_port FROM events WHERE event='connect'").fetchall()
+                        assert len(stored) == expected_count and set(stored) == (expected if expected_count else set()), 'SQLite lost observed endpoints'
+                        assert conn.execute('SELECT count(*) FROM events').fetchone()[0] == expected_count
+                        session = conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchone()
+                        assert session[0] and session[1:] == (expected_count, 0), 'session finalization or counters missing'
+                        assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone() == (expected_count, expected_count, 0, 0, 0, 0)
+                        assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+                result['passed'] = True
+                save_result()
+                print(f'  PASS {variant}-{name}: exit={monitor.returncode}, no unreported SQLite loss', flush=True)
+            except BaseException as error:
+                result['failure'] = str(error)
+                save_result()
+                raise
+            finally:
+                if monitor is not None and monitor.poll() is None:
+                    monitor.kill(); monitor.wait(timeout=5)
+                if reader is not None:
+                    while queued(reader): captured.extend(os.read(reader, 65536))
+                    (case / 'fifo-bytes.bin').write_bytes(captured)
+                    os.close(reader)
+                if writer is not None: os.close(writer)
+finally:
+    if holder.poll() is None:
+        holder.stdin.write(b'q'); holder.stdin.flush()
+        try: holder.wait(timeout=5)
+        except subprocess.TimeoutExpired: holder.kill(); holder.wait(timeout=5)
+    holder.stdin.close(); holder.stdout.close(); holder.stderr.close()
+PY
+# END FILE_LOG_BACKPRESSURE_REGRESSION
+
 # =============================================================================
 # Summary
 # =============================================================================
