@@ -857,5 +857,216 @@ finally:
     if holder.poll() is None:holder.stdin.write('x');holder.stdin.flush();holder.wait(timeout=5)
 PY
 
+e2e_section "Closing and shutdown reconcile capture inside the observed socket interval"
+/usr/bin/python3 - "$RANO" "$E2E_OUTPUT_DIR" <<'PY' || e2e_fail "capture close/shutdown reconciliation failed; inspect retained fixtures"
+import os, pathlib, subprocess, sys, tempfile
+
+binary = str(pathlib.Path(sys.argv[1]).resolve())
+root = pathlib.Path(tempfile.mkdtemp(prefix='capture-final-', dir=sys.argv[2]))
+print(f'retained fixtures={root}', flush=True)
+helper = root / 'capture-final.py'
+helper.write_text(r'''
+import datetime, hashlib, json, os, pathlib, signal, socket, sqlite3, ssl, struct, subprocess, sys, time
+
+binary = sys.argv[1]; root = pathlib.Path(sys.argv[2]); baseline = sys.argv[3]
+subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+environment = dict(os.environ); environment.pop('RANO_PCAP_FILE', None)
+
+def walltime():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def epoch(timestamp):
+    return datetime.datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp()
+
+def client_hello(hostname):
+    output = ssl.MemoryBIO()
+    session = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), output, server_hostname=hostname)
+    try: session.do_handshake()
+    except ssl.SSLWantReadError: pass
+    return output.read()
+
+def dns_response(hostname):
+    name = b''.join(bytes([len(label)]) + label.encode('ascii') for label in hostname.split('.')) + b'\0'
+    message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + name
+               + struct.pack('!HH', 1, 1) + b'\xc0\x0c'
+               + struct.pack('!HHIH', 1, 1, 60, 4) + socket.inet_aton('127.0.0.1'))
+    return struct.pack('!H', len(message)) + message
+
+def exercise(executable, label, source, closing, observed, repaired):
+    executable = str(pathlib.Path(executable).resolve(strict=True))
+    case = root / label; case.mkdir()
+    database = case / 'events.sqlite'; file_log = case / 'events.file.jsonl'
+    output_path = case / 'stdout.jsonl'; error_path = case / 'stderr'
+    hostname = label + '.fixture.test'; interval_ms = 3000
+    listener = socket.socket(); listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(('127.0.0.1', 443 if source == 'sni' else 53)); listener.listen()
+    command = [executable, '--no-config', '--pid', str(os.getpid()), '--no-descendants',
+        '--no-udp', '--no-dns', '--no-alerts', '--no-banner', '--json', '--pcap',
+        '--pcap-interface', 'lo', '--interval-ms', str(interval_ms), '--stats-interval-ms', '0',
+        '--sqlite', str(database), '--log-file', str(file_log), '--log-format', 'json']
+    receipt = {'command': command, 'pid': os.getpid(), 'expected_hostname': hostname,
+        'source': source, 'closing': closing, 'captured_inside_observation': observed,
+        'binary_sha256': hashlib.sha256(pathlib.Path(executable).read_bytes()).hexdigest()}
+    monitor = None; sockets = []
+    with output_path.open('w') as output, error_path.open('w') as errors:
+        def snapshot():
+            if not database.exists(): return None, []
+            try:
+                with sqlite3.connect(database, timeout=1) as connection:
+                    connection.row_factory = sqlite3.Row
+                    session = connection.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+                    rows = connection.execute('SELECT event,pid,domain,domain_source,ownership_json,observation_id FROM events ORDER BY id').fetchall()
+                    return dict(session) if session else None, [dict(row) for row in rows]
+            except sqlite3.OperationalError: return None, []
+        def await_snapshot(predicate, reason):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                assert monitor.poll() is None, f'{label}: observer exited before {reason}: ' + error_path.read_text()
+                state, rows = snapshot()
+                if predicate(state, rows): return state, rows
+                time.sleep(.025)
+            raise AssertionError(f'{label}: timeout waiting for {reason}; last={(state, rows)}')
+        def send_bytes(sender, receiver, payload):
+            sender.sendall(payload); received = b''
+            while len(received) < len(payload):
+                chunk = receiver.recv(len(payload) - len(received))
+                assert chunk, f'{label}: peer closed during real transport'
+                received += chunk
+            assert received == payload, f'{label}: wire payload differs'
+        try:
+            monitor = subprocess.Popen(command, stdout=output, stderr=errors, env=environment)
+            # Capture must be running before SYN: fragmented streams require an
+            # independently observed TCP sequence anchor.
+            await_snapshot(lambda state, rows: state and state['last_poll_ts']
+                           and state['poll_valid'] == 1 and not rows, 'initial empty poll')
+            time.sleep(.15)
+            client = socket.create_connection(listener.getsockname()); peer, _ = listener.accept()
+            sockets = [client, peer]; listener.close()
+            for sock in sockets:
+                sock.settimeout(5)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            inodes = {os.readlink(f'/proc/self/fd/{sock.fileno()}')[8:-1] for sock in sockets}
+            client_inode = os.readlink(f'/proc/self/fd/{client.fileno()}')[8:-1]
+            assert len(inodes) == 2 and all(inode.isdigit() for inode in inodes), 'fixture needs two physical sockets'
+            state, initial = await_snapshot(lambda state, rows: state and state['active_at_poll'] == 2
+                and state['poll_valid'] == 1 and len(rows) == 2, 'two sampled endpoints')
+            assert all(row['event'] == 'connect' and row['domain'] == 'unknown'
+                       and row['domain_source'] is None for row in initial), f'{label}: initial evidence was not unresolved'
+            original_ids = {json.loads(row['ownership_json'])['inode']: row['observation_id'] for row in initial}
+            assert set(original_ids) == inodes and len(set(original_ids.values())) == 2 and all(original_ids.values()), 'actual endpoint identities missing'
+            receipt.update(inodes=sorted(inodes), original_ids=original_ids, opening_poll=state['last_poll_ts'])
+            payload = client_hello(hostname) if source == 'sni' else dns_response(hostname)
+            (case / 'transport-payload.bin').write_bytes(payload)
+            sender, receiver = (client, peer) if source == 'sni' else (peer, client)
+            first_packet_begin = walltime()
+            if observed:
+                # First-byte capture time is retained by TCP reassembly. Keep
+                # this incomplete message across another real /proc sample.
+                send_bytes(sender, receiver, payload[:20])
+                first_packet_end = walltime()
+                opening_poll = state['last_poll_ts']
+                state, rows = await_snapshot(lambda state, rows: state
+                    and state['last_poll_ts'] != opening_poll
+                    and epoch(state['last_poll_ts']) > epoch(first_packet_end) + .3
+                    and state['active_at_poll'] == 2 and state['poll_valid'] == 1,
+                    'held endpoints after the first captured bytes')
+                assert rows == initial, f'{label}: incomplete message unexpectedly supplied a hostname'
+                completion_started = walltime()
+                send_bytes(sender, receiver, payload[20:])
+            else:
+                # An entire new message after the last sample is insufficient
+                # evidence for a closing inode, even when its tuple matches.
+                first_packet_end = walltime(); completion_started = first_packet_begin
+                send_bytes(sender, receiver, payload)
+            final_observed_poll = state['last_poll_ts']
+            receipt.update(first_packet_begin=first_packet_begin, first_packet_end=first_packet_end,
+                           completion_started=completion_started, final_observed_poll=final_observed_poll)
+            time.sleep(.35)
+            unchanged, rows = snapshot()
+            assert unchanged == state and rows == initial, f'{label}: a normal poll reconciled before the boundary under test'
+            assert time.time() - epoch(final_observed_poll) < interval_ms / 1000 * .75, f'{label}: boundary missed its polling window'
+            if closing:
+                for sock in sockets: sock.close()
+                receipt['closed_at'] = walltime()
+                await_snapshot(lambda state, rows: state and state['active_at_poll'] == 0
+                    and state['poll_valid'] == 1 and len(rows) == 4, 'two physical endpoint closes')
+            receipt['signalled_at'] = walltime()
+            (case / 'fixture.json').write_text(json.dumps(receipt, indent=2))
+            monitor.send_signal(signal.SIGTERM)
+            assert monitor.wait(timeout=15) == 0, f'{label}: unhealthy finalization: ' + error_path.read_text()
+        finally:
+            (case / 'fixture.json').write_text(json.dumps(receipt, indent=2))
+            if monitor is not None and monitor.poll() is None:
+                monitor.send_signal(signal.SIGTERM)
+                try: monitor.wait(timeout=15)
+                except subprocess.TimeoutExpired: monitor.kill(); monitor.wait(timeout=5)
+            for sock in sockets: sock.close()
+            listener.close()
+
+    records = list(map(json.loads, output_path.read_text().splitlines()))
+    summaries = [row['summary'] for row in records if 'summary' in row]
+    assert len(summaries) == 1, f'{label}: missing final health'
+    summary = summaries[0]; health = summary['pcap']
+    assert summary['domain_mode'] == 'pcap' and health['state'] == 'stopped' and not health['offline'], f'{label}: real live capture required'
+    assert health['packets'] >= health['mappings'] >= 1 and health['mappings'] == health['delivered'] == health['drained'], f'{label}: actual message never parsed and drained'
+    assert health['mapping_lost'] == 0 and not health['unhealthy'], f'{label}: capture degraded'
+    close_count = 2 if closing else 0; event_count = 2 + close_count
+    assert (summary['connects'], summary['closes'], summary['active'], summary['observation_errors']) == (2, close_count, 2 - close_count, 0), f'{label}: lifecycle counts changed'
+    durable = summary['sqlite']
+    assert (durable['observed'], durable['persisted'], durable['queue_lost'], durable['write_lost'], durable['metadata_lost']) == (event_count, event_count, 0, 0, 0) and not durable['failed'], f'{label}: durable accounting changed'
+    assert not summary['stdout_failed'] and not summary['log_failed'], f'{label}: output lost'
+    attributed = (inodes if source == 'dns' else {client_inode}) if repaired and observed else set()
+    events = [row for row in records if 'event' in row]
+    updates = [row for row in events if row['event'] == 'domain_update']
+    assert len([row for row in events if row['event'] == 'connect']) == 2 and len([row for row in events if row['event'] == 'close']) == close_count, f'{label}: missing real endpoint events'
+    assert len(updates) == len(attributed) and len(events) == event_count + len(attributed), f'{label}: correction missing or synthetic connection emitted'
+    assert {json.loads(row['ownership_json'])['inode'] for row in updates} == attributed, f'{label}: correction targeted wrong inode'
+    for row in events:
+        owner = json.loads(row['ownership_json']); inode = owner['inode']
+        assert inode in inodes and owner['observation_id'] == original_ids[inode], f'{label}: live observation identity changed'
+        named = inode in attributed and row['event'] != 'connect'
+        assert row['domain'] == (hostname if named else 'unknown') and row.get('domain_source') == (source if named else None), f'{label}: wrong live evidence'
+    logged = list(map(json.loads, file_log.read_text().splitlines()))
+    assert [row for row in logged if 'event' in row] == events, f'{label}: file and stdout events differ'
+    assert next(row['summary'] for row in logged if 'summary' in row) == summary, f'{label}: final sink summaries differ'
+    state, rows = snapshot()
+    assert len(rows) == event_count and state['active_at_poll'] == 2 - close_count and state['poll_valid'] == 1, f'{label}: durable lifecycle changed'
+    identities = {}
+    for row in rows:
+        owner = json.loads(row['ownership_json']); inode = owner['inode']; evidence = owner['domain_evidence']
+        assert inode in inodes and row['pid'] == os.getpid() and owner['observation_id'] == row['observation_id'] == original_ids[inode], f'{label}: durable ownership changed'
+        named = inode in attributed
+        assert row['domain'] == (hostname if named else 'unknown') and row['domain_source'] == (source if named else None), f'{label}: opening or close correction missing'
+        assert evidence['scope'] == (('socket-tuple' if source == 'sni' else 'host-ip') if named else 'unresolved'), f'{label}: incorrect evidence scope'
+        assert evidence['capture_kind'] == ('live' if named else 'none'), f'{label}: incorrect capture provenance'
+        if named:
+            captured = epoch(evidence['captured_at'])
+            assert epoch(first_packet_begin) - .25 <= captured <= epoch(first_packet_end) + .25, f'{label}: mapping lost first-byte capture time'
+            assert captured < epoch(completion_started) and captured <= epoch(final_observed_poll), f'{label}: hostname came from outside observed interval'
+        identities.setdefault((inode, row['observation_id']), []).append(row['event'])
+    assert len(identities) == 2 and all(sequence == (['connect', 'close'] if closing else ['connect']) for sequence in identities.values()), f'{label}: observation rows duplicated'
+    print(f'PASS {label}: actual captured {source}, observed-interval evidence, exact endpoint counts and live/file/SQLite identity', flush=True)
+
+for source in ['sni', 'dns']:
+    for closing in [True, False]:
+        boundary = 'close' if closing else 'shutdown'
+        exercise(binary, f'candidate-{source}-{boundary}', source, closing, True, True)
+        if baseline:
+            exercise(baseline, f'baseline-{source}-{boundary}', source, closing, True, False)
+for closing in [True, False]:
+    exercise(binary, 'outside-observation-' + ('close' if closing else 'shutdown'), 'sni', closing, False, True)
+''')
+environment = dict(os.environ); environment.pop('RANO_PCAP_FILE', None)
+baseline = os.environ.get('RANO_PCAP_RECONCILE_BASELINE', '')
+if baseline: baseline = str(pathlib.Path(baseline).resolve(strict=True))
+prefix = ['sudo', '-n'] if os.geteuid() else []
+result = subprocess.run([*prefix, 'unshare', '-n', '--', '/usr/bin/python3', str(helper),
+                         binary, str(root), baseline, 'claude'],
+                        capture_output=True, text=True, env=environment, timeout=190)
+(root / 'helper.stdout').write_text(result.stdout); (root / 'helper.stderr').write_text(result.stderr)
+assert result.returncode == 0, f'capture boundary proof failed: {result.stdout} {result.stderr}'
+print(result.stdout, flush=True)
+PY
+
 e2e_section "Summary"
 e2e_info "Actual pcap attribution, bounded replay, health and fallback checks passed; fixtures retained"

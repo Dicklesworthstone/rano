@@ -246,6 +246,10 @@ pub struct DomainCache {
     // groups created after an eviction inherit its uncertainty; groups retained
     // continuously still contain every observed, unexpired candidate for that IP.
     dns_evicted: Option<DnsExpiry>,
+    // Live answers retain only their latest version. A single conservative
+    // watermark prevents retrospective lookups from treating forgotten names
+    // or TTL versions as proof that a surviving candidate was unique.
+    dns_history_lost_at: Option<SystemTime>,
     last_cleanup: SystemTime,
     max_entries: usize,
 }
@@ -260,6 +264,7 @@ impl DomainCache {
             by_ip: HashMap::new(),
             dns_entries: 0,
             dns_evicted: None,
+            dns_history_lost_at: None,
             last_cleanup: SystemTime::now(),
             max_entries,
         }
@@ -311,6 +316,82 @@ impl DomainCache {
         let now = SystemTime::now();
         self.maybe_cleanup(now);
         self.dns_evidence(ip, now)
+    }
+
+    /// Reconcile delayed evidence with a TCP socket's completed observation
+    /// interval. Unlike `lookup`, this never claims an inode, refreshes a flow,
+    /// clears a replacement socket's evidence, or runs cache cleanup.
+    ///
+    /// Callers must bound the interval by actual successful socket observations.
+    /// Capture after the last observation cannot establish which socket used a
+    /// subsequently reusable tuple, even if an old inode is still bound here.
+    pub fn lookup_observed(
+        &self,
+        flow: FlowKey,
+        inode: u64,
+        not_before: SystemTime,
+        observed_through: SystemTime,
+    ) -> DomainEvidence {
+        if observed_through < not_before || observed_through > SystemTime::now() {
+            return DomainEvidence::default();
+        }
+        let flow = flow.canonical();
+        let mut evidence = self.lookup_dns_observed(flow.remote_ip, observed_through);
+        if let Some(record) = self.by_flow.get(&flow) {
+            if record.inode.is_some_and(|bound| bound != inode) {
+                return evidence;
+            }
+            let floor = record
+                .not_before
+                .map_or(not_before, |floor| floor.max(not_before));
+            if let Some(mapping) = &record.mapping {
+                if mapping.captured_at >= floor && !is_expired(mapping, observed_through) {
+                    evidence.sni_ambiguous = record.ambiguous;
+                    if !record.ambiguous {
+                        evidence.hostname = Some(mapping.hostname.clone());
+                        evidence.source = Some(mapping.source);
+                        evidence.scope = "socket-tuple";
+                        evidence.captured_at = Some(mapping.captured_at);
+                        evidence.offline = mapping.offline;
+                    }
+                }
+            }
+        }
+        evidence
+    }
+
+    /// Recover host-IP DNS evidence valid at the last socket observation, without
+    /// binding a TCP flow. Missing historical versions keep candidate counts as
+    /// lower bounds and cannot promote a retained alias to a unique hostname.
+    pub fn lookup_dns_observed(&self, ip: IpAddr, observed_through: SystemTime) -> DomainEvidence {
+        if observed_through > SystemTime::now() {
+            return DomainEvidence::default();
+        }
+        let mut evidence = self.dns_evidence(ip, observed_through);
+        let history_lost = self
+            .dns_history_lost_at
+            .is_some_and(|lost_at| observed_through <= lost_at);
+        let later_versions = self.by_ip.get(&ip.to_canonical()).is_some_and(|group| {
+            group
+                .names
+                .values()
+                .any(|mapping| mapping.captured_at > observed_through)
+        });
+        if history_lost || later_versions {
+            evidence.dns_incomplete = true;
+            evidence.hostname = None;
+            evidence.source = None;
+            evidence.captured_at = None;
+            evidence.offline = false;
+        }
+        evidence
+    }
+
+    fn forget_dns_history_through(&mut self, lost_at: SystemTime) {
+        self.dns_history_lost_at = Some(
+            self.dns_history_lost_at
+                .map_or(lost_at, |previous| previous.max(lost_at)),
+        );
     }
 
     fn dns_evidence(&self, ip: IpAddr, now: SystemTime) -> DomainEvidence {
@@ -408,6 +489,7 @@ impl DomainCache {
         };
         let ttl = Duration::from_secs(u64::from(ttl_seconds).min(DNS_TTL_SECS));
         if age >= ttl {
+            let mut removed = false;
             if let Some(group) = self.by_ip.get_mut(&ip) {
                 if group
                     .names
@@ -416,10 +498,19 @@ impl DomainCache {
                 {
                     group.names.remove(&hostname);
                     self.dns_entries -= 1;
+                    removed = true;
                 }
                 if group.names.is_empty() {
                     self.by_ip.remove(&ip);
                 }
+            }
+            if !ttl.is_zero() {
+                // Delayed delivery can discard an answer that was valid during
+                // an earlier socket observation, even without an older version
+                // in this cache. Its whole validity interval is now missing.
+                self.forget_dns_history_through(captured_at.checked_add(ttl).unwrap_or(now));
+            } else if removed {
+                self.forget_dns_history_through(captured_at);
             }
             return;
         }
@@ -442,8 +533,14 @@ impl DomainCache {
         {
             return;
         }
-        if group.names.insert(hostname, mapping).is_none() {
-            self.dns_entries += 1;
+        match group.names.insert(hostname, mapping) {
+            None => self.dns_entries += 1,
+            Some(old)
+                if old.captured_at != captured_at || old.ttl != ttl || old.offline != offline =>
+            {
+                self.forget_dns_history_through(captured_at);
+            }
+            Some(_) => {}
         }
         self.prune_if_needed();
     }
@@ -508,10 +605,19 @@ impl DomainCache {
             .unwrap_or(true)
         {
             self.by_ip.retain(|_, group| {
-                group.names.retain(|_, mapping| !is_expired(mapping, now));
+                // A backwards clock cannot prove these answers expired. Keep
+                // future captures bounded by the normal entry cap; lookups
+                // still refuse them until their capture time is reached.
+                group
+                    .names
+                    .retain(|_, mapping| mapping.captured_at > now || !is_expired(mapping, now));
                 !group.names.is_empty()
             });
-            self.dns_entries = self.by_ip.values().map(|group| group.names.len()).sum();
+            let remaining = self.by_ip.values().map(|group| group.names.len()).sum();
+            if remaining < self.dns_entries {
+                self.forget_dns_history_through(now);
+            }
+            self.dns_entries = remaining;
             self.by_flow.retain(|_, record| {
                 now.duration_since(record.last_seen)
                     .is_ok_and(|elapsed| elapsed.as_secs() < SNI_TTL_SECS)
@@ -556,6 +662,8 @@ impl DomainCache {
                     // cannot turn known ambiguity into false single-name proof.
                     if let Some(group) = self.by_ip.remove(&ip) {
                         self.dns_entries -= group.names.len();
+                        let now = SystemTime::now();
+                        self.forget_dns_history_through(now);
                         // Reinsertion must not forget names that are still
                         // within TTL. Carry inherited uncertainty through repeat
                         // eviction as well as the retained mappings' lifetimes.
@@ -565,6 +673,17 @@ impl DomainCache {
                                 ttl: mapping.ttl,
                             },
                         )) {
+                            if expiry.captured_at > now {
+                                // When eviction follows a backwards clock,
+                                // processing time precedes the lost validity
+                                // interval. Preserve uncertainty through it.
+                                self.forget_dns_history_through(
+                                    expiry
+                                        .captured_at
+                                        .checked_add(expiry.ttl)
+                                        .unwrap_or(expiry.captured_at),
+                                );
+                            }
                             self.dns_evicted = Some(
                                 self.dns_evicted
                                     .map_or(expiry, |previous| previous.latest(expiry)),
@@ -3532,6 +3651,439 @@ mod tests {
     }
 
     #[test]
+    fn historical_sni_recovers_delayed_mapped_evidence_without_binding() {
+        let now = SystemTime::now();
+        let captured_at = now - Duration::from_secs(3);
+        let first_seen = now - Duration::from_secs(5);
+        let last_seen = now - Duration::from_secs(1);
+        let native = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mapped = FlowKey {
+            local_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            remote_ip: "::ffff:192.0.2.10".parse().unwrap(),
+            ..native
+        };
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_dns(
+            native.remote_ip,
+            "fallback.test".to_string(),
+            first_seen,
+            300,
+            false,
+        );
+        // Reassembly or queue delivery completes after the socket's final
+        // observation, while its original first-byte capture is inside it.
+        cache.insert_sni(native, "DELAYED.test".to_string(), captured_at, true);
+        let record_seen = cache.by_flow[&native].last_seen;
+        let last_cleanup = cache.last_cleanup;
+        for tuple in [native, mapped] {
+            let evidence = cache.lookup_observed(tuple, 11, first_seen, last_seen);
+            assert_eq!(evidence.hostname.as_deref(), Some("delayed.test"));
+            assert_eq!(evidence.source, Some(DomainSource::Sni));
+            assert_eq!(evidence.scope, "socket-tuple");
+            assert_eq!(evidence.captured_at, Some(captured_at));
+            assert!(evidence.offline);
+            assert_eq!(evidence.dns_candidates, ["fallback.test"]);
+            assert!(!evidence.dns_incomplete && !evidence.sni_ambiguous);
+        }
+        let boundary = cache.lookup_observed(native, 11, captured_at, captured_at);
+        assert_eq!(boundary.source, Some(DomainSource::Sni));
+        for (first, last) in [
+            (captured_at + Duration::from_nanos(1), last_seen),
+            (first_seen, captured_at - Duration::from_nanos(1)),
+        ] {
+            let evidence = cache.lookup_observed(native, 11, first, last);
+            assert_eq!(evidence.hostname.as_deref(), Some("fallback.test"));
+            assert_eq!(evidence.source, Some(DomainSource::Dns));
+            assert!(!evidence.sni_ambiguous);
+        }
+        let record = &cache.by_flow[&native];
+        assert!(record.inode.is_none() && record.not_before.is_none());
+        assert_eq!(record.last_seen, record_seen);
+        assert_eq!(cache.last_cleanup, last_cleanup);
+        assert_eq!(cache.by_flow.len(), 1);
+        assert_eq!(cache.dns_entries, 1);
+    }
+
+    #[test]
+    fn historical_sni_rejects_other_inodes_and_post_observation_tuple_evidence() {
+        let now = SystemTime::now();
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_sni(
+            tuple,
+            "bound.test".to_string(),
+            now - Duration::from_secs(10),
+            false,
+        );
+        assert_eq!(
+            cache.lookup(tuple, 22, UNIX_EPOCH).source,
+            Some(DomainSource::Sni)
+        );
+        let record_seen = cache.by_flow[&tuple].last_seen;
+        let last_seen = now - Duration::from_secs(2);
+        let other = cache.lookup_observed(tuple, 11, UNIX_EPOCH, last_seen);
+        assert!(other.hostname.is_none() && !other.sni_ambiguous);
+        assert_eq!(cache.by_flow[&tuple].inode, Some(22));
+        assert_eq!(cache.by_flow[&tuple].last_seen, record_seen);
+        assert!(cache.by_flow[&tuple].not_before.is_none());
+        assert_eq!(
+            cache.by_flow[&tuple].mapping.as_ref().unwrap().hostname,
+            "bound.test"
+        );
+
+        // The cache may still carry the old binding when a new tuple user
+        // supplies another ClientHello. Even that matching inode is insufficient
+        // to claim packets captured after this socket was last observed.
+        cache.insert_sni(
+            tuple,
+            "replacement.test".to_string(),
+            now - Duration::from_secs(1),
+            false,
+        );
+        for inode in [11, 22] {
+            let evidence = cache.lookup_observed(tuple, inode, UNIX_EPOCH, last_seen);
+            assert!(evidence.hostname.is_none() && !evidence.sni_ambiguous);
+        }
+        assert_eq!(cache.by_flow[&tuple].inode, Some(22));
+        assert!(cache.by_flow[&tuple].not_before.is_none());
+        assert_eq!(
+            cache.lookup(tuple, 22, UNIX_EPOCH).hostname.as_deref(),
+            Some("replacement.test"),
+            "retrospective reconciliation damaged the live socket's evidence"
+        );
+    }
+
+    #[test]
+    fn historical_sni_conflict_and_retirement_guards_follow_capture_bounds() {
+        let now = SystemTime::now();
+        let captured_at = now - Duration::from_secs(3);
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_dns(
+            tuple.remote_ip,
+            "fallback.test".to_string(),
+            now - Duration::from_secs(5),
+            300,
+            false,
+        );
+        for hostname in ["first.test", "second.test", "first.test"] {
+            cache.insert_sni(tuple, hostname.to_string(), captured_at, false);
+        }
+        let evidence = cache.lookup_observed(tuple, 11, UNIX_EPOCH, now);
+        assert_eq!(evidence.hostname.as_deref(), Some("fallback.test"));
+        assert_eq!(evidence.source, Some(DomainSource::Dns));
+        assert!(evidence.sni_ambiguous);
+        let earlier =
+            cache.lookup_observed(tuple, 11, UNIX_EPOCH, captured_at - Duration::from_nanos(1));
+        assert!(!earlier.sni_ambiguous);
+        assert_eq!(earlier.source, Some(DomainSource::Dns));
+
+        cache.lookup(tuple, 22, UNIX_EPOCH);
+        let other = cache.lookup_observed(tuple, 11, UNIX_EPOCH, now);
+        assert!(!other.sni_ambiguous);
+        assert_eq!(other.source, Some(DomainSource::Dns));
+        let retired_at = now - Duration::from_secs(2);
+        cache.retire_flow(tuple, 22, retired_at);
+        cache.insert_sni(tuple, "late-old.test".to_string(), captured_at, false);
+        let retired = cache.lookup_observed(tuple, 22, UNIX_EPOCH, now);
+        assert_eq!(retired.source, Some(DomainSource::Dns));
+        assert!(!retired.sni_ambiguous);
+        assert!(cache.by_flow[&tuple].mapping.is_none());
+        assert!(cache.by_flow[&tuple].inode.is_none());
+        assert_eq!(cache.by_flow[&tuple].not_before, Some(retired_at));
+    }
+
+    #[test]
+    fn historical_evidence_uses_observation_ttl_without_cleanup_or_future_windows() {
+        let now = SystemTime::now();
+        let captured_at = now - Duration::from_secs(30);
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_dns(
+            tuple.remote_ip,
+            "dns.test".to_string(),
+            captured_at,
+            300,
+            false,
+        );
+        cache.insert_sni(tuple, "sni.test".to_string(), captured_at, false);
+        // Simulate retained entries expiring between the last observation and
+        // reconciliation, without wall-clock sleeps or actual cache cleanup.
+        cache
+            .by_ip
+            .get_mut(&tuple.remote_ip)
+            .unwrap()
+            .names
+            .get_mut("dns.test")
+            .unwrap()
+            .ttl = Duration::from_secs(10);
+        cache
+            .by_flow
+            .get_mut(&tuple)
+            .unwrap()
+            .mapping
+            .as_mut()
+            .unwrap()
+            .ttl = Duration::from_secs(10);
+        cache.last_cleanup = now - Duration::from_secs(120);
+        let last_cleanup = cache.last_cleanup;
+        let within_ttl = captured_at + Duration::from_secs(9);
+        let expired_at = captured_at + Duration::from_secs(10);
+        assert_eq!(
+            cache
+                .lookup_observed(tuple, 11, captured_at, within_ttl)
+                .source,
+            Some(DomainSource::Sni)
+        );
+        assert_eq!(
+            cache
+                .lookup_dns_observed(tuple.remote_ip, within_ttl)
+                .source,
+            Some(DomainSource::Dns)
+        );
+        let expired = cache.lookup_observed(tuple, 11, captured_at, expired_at);
+        assert!(expired.hostname.is_none() && expired.dns_candidates.is_empty());
+        assert!(!expired.sni_ambiguous);
+        assert!(
+            cache
+                .lookup_observed(tuple, 11, expired_at, within_ttl)
+                .hostname
+                .is_none()
+        );
+        let future = now + Duration::from_secs(60);
+        assert!(
+            cache
+                .lookup_observed(tuple, 11, captured_at, future)
+                .hostname
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_dns_observed(tuple.remote_ip, future)
+                .hostname
+                .is_none()
+        );
+        assert_eq!(cache.last_cleanup, last_cleanup);
+        assert_eq!(cache.by_flow.len(), 1);
+        assert_eq!(cache.dns_entries, 1);
+    }
+
+    #[test]
+    fn historical_dns_excludes_later_candidates_without_inventing_uniqueness() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_dns(
+            ip,
+            "earlier.test".to_string(),
+            now - Duration::from_secs(20),
+            300,
+            false,
+        );
+        cache.insert_dns(
+            ip,
+            "later.test".to_string(),
+            now - Duration::from_secs(1),
+            300,
+            false,
+        );
+        let evidence = cache.lookup_dns_observed(ip, now - Duration::from_secs(10));
+        assert_eq!(evidence.dns_candidates, ["earlier.test"]);
+        assert_eq!(evidence.dns_candidate_count, 1);
+        assert_eq!(evidence.scope, "host-ip");
+        assert!(evidence.dns_incomplete && evidence.hostname.is_none());
+        assert!(evidence.source.is_none() && evidence.captured_at.is_none());
+        let current = cache.lookup_dns(ip);
+        assert_eq!(current.dns_candidate_count, 2);
+        assert!(!current.dns_incomplete);
+    }
+
+    #[test]
+    fn historical_dns_remembers_refresh_and_zero_ttl_history_without_changing_live_answers() {
+        let now = SystemTime::now();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let captured_at = now - Duration::from_secs(20);
+        let changed_at = now - Duration::from_secs(5);
+        for ttl in [0, 300] {
+            let mut cache = DomainCache::with_max_entries(100);
+            for hostname in ["retained.test", "changed.test"] {
+                cache.insert_dns(ip, hostname.to_string(), captured_at, 300, false);
+            }
+            cache.insert_dns(mapped, "changed.test".to_string(), changed_at, ttl, false);
+            assert_eq!(cache.dns_history_lost_at, Some(changed_at));
+            for address in [ip, mapped] {
+                let earlier = cache.lookup_dns_observed(address, now - Duration::from_secs(10));
+                assert_eq!(earlier.dns_candidates, ["retained.test"]);
+                assert_eq!(earlier.dns_candidate_count, 1);
+                assert!(earlier.dns_incomplete && earlier.hostname.is_none());
+                let later = cache.lookup_dns_observed(address, changed_at + Duration::from_secs(1));
+                assert!(!later.dns_incomplete);
+                let current = cache.lookup_dns(address);
+                assert!(!current.dns_incomplete);
+                if ttl == 0 {
+                    assert_eq!(current.hostname.as_deref(), Some("retained.test"));
+                    assert_eq!(later.hostname.as_deref(), Some("retained.test"));
+                } else {
+                    assert!(current.hostname.is_none() && later.hostname.is_none());
+                    assert_eq!(current.dns_candidate_count, 2);
+                    assert_eq!(later.dns_candidate_count, 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn historical_dns_accounts_for_answers_already_expired_when_delivered() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let captured_at = now - Duration::from_secs(20);
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_dns(ip, "retained.test".to_string(), captured_at, 300, false);
+        cache.insert_dns(ip, "delayed.test".to_string(), captured_at, 15, false);
+        let expires_at = captured_at + Duration::from_secs(15);
+        assert_eq!(cache.dns_history_lost_at, Some(expires_at));
+        let earlier = cache.lookup_dns_observed(ip, now - Duration::from_secs(10));
+        assert_eq!(earlier.dns_candidates, ["retained.test"]);
+        assert!(earlier.dns_incomplete && earlier.hostname.is_none());
+        let later = cache.lookup_dns_observed(ip, expires_at + Duration::from_secs(1));
+        assert!(!later.dns_incomplete);
+        assert_eq!(later.hostname.as_deref(), Some("retained.test"));
+        assert_eq!(cache.dns_entries, 1);
+    }
+
+    #[test]
+    fn historical_dns_cleanup_cannot_erase_earlier_ambiguity() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let captured_at = now - Duration::from_secs(30);
+        let last_seen = now - Duration::from_secs(15);
+        let mut cache = DomainCache::with_max_entries(100);
+        for hostname in ["retained.test", "expired.test"] {
+            cache.insert_dns(ip, hostname.to_string(), captured_at, 300, false);
+        }
+        cache
+            .by_ip
+            .get_mut(&ip)
+            .unwrap()
+            .names
+            .get_mut("expired.test")
+            .unwrap()
+            .ttl = Duration::from_secs(20);
+        let before = cache.lookup_dns_observed(ip, last_seen);
+        assert_eq!(before.dns_candidate_count, 2);
+        assert!(!before.dns_incomplete && before.hostname.is_none());
+        cache.last_cleanup = now - Duration::from_secs(61);
+        cache.maybe_cleanup(now);
+        let after = cache.lookup_dns_observed(ip, last_seen);
+        assert_eq!(after.dns_candidates, ["retained.test"]);
+        assert!(after.dns_incomplete && after.hostname.is_none());
+        assert_eq!(cache.dns_history_lost_at, Some(now));
+        let current = cache.lookup_dns(ip);
+        assert_eq!(current.hostname.as_deref(), Some("retained.test"));
+        assert!(!current.dns_incomplete);
+    }
+
+    #[test]
+    fn historical_dns_reinsertion_retains_uncertainty_after_live_eviction_horizon() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let other = "192.0.2.20".parse().unwrap();
+        let captured_at = now - Duration::from_secs(20);
+        let mut cache = DomainCache::with_max_entries(2);
+        for hostname in ["first.test", "second.test"] {
+            cache.insert_dns(ip, hostname.to_string(), captured_at, 300, false);
+        }
+        // Both names were valid at last_seen but expire before the group is
+        // evicted. A later group consequently inherits no live TTL uncertainty.
+        for mapping in cache.by_ip.get_mut(&ip).unwrap().names.values_mut() {
+            mapping.ttl = Duration::from_secs(10);
+        }
+        cache.insert_dns(
+            other,
+            "other.test".to_string(),
+            now - Duration::from_secs(5),
+            300,
+            false,
+        );
+        assert!(!cache.by_ip.contains_key(&ip));
+        assert!(!cache.dns_evicted.unwrap().active(now));
+        cache.insert_dns(
+            ip,
+            "delayed.test".to_string(),
+            now - Duration::from_secs(18),
+            300,
+            false,
+        );
+        assert!(cache.by_ip[&ip].incomplete.is_none());
+        let current = cache.lookup_dns(ip);
+        assert_eq!(current.hostname.as_deref(), Some("delayed.test"));
+        assert!(!current.dns_incomplete);
+        let historical = cache.lookup_dns_observed(ip, now - Duration::from_secs(15));
+        assert_eq!(historical.dns_candidates, ["delayed.test"]);
+        assert!(historical.dns_incomplete && historical.hostname.is_none());
+        assert!(cache.dns_entries + cache.by_flow.len() <= 2);
+    }
+
+    #[test]
+    fn historical_dns_clock_reversal_cannot_remove_or_reclassify_future_candidates() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let other = "192.0.2.20".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(2);
+        for hostname in ["earlier.test", "later.test"] {
+            cache.insert_dns(
+                ip,
+                hostname.to_string(),
+                now - Duration::from_secs(10),
+                300,
+                false,
+            );
+        }
+        // Simulate time moving backwards after both captures were accepted.
+        let later_capture = now + Duration::from_secs(60);
+        cache
+            .by_ip
+            .get_mut(&ip)
+            .unwrap()
+            .names
+            .get_mut("later.test")
+            .unwrap()
+            .captured_at = later_capture;
+        cache.last_cleanup = now + Duration::from_secs(1);
+        cache.maybe_cleanup(now);
+        assert_eq!(cache.dns_entries, 2);
+        assert!(cache.dns_history_lost_at.is_none());
+        let during_reversal = cache.lookup_dns_observed(ip, now);
+        assert_eq!(during_reversal.dns_candidates, ["earlier.test"]);
+        assert!(during_reversal.dns_incomplete && during_reversal.hostname.is_none());
+        assert!(
+            cache
+                .lookup_dns_observed(ip, later_capture)
+                .hostname
+                .is_none()
+        );
+        let after_recovery = cache.dns_evidence(ip, later_capture);
+        assert_eq!(after_recovery.dns_candidate_count, 2);
+        assert!(after_recovery.hostname.is_none());
+
+        // Capacity limits still apply while the clock is behind. Forgetting the
+        // future answer must protect its entire historical validity interval,
+        // including if the IP is reinserted after its live TTL horizon expires.
+        cache.insert_dns(other, "other.test".to_string(), now, 300, false);
+        assert!(!cache.by_ip.contains_key(&ip));
+        assert_eq!(
+            cache.dns_history_lost_at,
+            Some(later_capture + Duration::from_secs(300))
+        );
+        assert!(cache.dns_entries + cache.by_flow.len() <= 2);
+        assert_eq!(
+            cache.lookup_dns(other).hostname.as_deref(),
+            Some("other.test")
+        );
+    }
+
+    #[test]
     fn domain_cache_eviction_when_full() {
         // Create cache with small max_entries for testing
         let mut cache = DomainCache {
@@ -3539,6 +4091,7 @@ mod tests {
             by_ip: HashMap::new(),
             dns_entries: 0,
             dns_evicted: None,
+            dns_history_lost_at: None,
             last_cleanup: SystemTime::now(),
             max_entries: 3,
         };

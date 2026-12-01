@@ -453,7 +453,7 @@ print('  PASS absent target: visible structured error, unhealthy summary and non
 PY
 
 e2e_section "Live socket preservation during process snapshot failures"
-python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY'
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "process snapshot recovery regression failed; inspect retained evidence"
 import json,os,pathlib,select,signal,sqlite3,subprocess,sys,tempfile,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 root=pathlib.Path(tempfile.mkdtemp(prefix='snapshot-failures-',dir=sys.argv[2]))
@@ -598,7 +598,9 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             wait_until(lambda: recovery.exists() and recovery.stat().st_size>=before+required
                        and poll()[0]!=fault_poll,'process snapshot did not resume after recovery')
             assert events()==[('connect','anthropic')]*2, 'snapshot recovery duplicated a held socket'
-            assert poll()[1:]==(2,0), 'recovery erased sticky observation health or held endpoints'
+            # poll_valid describes the current poll; lifetime observation loss
+            # remains visible in the final summary and nonzero exit below.
+            assert poll()[1:]==(2,1), 'recovery did not restore a valid poll with the same held endpoints'
         wait_until(lambda: events()==[('connect','anthropic')]*2 and poll()[1:]==(2,1),
                    'two healthy real endpoints were not captured')
         active.write_text('deny only the selected process lookup')
@@ -874,6 +876,145 @@ print('  Display-control evidence retained at '+str(root),flush=True)
 PY
 else
     e2e_info "Linux PR_SET_NAME control-character probe skipped on this platform"
+fi
+
+e2e_section "Completed PTR evidence survives socket close and shutdown before the next poll"
+if [ "$(uname -s)" = "Linux" ]; then
+/usr/bin/python3 - "$RANO" "$E2E_OUTPUT_DIR" <<'PY' || e2e_fail "closed-socket PTR reconciliation failed; inspect retained fixtures"
+import hashlib, json, os, select, signal, socket, sqlite3, subprocess, sys, tempfile, time, uuid
+from pathlib import Path
+
+root = Path(tempfile.mkdtemp(prefix='ptr-close-', dir=sys.argv[2]))
+print(f'  retained fixtures={root}', flush=True)
+probe = subprocess.run([sys.executable, '-c',
+    "import socket; print(socket.getnameinfo(('127.0.0.1', 0), socket.NI_NAMEREQD)[0])"],
+    capture_output=True, text=True, timeout=5)
+assert probe.returncode == 0, 'localhost PTR prerequisite failed: ' + probe.stderr
+expected_name = probe.stdout.strip()
+assert expected_name and expected_name != '127.0.0.1', 'localhost PTR prerequisite returned no hostname'
+
+def exercise(executable, label, repaired, closing=True):
+    executable = str(Path(executable).resolve(strict=True))
+    case = root / label; case.mkdir()
+    database = case / 'events.sqlite'; file_log = case / 'events.jsonl'
+    listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
+    client = socket.create_connection(listener.getsockname()); peer, _ = listener.accept()
+    listener.close()
+    sockets = [client, peer]
+    inodes = {os.readlink(f'/proc/self/fd/{sock.fileno()}')[8:-1] for sock in sockets}
+    assert len(inodes) == 2 and all(inode.isdigit() for inode in inodes), 'fixture needs two distinct real owned sockets'
+    interval_ms = 10_000
+    command = [executable, '--no-config', '--pid', str(os.getpid()), '--no-descendants',
+        '--pattern', 'ptr-close-unmatched-' + uuid.uuid4().hex, '--no-udp', '--no-alerts',
+        '--domain-mode', 'ptr', '--interval-ms', str(interval_ms), '--stats-interval-ms', '0',
+        '--no-banner', '--json', '--redact-cmdline', 'off', '--sqlite', str(database),
+        '--log-file', str(file_log), '--log-format', 'json']
+    (case / 'fixture.json').write_text(json.dumps({'command': command, 'pid': os.getpid(),
+        'inodes': sorted(inodes), 'expected_ptr': expected_name,
+        'binary_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest()}, indent=2))
+    records = []; pending = b''; monitor = None
+    with (case / 'stdout.jsonl').open('wb') as output, (case / 'stderr').open('wb') as errors:
+        def ingest(chunk):
+            nonlocal pending
+            output.write(chunk); output.flush(); pending += chunk
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                if line.strip(): records.append(json.loads(line))
+        def read_until(predicate):
+            deadline = time.monotonic() + 30
+            while not predicate():
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f'{label}: timed out; stderr=' + (case / 'stderr').read_text()
+                if select.select([monitor.stdout], [], [], min(remaining, 1))[0]:
+                    chunk = os.read(monitor.stdout.fileno(), 65536)
+                    assert chunk, f'{label}: observer exited before required records; stderr=' + (case / 'stderr').read_text()
+                    ingest(chunk)
+        def events(kind): return [row for row in records if row.get('event') == kind]
+        def ownership(row): return json.loads(row['ownership_json'])
+        started = time.monotonic()
+        try:
+            monitor = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
+            read_until(lambda: len(events('connect')) >= 2)
+            opened = events('connect')
+            assert len(opened) == 2 and all(row['pid'] == os.getpid() for row in opened), f'{label}: wrong initial observations'
+            assert {ownership(row)['inode'] for row in opened} == inodes, f'{label}: observed inodes differ from held endpoints'
+            assert all(row['domain'] == 'unknown' and row.get('domain_source') is None for row in opened), f'{label}: initial lookup was not pending'
+            assert all(row.get('event') == 'connect' for row in records), f'{label}: another observation occurred before fixture closure'
+            if closing:
+                for sock in sockets: sock.close()
+                closed_after = time.monotonic() - started
+                assert closed_after < interval_ms / 1000, f'{label}: fixture did not close before the earliest possible second poll'
+                (case / 'close-timing-seconds').write_text(str(closed_after))
+                read_until(lambda: len(events('close')) >= 2)
+            else:
+                # The final health assertion proves the real lookup finished;
+                # the long poll interval prevents a normal poll reconciling it.
+                time.sleep(.5)
+                assert time.monotonic() - started < interval_ms / 1000, f'{label}: shutdown missed the first poll interval'
+            monitor.send_signal(signal.SIGTERM)
+            read_until(lambda: any('summary' in row for row in records))
+            monitor.wait(timeout=10)
+            ingest(monitor.stdout.read())
+            assert not pending, f'{label}: incomplete JSON record'
+            assert monitor.returncode == 0, f'{label}: observer failed: ' + (case / 'stderr').read_text()
+        finally:
+            for sock in sockets: sock.close()
+            if monitor is not None and monitor.poll() is None:
+                monitor.send_signal(signal.SIGTERM)
+                try: monitor.wait(timeout=10)
+                except subprocess.TimeoutExpired: monitor.kill(); monitor.wait(timeout=5)
+
+    summaries = [row['summary'] for row in records if 'summary' in row]
+    assert len(summaries) == 1, f'{label}: missing or duplicate final summary'
+    summary = summaries[0]; health = summary['ptr']
+    assert (health['requested'], health['completed'], health['unresolved'], health['pending']) == (1, 1, 0, 0) and not health['failed'], f'{label}: PTR did not actually complete: {health}'
+    close_count = 2 if closing else 0
+    event_count = 2 + close_count
+    assert (summary['connects'], summary['closes'], summary['active'], summary['observation_errors']) == (2, close_count, 2 - close_count, 0), f'{label}: observation counts changed'
+    durable = summary['sqlite']
+    assert (durable['observed'], durable['persisted'], durable['queue_lost'], durable['write_lost'], durable['metadata_lost']) == (event_count, event_count, 0, 0, 0) and not durable['failed'], f'{label}: durable accounting mismatch'
+    assert not summary['log_failed'] and not summary['stdout_failed'], f'{label}: output sink failed'
+    observed = [row for row in records if 'event' in row]
+    updates = events('domain_update'); closes = events('close')
+    assert len(events('connect')) == 2 and len(closes) == close_count and len(updates) == (2 if repaired else 0), f'{label}: missing correction or invented connection'
+    assert len(observed) == event_count + (2 if repaired else 0), f'{label}: unexpected synthetic event'
+    assert {ownership(row)['inode'] for row in closes} == (inodes if closing else set()), f'{label}: wrong closing endpoints'
+    expected_domain, expected_source = (expected_name, 'ptr') if repaired else ('unknown', None)
+    for row in updates + closes:
+        assert row['domain'] == expected_domain and row.get('domain_source') == expected_source, f'{label}: closing evidence lost or overstated'
+        evidence = ownership(row)['domain_evidence']
+        assert evidence['capture_kind'] == 'none', f'{label}: PTR claimed captured traffic'
+        assert evidence['scope'] == ('reverse-ip' if repaired else 'unresolved'), f'{label}: incorrect evidence scope'
+    if repaired:
+        assert {ownership(row)['inode'] for row in updates} == inodes, 'corrections did not identify both original endpoints'
+    logged = [row for row in map(json.loads, file_log.read_text().splitlines()) if 'event' in row]
+    assert logged == observed, f'{label}: file records differ from live records'
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute('SELECT event,pid,domain,domain_source,ownership_json,observation_id FROM events ORDER BY id').fetchall()
+        session = connection.execute('SELECT connects,closes,active_at_poll,poll_valid FROM sessions').fetchall()
+    assert len(rows) == event_count and session == [(2, close_count, 2 - close_count, 1)], f'{label}: durable lifecycle differs'
+    identities = {}
+    for event, pid, domain, source, metadata, observation_id in rows:
+        owner = json.loads(metadata)
+        assert event in ('connect', 'close') and pid == os.getpid(), f'{label}: wrong durable event or owner'
+        assert domain == expected_domain and source == expected_source, f'{label}: opening/close correction missing'
+        assert owner['inode'] in inodes and owner['observation_id'] == observation_id, f'{label}: durable identity changed'
+        assert owner['domain_evidence']['scope'] == ('reverse-ip' if repaired else 'unresolved'), f'{label}: durable provenance differs'
+        identities.setdefault((owner['inode'], observation_id), []).append(event)
+    expected_sequence = ['connect', 'close'] if closing else ['connect']
+    assert len(identities) == 2 and all(sequence == expected_sequence for sequence in identities.values()), f'{label}: duplicate or reassigned observation'
+    print(f'  PASS {label}: two real endpoints, completed PTR, exact lifecycle and all-sink evidence', flush=True)
+
+exercise(sys.argv[1], 'candidate-close', True)
+exercise(sys.argv[1], 'candidate-shutdown', True, closing=False)
+baseline = os.environ.get('RANO_PTR_CLOSE_BASELINE')
+if baseline:
+    exercise(baseline, 'baseline-close', False)
+    exercise(baseline, 'baseline-shutdown', False, closing=False)
+    print('  PASS negative controls: baseline completed PTR but lost close/shutdown hostnames', flush=True)
+PY
+else
+    e2e_info "SKIP closed-socket PTR fixture: requires Linux /proc socket inode identities"
 fi
 
 # Summary

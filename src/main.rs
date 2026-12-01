@@ -3362,13 +3362,20 @@ fn main() {
         }
         for key in stale_keys {
             if let Some(mut info) = active.remove(&key) {
-                if reconcile_closed_ptr(
+                let captured_changed = reconcile_captured_observation(
+                    &key,
+                    &mut info,
+                    domain_cache.as_ref(),
+                    &mut stats,
+                );
+                let ptr_changed = reconcile_closed_ptr(
                     &key,
                     &mut info,
                     dns_cache.as_ref(),
                     ptr_enabled,
                     &mut stats,
-                ) {
+                );
+                if captured_changed || ptr_changed {
                     publish_domain_correction(
                         &args,
                         &run_ctx.run_id,
@@ -3587,10 +3594,21 @@ fn main() {
         wait_for_next_poll(Duration::from_millis(args.interval_ms), &RUNNING);
     }
 
-    if let Some(resolver) = &mut dns_cache {
-        resolver.shutdown();
-        stats.ptr_health = Some(resolver.health());
-    }
+    finish_domain_observations(
+        &args,
+        &run_ctx.run_id,
+        &mut active,
+        &mut pcap_handle,
+        &mut domain_cache,
+        &mut dns_cache,
+        &mut stats,
+        &mut alert_state,
+        domain_label,
+        style,
+        resolved_log_format,
+        log_writer.as_ref(),
+        sqlite_writer.as_ref(),
+    );
     if let Some(writer) = sqlite_writer {
         stats.sqlite_outcome =
             writer.shutdown(run_ctx.run_id.clone(), stats.connects, stats.closes);
@@ -3598,10 +3616,6 @@ fn main() {
     } else if stats.sqlite_enabled {
         stats.sqlite_outcome.write_lost = stats.sqlite_outcome.observed;
         stats.sqlite_dropped = stats.sqlite_outcome.write_lost;
-    }
-
-    if let Some(handle) = pcap_handle.take() {
-        stats.capture_health = Some(handle.shutdown(domain_cache.as_mut()));
     }
 
     summary(
@@ -8845,6 +8859,126 @@ fn apply_domain_evidence(
         Some(&info.observation_id),
     );
     changed
+}
+
+/// Recover captures delivered after the last socket sample without observing a
+/// new socket generation. The cache lookup is read-only and bounded by the
+/// interval in which this observation actually existed.
+fn reconcile_captured_observation(
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    cache: Option<&pcap_capture::DomainCache>,
+    stats: &mut Stats,
+) -> bool {
+    let first_observed = info.opened_at.max(info.capture_floor);
+    if key.socket_kind != SocketKind::Connection
+        || first_observed > info.last_seen
+        || info.last_seen > SystemTime::now()
+    {
+        return false;
+    }
+    let Some(cache) = cache else {
+        return false;
+    };
+    let mut evidence = match key.proto {
+        Proto::Tcp => {
+            cache.lookup_observed(socket_flow(key), key.inode, first_observed, info.last_seen)
+        }
+        Proto::Udp => cache.lookup_dns_observed(key.remote_ip, info.last_seen),
+    };
+    let previous = &info.domain_evidence;
+    if previous.sni_ambiguous && evidence.source == Some(pcap_capture::DomainSource::Sni) {
+        // A historical lookup cannot prove that an evicted conflict ended.
+        // Only another live observation may establish a fresh SNI association.
+        evidence = cache.lookup_dns_observed(key.remote_ip, info.last_seen);
+        evidence.sni_ambiguous = true;
+    }
+    if previous.source == Some(pcap_capture::DomainSource::Sni)
+        && evidence.source == Some(pcap_capture::DomainSource::Sni)
+    {
+        if let (Some(previous_at), Some(captured_at)) = (previous.captured_at, evidence.captured_at)
+        {
+            if captured_at < previous_at
+                || (captured_at == previous_at && evidence.hostname != previous.hostname)
+            {
+                // The bounded flow cache may have forgotten a newer mapping or
+                // a same-time conflict that this observation still remembers.
+                evidence = cache.lookup_dns_observed(key.remote_ip, info.last_seen);
+                evidence.sni_ambiguous = captured_at == previous_at;
+            }
+        }
+    }
+    if evidence.source != Some(pcap_capture::DomainSource::Sni) {
+        // Eviction cannot establish that an earlier conflict disappeared.
+        evidence.sni_ambiguous |= previous.sni_ambiguous;
+        let retain_sni =
+            previous.source == Some(pcap_capture::DomainSource::Sni) && !evidence.sni_ambiguous;
+        let retain_ptr =
+            previous.source == Some(pcap_capture::DomainSource::Ptr) && evidence.hostname.is_none();
+        if retain_sni || retain_ptr {
+            evidence.hostname.clone_from(&previous.hostname);
+            evidence.source = previous.source;
+            evidence.scope = previous.scope;
+            evidence.captured_at = previous.captured_at;
+            evidence.offline = previous.offline;
+        }
+    }
+    apply_domain_evidence(key, info, evidence, stats)
+}
+
+/// Stop accepting capture work, collect completed lookups, and reconcile the
+/// last observed endpoints while their durable writer is still available. This
+/// does not resample sockets, create closing events, or extend their lifetime.
+fn finish_domain_observations(
+    args: &MonitorArgs,
+    run_id: &str,
+    active: &mut HashMap<ConnKey, ConnInfo>,
+    pcap_handle: &mut Option<pcap_capture::PcapHandle>,
+    domain_cache: &mut Option<pcap_capture::DomainCache>,
+    dns_cache: &mut Option<PtrResolver>,
+    stats: &mut Stats,
+    alert_state: &mut AlertState,
+    domain_label: &str,
+    style: OutputStyle,
+    log_format: LogFormat,
+    log_writer: Option<&Arc<LogWriter>>,
+    sqlite_writer: Option<&SqliteWriter>,
+) {
+    if let Some(handle) = pcap_handle.take() {
+        stats.capture_health = Some(handle.shutdown(domain_cache.as_mut()));
+    }
+    if let Some(resolver) = dns_cache {
+        resolver.shutdown();
+        stats.ptr_health = Some(resolver.health());
+    }
+    let capture_usable = stats
+        .capture_health
+        .as_ref()
+        .is_none_or(|health| !health.unhealthy());
+    for (key, info) in active {
+        let captured_changed = reconcile_captured_observation(
+            key,
+            info,
+            domain_cache.as_ref().filter(|_| capture_usable),
+            stats,
+        );
+        let ptr_changed = reconcile_closed_ptr(key, info, dns_cache.as_ref(), !args.no_dns, stats);
+        if captured_changed || ptr_changed {
+            publish_domain_correction(
+                args,
+                run_id,
+                key,
+                info,
+                stats,
+                alert_state,
+                domain_label,
+                style,
+                log_format,
+                log_writer,
+                sqlite_writer,
+            );
+        }
+    }
 }
 
 /// A completed reverse-IP lookup remains useful after the socket disappears.
@@ -14538,6 +14672,323 @@ mod tests {
         assert_eq!(retained.captured_at, bound.captured_at);
         assert_eq!(resolver.health.requested, 0);
         assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+    }
+
+    #[test]
+    fn captured_reconciliation_respects_observation_bounds_and_retains_counts() {
+        let (opening, initial) = alert_test_connection();
+        let now = SystemTime::now();
+        for (captured_at, accepted) in [
+            (now - Duration::from_secs(25), false),
+            (now - Duration::from_secs(15), true),
+            (now - Duration::from_secs(5), false),
+        ] {
+            let mut info = initial.clone();
+            info.opened_at = now - Duration::from_secs(20);
+            info.last_seen = now - Duration::from_secs(10);
+            let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&opening.key),
+                hostname: "delayed.test".to_string(),
+                captured_at,
+                offline: false,
+            });
+            let mut stats = Stats::default();
+            stats.observed_open(info.provider, opening.key.socket_kind);
+            assert_eq!(
+                reconcile_captured_observation(&opening.key, &mut info, Some(&cache), &mut stats),
+                accepted
+            );
+            assert_eq!(info.domain.as_deref(), accepted.then_some("delayed.test"));
+            assert_eq!(info.domain_source.as_deref(), accepted.then_some("sni"));
+            assert_eq!(info.last_seen, now - Duration::from_secs(10));
+            assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+            assert_eq!(stats.per_domain.get("delayed.test"), accepted.then_some(&1));
+            assert!(!reconcile_captured_observation(
+                &opening.key,
+                &mut info,
+                Some(&cache),
+                &mut stats
+            ));
+        }
+    }
+
+    #[test]
+    fn captured_reconciliation_preserves_observed_names_and_clock_rollback() {
+        let (opening, initial) = alert_test_connection();
+        let now = SystemTime::now();
+        let cache = pcap_capture::DomainCache::with_max_entries(100);
+        for source in [
+            pcap_capture::DomainSource::Sni,
+            pcap_capture::DomainSource::Ptr,
+        ] {
+            let mut info = initial.clone();
+            info.opened_at = now - Duration::from_secs(20);
+            info.last_seen = now - Duration::from_secs(10);
+            let mut stats = Stats::default();
+            stats.observed_open(info.provider, opening.key.socket_kind);
+            apply_domain_evidence(
+                &opening.key,
+                &mut info,
+                pcap_capture::DomainEvidence {
+                    hostname: Some("observed.test".to_string()),
+                    source: Some(source),
+                    scope: if source == pcap_capture::DomainSource::Sni {
+                        "socket-tuple"
+                    } else {
+                        "reverse-ip"
+                    },
+                    ..pcap_capture::DomainEvidence::default()
+                },
+                &mut stats,
+            );
+            assert!(!reconcile_captured_observation(
+                &opening.key,
+                &mut info,
+                Some(&cache),
+                &mut stats
+            ));
+            assert_eq!(info.domain.as_deref(), Some("observed.test"));
+            assert_eq!(info.domain_evidence.source, Some(source));
+            assert_eq!(stats.per_domain.get("observed.test"), Some(&1));
+        }
+        let mut info = initial;
+        info.last_seen = now + Duration::from_secs(60);
+        let mut stats = Stats::default();
+        let evidence = pcap_capture::DomainEvidence {
+            hostname: Some("observed.test".to_string()),
+            source: Some(pcap_capture::DomainSource::Dns),
+            dns_incomplete: true,
+            sni_ambiguous: true,
+            ..pcap_capture::DomainEvidence::default()
+        };
+        apply_domain_evidence(&opening.key, &mut info, evidence, &mut stats);
+        assert!(!reconcile_captured_observation(
+            &opening.key,
+            &mut info,
+            Some(&cache),
+            &mut stats
+        ));
+        assert_eq!(info.domain.as_deref(), Some("observed.test"));
+        assert!(info.domain_evidence.dns_incomplete);
+        assert!(info.domain_evidence.sni_ambiguous);
+    }
+
+    #[test]
+    fn captured_reconciliation_cannot_regress_sni_after_cache_eviction() {
+        let (opening, initial) = alert_test_connection();
+        let now = SystemTime::now();
+        let previous_at = now - Duration::from_secs(15);
+        for (captured_at, expected, ambiguous) in [
+            (now - Duration::from_secs(17), Some("observed.test"), false),
+            (previous_at, None, true),
+            (now - Duration::from_secs(12), Some("delayed.test"), false),
+        ] {
+            let mut info = initial.clone();
+            info.opened_at = now - Duration::from_secs(20);
+            info.last_seen = now - Duration::from_secs(10);
+            let mut stats = Stats::default();
+            stats.observed_open(info.provider, opening.key.socket_kind);
+            apply_domain_evidence(
+                &opening.key,
+                &mut info,
+                pcap_capture::DomainEvidence {
+                    hostname: Some("observed.test".to_string()),
+                    source: Some(pcap_capture::DomainSource::Sni),
+                    scope: "socket-tuple",
+                    captured_at: Some(previous_at),
+                    ..pcap_capture::DomainEvidence::default()
+                },
+                &mut stats,
+            );
+            // A fresh cache models loss of the earlier mapping under pressure.
+            let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&opening.key),
+                hostname: "delayed.test".to_string(),
+                captured_at,
+                offline: false,
+            });
+            reconcile_captured_observation(&opening.key, &mut info, Some(&cache), &mut stats);
+            assert_eq!(info.domain.as_deref(), expected);
+            assert_eq!(info.domain_evidence.sni_ambiguous, ambiguous);
+            assert_eq!(stats.per_domain.len(), usize::from(expected.is_some()));
+            assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+            assert!(!reconcile_captured_observation(
+                &opening.key,
+                &mut info,
+                Some(&cache),
+                &mut stats
+            ));
+            assert_eq!(info.domain.as_deref(), expected);
+            assert_eq!(info.domain_evidence.sni_ambiguous, ambiguous);
+        }
+    }
+
+    #[test]
+    fn final_domain_reconciliation_persists_completed_evidence_before_writer_shutdown() {
+        for source in [
+            pcap_capture::DomainSource::Ptr,
+            pcap_capture::DomainSource::Sni,
+            pcap_capture::DomainSource::Dns,
+        ] {
+            let database = NamedTempFile::new().unwrap();
+            let log = NamedTempFile::new().unwrap();
+            let args = MonitorArgs {
+                sqlite_path: database.path().to_string_lossy().into_owned(),
+                json: true,
+                alert: AlertConfig {
+                    domain_patterns: vec!["*.watched.test".to_string()],
+                    ..AlertConfig::default()
+                },
+                ..MonitorArgs::default()
+            };
+            let mut ctx = RunContext::new(&args, "pcap+ptr", None);
+            ctx.run_id = "test-run".to_string();
+            let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+            let log_writer = Arc::new(LogWriter {
+                file: Mutex::new(log.reopen().unwrap()),
+                format: LogFormat::Json,
+                failed: AtomicBool::new(false),
+            });
+            let (opening, mut info) = alert_test_connection();
+            let now = SystemTime::now();
+            info.opened_at = now - Duration::from_secs(20);
+            info.last_seen = now - Duration::from_secs(10);
+            let last_seen = info.last_seen;
+            let mut stats = Stats {
+                sqlite_enabled: true,
+                ..Stats::default()
+            };
+            stats.observed_open(info.provider, opening.key.socket_kind);
+            writer.enqueue(opening.clone());
+            stats.sqlite_outcome.observed += 1;
+            let mut resolver = None;
+            let mut cache = None;
+            match source {
+                pcap_capture::DomainSource::Ptr => {
+                    let mut pending =
+                        PtrResolver::with_lookup(|_| Some("late.watched.test".to_string()));
+                    assert!(pending.resolve(opening.key.remote_ip).is_none());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !pending.pending[&opening.key.remote_ip].task.is_done()
+                        && Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                    assert!(pending.pending[&opening.key.remote_ip].task.is_done());
+                    assert!(
+                        pending.cache.is_empty(),
+                        "shutdown must collect the ready result"
+                    );
+                    resolver = Some(pending);
+                }
+                pcap_capture::DomainSource::Sni | pcap_capture::DomainSource::Dns => {
+                    let mut captured = pcap_capture::DomainCache::with_max_entries(100);
+                    let captured_at = now - Duration::from_secs(15);
+                    captured.apply_msg(if source == pcap_capture::DomainSource::Sni {
+                        pcap_capture::PcapMsg::SniMapping {
+                            flow: socket_flow(&opening.key),
+                            hostname: "late.watched.test".to_string(),
+                            captured_at,
+                            offline: false,
+                        }
+                    } else {
+                        pcap_capture::PcapMsg::DnsMapping {
+                            ip: opening.key.remote_ip,
+                            hostname: "late.watched.test".to_string(),
+                            captured_at,
+                            ttl_seconds: 300,
+                            offline: false,
+                        }
+                    });
+                    cache = Some(captured);
+                }
+            }
+            let mut active = HashMap::from([(opening.key.clone(), info)]);
+            let mut alerts = AlertState::default();
+            finish_domain_observations(
+                &args,
+                &ctx.run_id,
+                &mut active,
+                &mut None,
+                &mut cache,
+                &mut resolver,
+                &mut stats,
+                &mut alerts,
+                "pcap+ptr",
+                OutputStyle {
+                    color: false,
+                    theme: Theme::Mono,
+                },
+                LogFormat::Json,
+                Some(&log_writer),
+                Some(&writer),
+            );
+            let info = &active[&opening.key];
+            assert_eq!(info.domain.as_deref(), Some("late.watched.test"));
+            assert_eq!(info.domain_evidence.source, Some(source));
+            assert_eq!(info.last_seen, last_seen);
+            assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+            assert_eq!(stats.per_domain.get("late.watched.test"), Some(&1));
+            assert_eq!(alerts.alert_count, 1);
+            if let Some(resolver) = resolver.as_ref() {
+                assert!(resolver.runtime.is_none());
+                assert_eq!(
+                    (resolver.health.requested, resolver.health.completed),
+                    (1, 1)
+                );
+                assert_eq!(stats.ptr_health.as_ref().unwrap().completed, 1);
+            }
+            let outcome = writer.shutdown(ctx.run_id, stats.connects, stats.closes);
+            assert!(!outcome.failed, "{:?}", outcome.error);
+            assert_eq!(
+                (outcome.observed, outcome.persisted, outcome.metadata_lost),
+                (1, 1, 0)
+            );
+            let conn = Connection::open(database.path()).unwrap();
+            let retained: (i64, String, String, String, String, String) = conn.query_row(
+                "SELECT COUNT(*),event,domain,domain_source,observation_id,json_extract(alert_json,'$.kind') FROM events",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            ).unwrap();
+            assert_eq!(
+                retained,
+                (
+                    1,
+                    "connect".to_string(),
+                    "late.watched.test".to_string(),
+                    source.label().to_string(),
+                    info.observation_id.clone(),
+                    "domain_match".to_string()
+                )
+            );
+            log_writer.flush();
+            let records = std::fs::read_to_string(log.path()).unwrap();
+            let mut corrections = Vec::new();
+            for record in records.lines() {
+                let event: Option<String> = conn
+                    .query_row("SELECT json_extract(?1,'$.event')", [record], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_ne!(event.as_deref(), Some("close"));
+                if event.as_deref() == Some("domain_update") {
+                    let correction: (String, String, String) = conn.query_row(
+                        "SELECT json_extract(?1,'$.domain'),json_extract(?1,'$.domain_source'),json_extract(json_extract(?1,'$.ownership_json'),'$.observation_id')",
+                        [record], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).unwrap();
+                    corrections.push(correction);
+                }
+            }
+            assert_eq!(
+                corrections,
+                [(
+                    "late.watched.test".to_string(),
+                    source.label().to_string(),
+                    info.observation_id.clone()
+                )]
+            );
+        }
     }
 
     #[test]
