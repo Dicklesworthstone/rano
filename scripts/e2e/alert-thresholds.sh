@@ -594,6 +594,277 @@ finally:
     holder.terminate();holder.wait(timeout=5)
 PY
 
+# BEGIN OBSERVATION_ALERT_REGRESSION
+e2e_section "Partial process visibility, threshold suppression and recovery"
+/usr/bin/python3 - "${RANO}" "${E2E_OUTPUT_DIR}" "${RANO_OBSERVATION_ALERT_BASELINE:-}" <<'PY' || e2e_fail "partial-observation alert regression failed; inspect retained captures"
+import hashlib
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+assert sys.platform == 'linux', 'partial-observation alert qualification requires Linux prctl and /proc'
+root = Path(tempfile.mkdtemp(prefix='observation-alerts-', dir=sys.argv[2]))
+print(f'  retained partial-observation fixtures={root}', flush=True)
+caps = {line.split(':', 1)[0]: int(line.split()[1], 16)
+        for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('Cap')}
+prefix = []
+if any(caps.get(name, 0) & (1 << 19) for name in ('CapEff', 'CapPrm', 'CapInh', 'CapAmb')) or (
+        os.geteuid() == 0 and caps.get('CapBnd', 0) & (1 << 19)):
+    setpriv = shutil.which('setpriv')
+    assert setpriv, 'setpriv is required to remove CAP_SYS_PTRACE from this privileged observer'
+    prefix = [setpriv, '--bounding-set=-sys_ptrace', '--inh-caps=-sys_ptrace',
+              '--ambient-caps=-sys_ptrace', '--']
+
+holder_code = '''import ctypes,json,os,socket,sys
+libc=ctypes.CDLL(None,use_errno=True)
+current=[]
+def reply(operation):
+ print(json.dumps({'operation':operation,'pid':os.getpid(),'dumpable':libc.prctl(3,0,0,0,0),
+  'sockets':[{'inode':os.fstat(s.fileno()).st_ino,'local':s.getsockname(),'remote':s.getpeername()} for s in current]}),flush=True)
+reply('ready')
+for line in sys.stdin:
+ command=json.loads(line);operation=command['operation']
+ if operation=='open':
+  for _ in range(command['count']):
+   current.append(socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=5))
+ elif operation=='close':
+  for s in current:s.close()
+  current.clear()
+ elif operation in ('hide','restore'):
+  assert libc.prctl(4,int(operation=='restore'),0,0,0)==0,ctypes.get_errno()
+ elif operation=='quit':
+  break
+ else:raise AssertionError(operation)
+ reply(operation)
+'''
+
+def complete_records(path):
+    if not path.exists(): return []
+    return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith('\n')]
+
+variants = []
+if sys.argv[3]: variants.append(('baseline', str(Path(sys.argv[3]).resolve()), True))
+variants.append(('candidate', str(Path(sys.argv[1]).resolve()), False))
+for name, binary, baseline in variants:
+    assert Path(binary).is_file() and os.access(binary, os.X_OK), f'{name}: executable unavailable: {binary}'
+    case = root / name; case.mkdir()
+    database = case / 'events.sqlite'
+    output_path = case / 'stdout.jsonl'
+    file_path = case / 'file.jsonl'
+    error_path = case / 'stderr'
+    listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen(16); listener.settimeout(5)
+    children = []
+    peers = {}
+    transcript = []
+    expected_endpoints = set()
+    monitor = None
+    stdout = output_path.open('w')
+    stderr = error_path.open('w')
+
+    def reply(child, operation):
+        deadline = time.monotonic() + 5
+        data = b''
+        while not data.endswith(b'\n'):
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([child.stdout], [], [], remaining)[0], \
+                f'{name}: target did not acknowledge {operation}'
+            part = os.read(child.stdout.fileno(), 65536)
+            assert part, f'{name}: target exited during {operation}'
+            data += part
+        result = json.loads(data)
+        assert result['operation'] == operation and result['pid'] == child.pid, result
+        transcript.append(result)
+        (case / 'target-transcript.json').write_text(json.dumps(transcript, indent=2))
+        return result
+
+    def command(child, operation, count=None):
+        request = {'operation': operation}
+        if count is not None: request['count'] = count
+        child.stdin.write((json.dumps(request) + '\n').encode()); child.stdin.flush()
+        result = reply(child, operation)
+        if operation == 'open':
+            for _ in range(count):
+                accepted, address = listener.accept()
+                peers[(child.pid, address[1])] = accepted
+            for endpoint in result['sockets']:
+                expected_endpoints.add((child.pid, *endpoint['local'], *endpoint['remote']))
+        if operation == 'close':
+            for key in [key for key in peers if key[0] == child.pid]: peers.pop(key).close()
+            assert not result['sockets'], f'{name}: target retained supposedly closed sockets'
+        return result
+
+    def snapshot():
+        if not database.exists(): return None
+        conn = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1)
+        try:
+            conn.execute('BEGIN')
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone(): return None
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(sessions)')}
+            if not {'last_poll_ts', 'active_at_poll', 'poll_valid'} <= columns: return None
+            poll = conn.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+            counts = dict(conn.execute('SELECT event,count(*) FROM events GROUP BY event'))
+            alerts = [json.loads(row[0]) for row in conn.execute('SELECT alert_json FROM events WHERE alert=1 ORDER BY id')]
+            return {'poll': poll, 'connects': counts.get('connect', 0), 'closes': counts.get('close', 0), 'alerts': alerts}
+        finally:
+            conn.close()
+
+    def await_sample(label, active, valid, connects, closes, after=None):
+        deadline = time.monotonic() + 20
+        last = None
+        while time.monotonic() < deadline:
+            assert all(child.poll() is None for child in children), f'{name}: target exited before {label}'
+            assert monitor.poll() is None, f'{name}: observer exited before {label}; see {error_path}'
+            last = snapshot()
+            if (last and last['poll'] and last['poll'][1:] == (active, int(valid))
+                    and last['connects'] == connects and last['closes'] == closes
+                    and (after is None or last['poll'][0] > after)):
+                live = complete_records(output_path)
+                assert sum(row.get('event') == 'connect' for row in live) == connects, f'{name}: {label} stdout lost connection openings'
+                assert sum(row.get('event') == 'close' for row in live) == closes, f'{name}: {label} stdout invented or lost a close'
+                result = subprocess.run([binary, 'status', '--sqlite', str(database), '--format',
+                    '{active}|{total}|{anthropic}|{state}'], capture_output=True, text=True, timeout=5)
+                expected = f'{active if valid else 0}|{connects}|{connects}|{"fresh" if valid else "degraded"}'
+                assert result.returncode == 0 and result.stdout.strip() == expected, \
+                    f'{name}: {label} status {result.returncode}: {result.stdout!r} {result.stderr!r}'
+                (case / f'{label}.json').write_text(json.dumps({'sample': last, 'status': result.stdout}, indent=2))
+                return last
+            time.sleep(0.02)
+        raise AssertionError(f'{name}: no {label} sample; last={last}')
+
+    def assert_alerts(sample, expected_actual=None):
+        alerts = sample['alerts']
+        if expected_actual is None:
+            assert not alerts, f'{name}: incomplete or below-threshold sample emitted {alerts}'
+        else:
+            assert len(alerts) == 2 and {alert['kind'] for alert in alerts} == {'max_connections', 'max_per_provider'}, alerts
+            assert all(alert['threshold'] == 4 and alert['actual'] in expected_actual for alert in alerts), alerts
+            assert next(alert for alert in alerts if alert['kind'] == 'max_per_provider')['provider'] == 'anthropic'
+
+    try:
+        for _ in range(2):
+            child = subprocess.Popen(['/usr/bin/python3', '-u', '-c', holder_code,
+                str(listener.getsockname()[1]), 'claude'], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
+            children.append(child)
+            ready = reply(child, 'ready')
+            assert ready['dumpable'] == 1 and not ready['sockets'], ready
+        hidden, visible = children
+        assert len(command(hidden, 'open', 2)['sockets']) == 2
+        assert len(command(visible, 'open', 1)['sockets']) == 1
+        observer = prefix + [binary, '--no-config', '--pid', str(hidden.pid), '--pid', str(visible.pid),
+            '--no-descendants', '--no-udp', '--no-dns', '--domain-mode', 'ptr', '--interval-ms', '20',
+            '--json', '--no-banner', '--stats-interval-ms', '0', '--retry-threshold', '100',
+            '--sqlite', str(database), '--log-format', 'json', '--log-file', str(file_path),
+            '--alert-max-connections', '4', '--alert-max-per-provider', '4', '--alert-cooldown-ms', '600000']
+        (case / 'invocation.json').write_text(json.dumps({'command': observer,
+            'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+            'oracle': 'known false breach at f705aea' if baseline else 'no incomplete-sample breach',
+            'parent_capabilities': caps, 'hidden_pid': hidden.pid, 'visible_pid': visible.pid}, indent=2))
+        monitor = subprocess.Popen(observer, stdout=stdout, stderr=stderr)
+        initial = await_sample('initial', 3, True, 3, 0)
+        assert_alerts(initial)
+        effective = int(next(line.split()[1] for line in Path(f'/proc/{monitor.pid}/status').read_text().splitlines()
+                             if line.startswith('CapEff:')), 16)
+        assert not effective & (1 << 19), 'observer retained CAP_SYS_PTRACE; hidden-target fixture is invalid'
+
+        assert command(hidden, 'hide')['dumpable'] == 0
+        assert_alerts(await_sample('hidden-before-close', 3, False, 3, 0))
+        assert command(hidden, 'close')['dumpable'] == 0
+        assert len(command(visible, 'open', 2)['sockets']) == 3
+        # The hidden process acknowledges that its sockets are closed. The
+        # observer must preserve their history until it can inspect that PID,
+        # but the retained 2 + visible 3 is not a verified concurrent count.
+        partial = await_sample('hidden-stale-count', 5, False, 5, 0)
+        assert_alerts(partial, {4, 5} if baseline else None)
+        for repeat in range(2):
+            partial = await_sample(f'hidden-progress-{repeat}', 5, False, 5, 0, after=partial['poll'][0])
+            assert_alerts(partial, {4, 5} if baseline else None)
+        # Startup domain-mode warnings are plain stderr text even with JSON
+        # event output. Parse every structured diagnostic without treating
+        # those separately retained warning lines as JSON records.
+        structured_errors = [json.loads(line) for line in error_path.read_text().splitlines() if line.startswith('{')]
+        errors = [row for row in structured_errors if row.get('type') == 'observation_error']
+        assert any(str(hidden.pid) in row['message'] for row in errors), 'target visibility failure was not reported'
+
+        assert command(hidden, 'restore')['dumpable'] == 1
+        recovered = await_sample('recovered-below-threshold', 3, True, 5, 2)
+        assert_alerts(recovered, {4, 5} if baseline else None)
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT pid,count(*) FROM events WHERE event='close' GROUP BY pid").fetchall() == [(hidden.pid, 2)], \
+                'recovery did not close exactly the formerly hidden episodes'
+        assert len(command(visible, 'open', 1)['sockets']) == 4
+        genuine = await_sample('genuine-breach', 4, True, 6, 2)
+        # A false baseline alert has already consumed its long cooldown. The
+        # candidate must first emit here, using the actual four held endpoints.
+        assert_alerts(genuine, {4, 5} if baseline else {4})
+        if baseline:
+            assert genuine['alerts'] == partial['alerts'], 'baseline false breach did not consume the configured cooldown'
+        command(visible, 'close')
+        drained = await_sample('healthy-empty', 0, True, 6, 6)
+        assert drained['alerts'] == genuine['alerts'], 'closing endpoints produced another threshold alert'
+        monitor.send_signal(signal.SIGTERM)
+        assert monitor.wait(timeout=10) == 1, 'session concealed its earlier observation failures'
+        stdout.close(); stderr.close()
+
+        output = complete_records(output_path)
+        summaries = [row['summary'] for row in output if 'summary' in row]
+        assert len(summaries) == 1, 'missing or duplicate final summary'
+        summary = summaries[0]
+        assert summary['connects'] == summary['closes'] == 6 and summary['active'] == 0, summary
+        assert summary['peak_active'] == (5 if baseline else 4), 'incomplete observation inflated the qualified peak'
+        assert summary['per_provider'] == {'anthropic': 6} and summary['active_per_provider'] == {}, summary
+        assert summary['observation_errors'] > 0 and summary['alerts'] == 2, summary
+        assert not summary['stdout_failed'] and not summary['log_failed'], summary
+        accounting = summary['sqlite']
+        assert accounting['observed'] == accounting['persisted'] == 14, accounting
+        assert not accounting['failed'] and all(accounting[key] == 0 for key in ('queue_lost', 'write_lost', 'metadata_lost')), accounting
+        assert summary['sqlite_dropped'] == 0, summary
+        alerts = [row for row in output if row.get('type') == 'alert']
+        assert alerts == genuine['alerts'], 'stdout and durable alert payloads disagree'
+        file_records = complete_records(file_path)
+        assert [row for row in file_records if row.get('type') == 'alert'] == alerts, 'file omitted or changed an alert'
+        assert [row for row in file_records if row.get('event') in ('connect', 'close')] == [
+            row for row in output if row.get('event') in ('connect', 'close')], 'file changed the observed endpoint history'
+        emitted = [line for line in output_path.read_text().splitlines() if json.loads(line).get('type') == 'alert']
+        with sqlite3.connect(database) as conn:
+            for event in ('connect', 'close'):
+                endpoints = conn.execute('SELECT pid,local_ip,local_port,remote_ip,remote_port FROM events WHERE event=?', [event]).fetchall()
+                assert len(endpoints) == 6 and set(endpoints) == expected_endpoints, f'{name}: {event} endpoint identities differ from the real sockets'
+            receipts = conn.execute('SELECT event,alert_json FROM events WHERE alert=1 ORDER BY id').fetchall()
+            assert receipts == [('alert', line) for line in emitted], 'durable receipts differ from emitted bytes'
+            assert conn.execute('SELECT count(*) FROM events').fetchone()[0] == 14
+            assert conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchone()[1:] == (6, 6)
+            assert conn.execute('SELECT end_ts FROM sessions').fetchone()[0], 'session was not finalized'
+            assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        ended = subprocess.run([binary, 'status', '--sqlite', str(database), '--format', '{active}|{total}|{state}'],
+            capture_output=True, text=True, timeout=5)
+        assert ended.returncode == 0 and ended.stdout.strip() == '0|6|ended', ended
+        print(f'  PASS {name}: hidden stale5, recovered3, genuine4; peak={summary["peak_active"]}, six opens/closes, two matching alert receipts', flush=True)
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try: monitor.wait(timeout=10)
+            except subprocess.TimeoutExpired: monitor.kill(); monitor.wait(timeout=5)
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+                try: child.wait(timeout=5)
+                except subprocess.TimeoutExpired: child.kill(); child.wait(timeout=5)
+            child.stdin.close(); child.stdout.close()
+        for accepted in peers.values(): accepted.close()
+        listener.close(); stdout.close(); stderr.close()
+PY
+# END OBSERVATION_ALERT_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E alert threshold tests passed"
@@ -608,3 +879,4 @@ e2e_info "  - Combined alert configuration works"
 e2e_info "  - Held-socket provider changes preserve episodes without false retry warnings (Linux)"
 e2e_info "  - Retry histories and cooldowns remain independent across TCP/UDP"
 e2e_info "  - SIGTERM promptly finalizes durable sinks during a long poll interval"
+e2e_info "  - Partial process visibility suppresses concurrency alerts/peaks and recovers without losing episodes (Linux)"

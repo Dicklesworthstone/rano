@@ -617,7 +617,17 @@ rano --alert-domain "*.suspicious.com" \
 | `--alert-cooldown-ms <N>` | Suppress duplicate alerts within N ms (default: 10000) |
 | `--no-alerts` | Disable all alerting |
 
-Global and provider thresholds are evaluated once after each poll has reconciled new and closed sockets. A replacement in the same poll does not create a transient breach. Ongoing breaches and re-crossings can alert again after the configured cooldown; `per_provider` retains lifetime totals, while `active_per_provider` in the final JSON summary reports current counts. Peak activity is sampled at the same poll boundary.
+Global and provider thresholds are evaluated once after each complete, valid
+poll has reconciled new and closed sockets. A replacement in the same poll does
+not create a transient breach. If process or socket visibility is incomplete,
+previous episodes are retained, but those uncertain counts cannot trigger a
+threshold alert, consume its cooldown, or raise the peak. Evaluation resumes
+when visibility recovers. Alerts tied to an individual endpoint actually
+observed in a partial poll can still fire. Ongoing breaches and re-crossings can
+alert again after the configured cooldown; `per_provider` retains lifetime
+totals, while `active_per_provider` in the final JSON summary reports retained
+endpoint counts. Peak activity is sampled only at valid poll boundaries;
+`observation_errors` identifies a run that encountered incomplete observations.
 
 ### Alert Output Format
 

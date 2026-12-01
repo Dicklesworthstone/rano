@@ -3547,18 +3547,24 @@ fn main() {
             }
         }
 
-        // Reconcile opens and closes before observing a concurrent threshold or peak.
-        // Ongoing breaches repeat only when their configured cooldown permits it.
-        stats.peak_active = stats.peak_active.max(stats.active);
-        let threshold_rows = check_threshold_alerts(
-            &args.alert,
-            &mut alert_state,
-            &stats,
-            &run_ctx.run_id,
-            args.json,
-            style,
-            log_writer.as_ref(),
-        );
+        // Unreadable processes retain their previous episodes until a later
+        // poll can reconcile them. Combining those stale sockets with newly
+        // observed ones cannot establish concurrency or a new peak. Leave
+        // cooldowns untouched until a complete poll supplies that evidence.
+        let threshold_rows = if poll_valid {
+            stats.peak_active = stats.peak_active.max(stats.active);
+            check_threshold_alerts(
+                &args.alert,
+                &mut alert_state,
+                &stats,
+                &run_ctx.run_id,
+                args.json,
+                style,
+                log_writer.as_ref(),
+            )
+        } else {
+            Vec::new()
+        };
         if stats.sqlite_enabled {
             stats.sqlite_outcome.observed += threshold_rows.len() as u64;
         }

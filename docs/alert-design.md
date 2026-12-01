@@ -6,7 +6,11 @@
 > Concurrent endpoint thresholds run after each complete poll reconciles opens
 > and closes, using `stats.active` and `stats.active_per_provider`. Lifetime
 > provider totals are separate. Local-only listeners/bound UDP do not count
-> toward connection thresholds. Ongoing breaches and re-crossings can emit
+> toward connection thresholds. Incomplete polls preserve uncertain episodes
+> without evaluating thresholds, consuming cooldowns or increasing the peak;
+> these decisions resume after a complete valid poll. Per-endpoint alerts can
+> still use endpoints actually observed during a partial poll.
+> Ongoing breaches and re-crossings can emit
 > again after cooldown. Duration alerts evaluate a closing endpoint episode;
 > they do not periodically flag a still-open socket.
 > The remainder preserves the original design, including explicitly excluded
