@@ -1167,6 +1167,8 @@ struct ConnInfo {
     comm: String,
     cmdline: ObservedCommandLine,
     ownership_json: String,
+    socket_owners: Vec<ProcessIdentity>,
+    socket_state: String,
     observation_id: String,
     capture_floor: SystemTime,
     domain_evidence: pcap_capture::DomainEvidence,
@@ -3177,6 +3179,8 @@ fn main() {
                     comm: meta.comm.clone(),
                     cmdline: cmdline.clone(),
                     ownership_json: ownership_json.clone(),
+                    socket_owners: owners.to_vec(),
+                    socket_state: entry.state.clone(),
                     observation_id: observation_id.clone(),
                     capture_floor,
                     domain_evidence,
@@ -3289,104 +3293,29 @@ fn main() {
                 }
             } else if let Some(info) = active.get_mut(&key) {
                 info.last_seen = now;
-                let association_changed = info.domain != domain
-                    || info.domain_source.as_deref() != domain_source
-                    || info.domain_evidence.dns_candidates != domain_evidence.dns_candidates
-                    || info.domain_evidence.dns_candidate_count
-                        != domain_evidence.dns_candidate_count
-                    || info.domain_evidence.dns_incomplete != domain_evidence.dns_incomplete
-                    || info.domain_evidence.sni_ambiguous != domain_evidence.sni_ambiguous;
-                if association_changed {
-                    if let Some(previous) = &info.domain {
-                        if let Some(count) = stats.per_domain.get_mut(previous) {
-                            *count = count.saturating_sub(1);
-                            if *count == 0 {
-                                stats.per_domain.remove(previous);
-                            }
-                        }
-                        if let Some(names) = stats.per_provider_domains.get_mut(&info.provider) {
-                            if let Some(count) = names.get_mut(previous) {
-                                *count = count.saturating_sub(1);
-                                if *count == 0 {
-                                    names.remove(previous);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(current) = &domain {
-                        *stats.per_domain.entry(current.clone()).or_default() += 1;
-                        *stats
-                            .per_provider_domains
-                            .entry(info.provider)
-                            .or_default()
-                            .entry(current.clone())
-                            .or_default() += 1;
-                    }
-                    info.domain = domain.clone();
-                    info.domain_source = domain_source.map(str::to_string);
-                    info.domain_evidence = domain_evidence;
-                }
-                info.ownership_json = format_socket_ownership_json(
-                    entry.inode,
-                    identity,
-                    monitored_roots[&pid],
-                    owners,
-                    meta.provider_origin,
-                    kind,
-                    &entry.state,
-                    Some(&evidence_json),
-                    Some(&info.observation_id),
-                );
+                info.socket_owners.clone_from(owners);
+                info.socket_state.clone_from(&entry.state);
+                let association_changed =
+                    apply_domain_evidence(&key, info, domain_evidence, &mut stats);
                 if args.show_ancestry {
                     let chain = ancestry_cache.get_or_compute(pid, &snapshot);
                     info.ancestry = Some(format_ancestry_list(&chain));
                     info.ancestry_path = Some(ancestry_chain_to_path(&chain));
                 }
                 if association_changed {
-                    let ts = now_rfc3339();
-                    if !args.summary_only {
-                        emit_event(
-                            &ts,
-                            "domain_update",
-                            &run_ctx.run_id,
-                            &key,
-                            info.pid,
-                            &info.comm,
-                            &info.cmdline.display,
-                            Some(&info.cmdline.durable),
-                            info.provider,
-                            info.domain.as_deref(),
-                            info.domain_source.as_deref(),
-                            info.ancestry.as_deref(),
-                            None,
-                            Some(&info.ownership_json),
-                            domain_label,
-                            args.json,
-                            style,
-                            resolved_log_format,
-                            log_writer.as_ref(),
-                        );
-                    }
-                    let alert = check_connection_alerts(
-                        &args.alert,
-                        &mut alert_state,
+                    publish_domain_correction(
+                        &args,
+                        &run_ctx.run_id,
                         &key,
                         info,
-                        args.json,
+                        &mut stats,
+                        &mut alert_state,
+                        domain_label,
                         style,
+                        resolved_log_format,
                         log_writer.as_ref(),
+                        sqlite_writer.as_ref(),
                     );
-                    let (update, alert_row) =
-                        domain_update_with_alert(&run_ctx.run_id, &key, info, alert);
-                    if stats.sqlite_enabled && alert_row.is_some() {
-                        stats.sqlite_outcome.observed += 1;
-                    }
-                    if let Some(writer) = &sqlite_writer {
-                        writer.correct_domain(update);
-                        if let Some(row) = alert_row {
-                            writer.enqueue(row);
-                        }
-                    }
                 }
             }
         }
@@ -3424,8 +3353,36 @@ fn main() {
             })
             .collect();
         let close_observed_at = Instant::now();
+        if !stale_keys.is_empty() {
+            if let Some(resolver) = &mut dns_cache {
+                // A lookup may finish while process/socket enumeration runs.
+                // Collect it before retiring the last observation that needs it.
+                resolver.maintain();
+            }
+        }
         for key in stale_keys {
-            if let Some(info) = active.remove(&key) {
+            if let Some(mut info) = active.remove(&key) {
+                if reconcile_closed_ptr(
+                    &key,
+                    &mut info,
+                    dns_cache.as_ref(),
+                    ptr_enabled,
+                    &mut stats,
+                ) {
+                    publish_domain_correction(
+                        &args,
+                        &run_ctx.run_id,
+                        &key,
+                        &mut info,
+                        &mut stats,
+                        &mut alert_state,
+                        domain_label,
+                        style,
+                        resolved_log_format,
+                        log_writer.as_ref(),
+                        sqlite_writer.as_ref(),
+                    );
+                }
                 let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
                 if key.proto == Proto::Tcp && !socket_continues {
                     if let Some(cache) = &mut domain_cache {
@@ -8833,6 +8790,154 @@ fn resolve_observed_domain(
     evidence
 }
 
+fn apply_domain_evidence(
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    evidence: pcap_capture::DomainEvidence,
+    stats: &mut Stats,
+) -> bool {
+    let source = evidence.source.map(pcap_capture::DomainSource::label);
+    let changed = info.domain != evidence.hostname
+        || info.domain_source.as_deref() != source
+        || info.domain_evidence.dns_candidates != evidence.dns_candidates
+        || info.domain_evidence.dns_candidate_count != evidence.dns_candidate_count
+        || info.domain_evidence.dns_incomplete != evidence.dns_incomplete
+        || info.domain_evidence.sni_ambiguous != evidence.sni_ambiguous;
+    if changed {
+        if let Some(previous) = &info.domain {
+            if let Some(count) = stats.per_domain.get_mut(previous) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    stats.per_domain.remove(previous);
+                }
+            }
+            if let Some(names) = stats.per_provider_domains.get_mut(&info.provider) {
+                if let Some(count) = names.get_mut(previous) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        names.remove(previous);
+                    }
+                }
+            }
+        }
+        if let Some(current) = &evidence.hostname {
+            *stats.per_domain.entry(current.clone()).or_default() += 1;
+            *stats
+                .per_provider_domains
+                .entry(info.provider)
+                .or_default()
+                .entry(current.clone())
+                .or_default() += 1;
+        }
+    }
+    info.domain.clone_from(&evidence.hostname);
+    info.domain_source = source.map(str::to_string);
+    info.domain_evidence = evidence;
+    info.ownership_json = format_socket_ownership_json(
+        key.inode,
+        key.process,
+        key.root,
+        &info.socket_owners,
+        key.provider_origin,
+        key.socket_kind,
+        &info.socket_state,
+        Some(&format_domain_evidence_json(&info.domain_evidence)),
+        Some(&info.observation_id),
+    );
+    changed
+}
+
+/// A completed reverse-IP lookup remains useful after the socket disappears.
+/// Do not start another request or consult the mutating SNI lookup: a vanished
+/// inode cannot establish ownership of packets from a possibly reused tuple.
+/// Captured names and the last observed ambiguity metadata remain intact.
+fn reconcile_closed_ptr(
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    resolver: Option<&PtrResolver>,
+    ptr_enabled: bool,
+    stats: &mut Stats,
+) -> bool {
+    if !ptr_enabled
+        || key.socket_kind != SocketKind::Connection
+        || info.domain.is_some()
+        || info.domain_evidence.hostname.is_some()
+    {
+        return false;
+    }
+    let Some(hostname) = resolver
+        .and_then(|resolver| resolver.cache.get(&key.remote_ip))
+        .filter(|entry| entry.stored_at.elapsed() < PTR_TTL)
+        .and_then(|entry| entry.value.as_ref())
+    else {
+        return false;
+    };
+    let mut evidence = info.domain_evidence.clone();
+    evidence.hostname = Some(hostname.clone());
+    evidence.source = Some(pcap_capture::DomainSource::Ptr);
+    evidence.scope = "reverse-ip";
+    evidence.captured_at = None;
+    evidence.offline = false;
+    apply_domain_evidence(key, info, evidence, stats)
+}
+
+fn publish_domain_correction(
+    args: &MonitorArgs,
+    run_id: &str,
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    stats: &mut Stats,
+    alert_state: &mut AlertState,
+    domain_label: &str,
+    style: OutputStyle,
+    log_format: LogFormat,
+    log_writer: Option<&Arc<LogWriter>>,
+    sqlite_writer: Option<&SqliteWriter>,
+) {
+    if !args.summary_only {
+        emit_event(
+            &now_rfc3339(),
+            "domain_update",
+            run_id,
+            key,
+            info.pid,
+            &info.comm,
+            &info.cmdline.display,
+            Some(&info.cmdline.durable),
+            info.provider,
+            info.domain.as_deref(),
+            info.domain_source.as_deref(),
+            info.ancestry.as_deref(),
+            None,
+            Some(&info.ownership_json),
+            domain_label,
+            args.json,
+            style,
+            log_format,
+            log_writer,
+        );
+    }
+    let alert = check_connection_alerts(
+        &args.alert,
+        alert_state,
+        key,
+        info,
+        args.json,
+        style,
+        log_writer,
+    );
+    let (update, alert_row) = domain_update_with_alert(run_id, key, info, alert);
+    if stats.sqlite_enabled && alert_row.is_some() {
+        stats.sqlite_outcome.observed += 1;
+    }
+    if let Some(writer) = sqlite_writer {
+        writer.correct_domain(update);
+        if let Some(row) = alert_row {
+            writer.enqueue(row);
+        }
+    }
+}
+
 fn format_domain_evidence_json(evidence: &pcap_capture::DomainEvidence) -> String {
     let mut json = String::from("{");
     push_json_str(&mut json, "scope", evidence.scope, true);
@@ -14109,6 +14214,333 @@ mod tests {
     }
 
     #[test]
+    fn closed_ptr_reconciliation_preserves_counts_metadata_and_alert_receipts() {
+        let (_file, path) = NamedTempFile::new().unwrap().keep().unwrap();
+        let args = MonitorArgs {
+            sqlite_path: path.to_string_lossy().into_owned(),
+            summary_only: true,
+            json: true,
+            alert: AlertConfig {
+                domain_patterns: vec!["*.watched.test".to_string()],
+                alert_unknown_domain: true,
+                cooldown_ms: 60_000,
+                ..AlertConfig::default()
+            },
+            ..MonitorArgs::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let mut ctx = RunContext::new(&args, "ptr", None);
+        ctx.run_id = "test-run".to_string();
+        let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+        let (mut opening, mut info) = alert_test_connection();
+        info.socket_owners.push(ProcessIdentity {
+            pid: 4321,
+            start_time: 42,
+        });
+        info.domain_evidence.dns_candidates = vec!["a.test".to_string(), "b.test".to_string()];
+        info.domain_evidence.dns_candidate_count = 2;
+        info.domain_evidence.dns_incomplete = true;
+        info.domain_evidence.sni_ambiguous = true;
+        let last_seen = info.last_seen;
+        let mut stats = Stats {
+            sqlite_enabled: true,
+            ..Stats::default()
+        };
+        stats.observed_open(info.provider, opening.key.socket_kind);
+        let evidence = info.domain_evidence.clone();
+        assert!(!apply_domain_evidence(
+            &opening.key,
+            &mut info,
+            evidence,
+            &mut stats
+        ));
+        opening.ownership_json = Some(info.ownership_json.clone());
+        let mut alert_state = AlertState::default();
+        let first = check_connection_alerts(
+            &args.alert,
+            &mut alert_state,
+            &opening.key,
+            &info,
+            true,
+            style,
+            None,
+        )
+        .unwrap();
+        let original_receipt = first.json.clone();
+        opening.alert = true;
+        opening.alert_json = Some(first.json);
+        info.alert_recorded = true;
+        writer.enqueue(opening.clone());
+        stats.sqlite_outcome.observed += 1;
+
+        let mut resolver = PtrResolver::with_lookup(|_| Some("late.watched.test".to_string()));
+        assert!(resolver.resolve(opening.key.remote_ip).is_none());
+        assert!(!reconcile_closed_ptr(
+            &opening.key,
+            &mut info,
+            Some(&resolver),
+            true,
+            &mut stats,
+        ));
+        finish_ptr_requests(&mut resolver);
+        assert!(reconcile_closed_ptr(
+            &opening.key,
+            &mut info,
+            Some(&resolver),
+            true,
+            &mut stats,
+        ));
+        assert_eq!(
+            resolver.health.requested, 1,
+            "closing must not schedule another lookup"
+        );
+        assert_eq!(
+            info.last_seen, last_seen,
+            "correction must not invent another observation"
+        );
+        assert_eq!(info.domain.as_deref(), Some("late.watched.test"));
+        assert_eq!(info.domain_source.as_deref(), Some("ptr"));
+        assert_eq!(info.domain_evidence.scope, "reverse-ip");
+        assert!(info.domain_evidence.captured_at.is_none());
+        assert!(!info.domain_evidence.offline);
+        assert!(info.domain_evidence.dns_incomplete);
+        assert!(info.domain_evidence.sni_ambiguous);
+        assert_eq!(info.domain_evidence.dns_candidate_count, 2);
+        publish_domain_correction(
+            &args,
+            &ctx.run_id,
+            &opening.key,
+            &mut info,
+            &mut stats,
+            &mut alert_state,
+            "ptr",
+            style,
+            LogFormat::Json,
+            None,
+            Some(&writer),
+        );
+        assert!(
+            !reconcile_closed_ptr(&opening.key, &mut info, Some(&resolver), true, &mut stats,),
+            "a completed correction must not repeat"
+        );
+        assert_eq!(stats.per_domain.get("late.watched.test"), Some(&1));
+        assert_eq!(
+            stats.per_provider_domains[&info.provider].get("late.watched.test"),
+            Some(&1)
+        );
+        assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+        assert_eq!(stats.per_provider[&info.provider], 1);
+
+        let mut close = opening.clone();
+        close.event = "close".to_string();
+        close.domain = info.domain.clone();
+        close.domain_source = info.domain_source.clone();
+        close.ownership_json = Some(info.ownership_json.clone());
+        close.duration_ms = Some(1000);
+        close.alert = false;
+        close.alert_json = None;
+        writer.enqueue(close);
+        stats.sqlite_outcome.observed += 1;
+        stats.observed_close(info.provider, opening.key.socket_kind);
+        let outcome = writer.shutdown(ctx.run_id, stats.connects, stats.closes);
+        assert!(!outcome.failed, "{:?}", outcome.error);
+        assert_eq!(
+            (outcome.observed, outcome.persisted, outcome.metadata_lost),
+            (3, 3, 0)
+        );
+        assert_eq!((stats.connects, stats.closes, stats.active), (1, 1, 0));
+        assert_eq!(stats.sqlite_outcome.observed, 3);
+        assert_eq!(alert_state.alert_count, 2);
+
+        let conn = Connection::open(&path).unwrap();
+        let counts: (i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),SUM(event='connect'),SUM(event='close'),SUM(event='alert'),COUNT(DISTINCT observation_id) FROM events",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(counts, (3, 1, 1, 1, 1));
+        let retained: String = conn
+            .query_row(
+                "SELECT alert_json FROM events WHERE event='connect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            retained, original_receipt,
+            "the unknown-domain receipt is immutable"
+        );
+        let corrected: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE domain='late.watched.test' AND domain_source='ptr' AND json_extract(ownership_json,'$.domain_evidence.scope')='reverse-ip' AND json_extract(ownership_json,'$.domain_evidence.capture_kind')='none' AND json_extract(ownership_json,'$.domain_evidence.dns_incomplete')=1 AND json_extract(ownership_json,'$.domain_evidence.sni_ambiguous')=1 AND json_extract(ownership_json,'$.domain_evidence.dns_candidate_count')=2 AND json_extract(ownership_json,'$.owners[1].pid')=4321 AND json_extract(ownership_json,'$.kernel_state')='01'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            corrected, 3,
+            "opening, alert and close must share the completed evidence"
+        );
+        let late_kind: String = conn
+            .query_row(
+                "SELECT json_extract(alert_json,'$.kind') FROM events WHERE event='alert'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(late_kind, "domain_match");
+    }
+
+    #[test]
+    fn closed_ptr_reconciliation_requires_a_fresh_result_and_preserves_captured_names() {
+        let (opening, initial) = alert_test_connection();
+        let key = &opening.key;
+        let mut resolver =
+            PtrResolver::with_lookup(|_| panic!("closed sockets must not start PTR work"));
+        let mut stats = Stats::default();
+        let mut info = initial.clone();
+        assert!(!reconcile_closed_ptr(
+            key, &mut info, None, true, &mut stats
+        ));
+        assert!(!reconcile_closed_ptr(
+            key,
+            &mut info,
+            Some(&resolver),
+            true,
+            &mut stats
+        ));
+        resolver.cache.insert(
+            key.remote_ip,
+            DnsCacheEntry {
+                value: Some("reverse.test".to_string()),
+                stored_at: Instant::now(),
+            },
+        );
+        assert!(!reconcile_closed_ptr(
+            key,
+            &mut info,
+            Some(&resolver),
+            false,
+            &mut stats
+        ));
+        for kind in [SocketKind::Listener, SocketKind::BoundUdp] {
+            let mut non_connection = key.clone();
+            non_connection.socket_kind = kind;
+            assert!(!reconcile_closed_ptr(
+                &non_connection,
+                &mut info,
+                Some(&resolver),
+                true,
+                &mut stats
+            ));
+        }
+        for source in [
+            pcap_capture::DomainSource::Dns,
+            pcap_capture::DomainSource::Sni,
+            pcap_capture::DomainSource::Ptr,
+        ] {
+            let mut retained = initial.clone();
+            retained.domain = Some("observed.test".to_string());
+            retained.domain_source = Some(source.label().to_string());
+            retained.domain_evidence.hostname = retained.domain.clone();
+            retained.domain_evidence.source = Some(source);
+            let evidence = format_domain_evidence_json(&retained.domain_evidence);
+            assert!(!reconcile_closed_ptr(
+                key,
+                &mut retained,
+                Some(&resolver),
+                true,
+                &mut stats
+            ));
+            assert_eq!(retained.domain.as_deref(), Some("observed.test"));
+            assert_eq!(
+                format_domain_evidence_json(&retained.domain_evidence),
+                evidence
+            );
+        }
+        resolver.cache.get_mut(&key.remote_ip).unwrap().stored_at = Instant::now() - PTR_TTL;
+        assert!(!reconcile_closed_ptr(
+            key,
+            &mut info,
+            Some(&resolver),
+            true,
+            &mut stats
+        ));
+        resolver.cache.insert(
+            key.remote_ip,
+            DnsCacheEntry {
+                value: None,
+                stored_at: Instant::now(),
+            },
+        );
+        assert!(!reconcile_closed_ptr(
+            key,
+            &mut info,
+            Some(&resolver),
+            true,
+            &mut stats
+        ));
+        assert!(info.domain.is_none());
+        assert!(info.domain_source.is_none());
+        assert_eq!(info.ownership_json, initial.ownership_json);
+        assert!(stats.per_domain.is_empty());
+        assert!(stats.per_provider_domains.is_empty());
+        assert_eq!(resolver.health.requested, 0);
+        assert!(resolver.pending.is_empty());
+    }
+
+    #[test]
+    fn closed_ptr_reconciliation_cannot_claim_or_invalidate_reused_tuple_sni() {
+        let (mut opening, mut info) = alert_test_connection();
+        opening.key.inode = 101;
+        let mut replacement = opening.key.clone();
+        replacement.inode = 202;
+        let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+        cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+            flow: socket_flow(&replacement),
+            hostname: "replacement.test".to_string(),
+            captured_at: SystemTime::now(),
+            offline: false,
+        });
+        let bound = cache.lookup(socket_flow(&replacement), replacement.inode, UNIX_EPOCH);
+        assert_eq!(bound.hostname.as_deref(), Some("replacement.test"));
+        assert_eq!(bound.source, Some(pcap_capture::DomainSource::Sni));
+        let mut resolver = PtrResolver::with_lookup(|_| panic!("no new request expected"));
+        resolver.cache.insert(
+            opening.key.remote_ip,
+            DnsCacheEntry {
+                value: Some("reverse.test".to_string()),
+                stored_at: Instant::now(),
+            },
+        );
+        let mut stats = Stats::default();
+        stats.observed_open(info.provider, opening.key.socket_kind);
+        assert!(reconcile_closed_ptr(
+            &opening.key,
+            &mut info,
+            Some(&resolver),
+            true,
+            &mut stats
+        ));
+        assert_eq!(info.domain.as_deref(), Some("reverse.test"));
+        assert_eq!(info.domain_source.as_deref(), Some("ptr"));
+        assert_eq!(info.domain_evidence.scope, "reverse-ip");
+        assert!(info.domain_evidence.captured_at.is_none());
+        // This is the production close order. The old inode must not retire the
+        // replacement's binding after its own IP-scoped correction.
+        cache.retire_flow(
+            socket_flow(&opening.key),
+            opening.key.inode,
+            SystemTime::now(),
+        );
+        let retained = cache.lookup(socket_flow(&replacement), replacement.inode, UNIX_EPOCH);
+        assert_eq!(retained.hostname, bound.hostname);
+        assert_eq!(retained.source, bound.source);
+        assert_eq!(retained.captured_at, bound.captured_at);
+        assert_eq!(resolver.health.requested, 0);
+        assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+    }
+
+    #[test]
     fn updater_passes_literal_arguments_and_repo_environment_to_installer() {
         let destination = "/tmp/quoted '$PATH;\ninstaller";
         let update = UpdateCommand {
@@ -17774,6 +18206,8 @@ mod tests {
                 durable: Arc::clone(&opening.cmdline),
             },
             ownership_json: "{}".to_string(),
+            socket_owners: vec![opening.key.process],
+            socket_state: "01".to_string(),
             observation_id: opening.observation_id.clone().unwrap(),
             capture_floor: UNIX_EPOCH,
             domain_evidence: pcap_capture::DomainEvidence::default(),
@@ -18076,6 +18510,8 @@ mod tests {
                 durable: Arc::from("claude"),
             },
             ownership_json: String::new(),
+            socket_owners: vec![key.process],
+            socket_state: "01".to_string(),
             observation_id: "test-observation".to_string(),
             capture_floor: UNIX_EPOCH,
             domain_evidence: pcap_capture::DomainEvidence::default(),
@@ -21416,32 +21852,43 @@ mod tests {
     #[test]
     fn pcap_cache_with_max_entries_respects_cap() {
         let mut cache = pcap_capture::DomainCache::with_max_entries(120);
+        let now = SystemTime::now();
         for i in 0..150u32 {
             let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(i));
             cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
                 ip,
                 hostname: format!("host{i}.example.com"),
-                captured_at: SystemTime::now(),
+                captured_at: now - Duration::from_millis(u64::from(150 - i)),
                 ttl_seconds: 300,
                 offline: false,
             });
         }
-        assert!(
-            cache
-                .lookup(
-                    pcap_capture::FlowKey {
-                        local_ip: "127.0.0.1".parse().unwrap(),
-                        local_port: 12345,
-                        remote_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(149)),
-                        remote_port: 0
-                    },
-                    1,
-                    UNIX_EPOCH
-                )
-                .hostname
-                .is_some(),
+        let evidence = cache.lookup(
+            pcap_capture::FlowKey {
+                local_ip: "127.0.0.1".parse().unwrap(),
+                local_port: 12345,
+                remote_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(149)),
+                remote_port: 0,
+            },
+            1,
+            UNIX_EPOCH,
+        );
+        assert_eq!(
+            evidence.dns_candidates,
+            ["host149.example.com"],
             "newest entry survives pruning"
         );
+        assert_eq!(evidence.dns_candidate_count, 1);
+        assert!(evidence.dns_incomplete);
+        assert!(evidence.hostname.is_none() && evidence.source.is_none());
+        let retained: usize = (0..150u32)
+            .map(|i| {
+                cache
+                    .lookup_dns(std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(i)))
+                    .dns_candidate_count
+            })
+            .sum();
+        assert_eq!(retained, 120, "retention obeys the configured bound");
     }
 
     #[test]

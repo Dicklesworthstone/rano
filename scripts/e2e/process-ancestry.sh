@@ -758,7 +758,7 @@ PY
 
 e2e_section "Literal process names in terminal output and durable pretty logs"
 if [[ "$(uname -s)" == "Linux" ]]; then
-python3 - "${RANO}" <<'PY'
+python3 - "${RANO}" <<'PY' || e2e_fail "literal process display regression failed; inspect retained evidence"
 import ctypes,json,os,pathlib,re,socket,sqlite3,subprocess,sys,tempfile
 
 binary=str(pathlib.Path(sys.argv[1]).resolve())

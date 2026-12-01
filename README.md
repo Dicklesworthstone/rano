@@ -326,6 +326,12 @@ original connect row rather than inserting another connection. Exports and repor
 provenance with unchanged connect/close/provider counts; metadata-write failure is
 reported separately and makes the run unsuccessful.
 
+A completed PTR lookup is also applied when a previously observed socket closes
+before the next poll. Its opening row, close row and any late domain alert retain
+the same observation ID and explicitly use `ptr` / `reverse-ip` provenance. This
+does not start a new lookup or assign a newly captured TLS hostname to an absent
+socket whose tuple may have been reused.
+
 Pcap capture supports Ethernet and Linux cooked SLL/SLL2 frames, including up to
 two VLAN tags. This enables `--pcap-interface any` for host-wide Linux capture and
 offline replay of captures made with `tcpdump -i any`. Capture filters select
