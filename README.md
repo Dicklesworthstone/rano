@@ -1267,6 +1267,14 @@ directories under that path. This applies with `--no-sqlite`, in-memory SQLite,
 and capture fallback. Use a separate log destination so startup diagnostics or
 events cannot be appended to the capture input.
 
+Pretty events, alerts, reports and file logs render external field values
+literally: newlines, carriage returns and tabs appear as `\n`, `\r` and `\t`;
+other control characters, terminal escape characters and Unicode direction
+controls use `\u{...}`. Literal backslashes are doubled so these representations
+remain distinguishable. Rano's own color styling remains available. JSON and
+SQLite retain the original field values, subject to the selected command-line
+redaction mode.
+
 ### SQLite Batching Performance
 
 Graceful shutdown gives the SQLite writer one five-second retry budget for its

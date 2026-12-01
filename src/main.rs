@@ -575,14 +575,21 @@ fn print_presets_list(loader: &PresetLoader) {
     for preset in presets {
         let source_note = match preset.source {
             PresetSource::Builtin => String::new(),
-            PresetSource::User(ref path) => format!(" (user: {})", path.display()),
+            PresetSource::User(ref path) => {
+                format!(" (user: {})", display_text(&path.to_string_lossy()))
+            }
         };
         let desc = if preset.description.is_empty() {
             String::from("(no description)")
         } else {
             preset.description.clone()
         };
-        println!("  {:12} - {}{}", preset.name, desc, source_note);
+        println!(
+            "  {:12} - {}{}",
+            display_text(&preset.name),
+            display_text(&desc),
+            source_note
+        );
     }
 }
 
@@ -890,7 +897,10 @@ impl RetryTracker {
 /// Build the stderr lines shown when the startup banner is suppressed: plain
 /// "warning: ..." lines always, plus one structured JSON warning per note in --json mode.
 fn suppressed_banner_note_lines(notes: &[String], json_mode: bool) -> Vec<String> {
-    let mut lines: Vec<String> = notes.iter().map(|n| format!("warning: {}", n)).collect();
+    let mut lines: Vec<String> = notes
+        .iter()
+        .map(|n| format!("warning: {}", display_text(n)))
+        .collect();
     if json_mode {
         for note in notes {
             lines.push(format!(
@@ -1565,7 +1575,7 @@ impl LogWriter {
 
     fn record_failure(&self, error: &str) {
         if !self.failed.swap(true, Ordering::Relaxed) {
-            monitor_eprintln!("error: {}", error);
+            monitor_eprintln!("error: {}", display_text(error));
         }
     }
 
@@ -1596,7 +1606,7 @@ impl LogWriter {
                 "{{\"type\":\"warning\",\"message\":\"{}\"}}",
                 escape_json(message)
             ),
-            message,
+            &display_text(message),
         );
     }
 }
@@ -2023,7 +2033,7 @@ impl SqliteCounters {
             }
         }
         if first {
-            monitor_eprintln!("error: {}", message);
+            monitor_eprintln!("error: {}", display_text(&message));
             if let Some(writer) = log_writer {
                 writer.warning(&message);
             }
@@ -2694,7 +2704,7 @@ fn main() {
     let cli = match parse_cli() {
         Ok(cli) => cli,
         Err(err) => {
-            eprintln!("error: {}", err);
+            eprintln!("error: {}", display_text(&err));
             eprintln!("Run `rano --help` for usage.");
             std::process::exit(1);
         }
@@ -2704,21 +2714,21 @@ fn main() {
         match command {
             Command::Update(update) => {
                 if let Err(err) = self_update(update) {
-                    eprintln!("rano update failed: {}", err);
+                    eprintln!("rano update failed: {}", display_text(&err.to_string()));
                     std::process::exit(1);
                 }
                 return;
             }
             Command::Report(report_args) => {
                 if let Err(err) = run_report(report_args) {
-                    eprintln!("error: {}", err);
+                    eprintln!("error: {}", display_text(&err));
                     std::process::exit(1);
                 }
                 return;
             }
             Command::Export(export_args) => {
                 if let Err(err) = run_export(export_args) {
-                    eprintln!("error: {}", err);
+                    eprintln!("error: {}", display_text(&err));
                     std::process::exit(1);
                 }
                 return;
@@ -2729,14 +2739,14 @@ fn main() {
             }
             Command::Diff(diff_args) => {
                 if let Err(err) = run_diff(diff_args) {
-                    eprintln!("error: {}", err);
+                    eprintln!("error: {}", display_text(&err));
                     std::process::exit(1);
                 }
                 return;
             }
             Command::Status(status_args) => {
                 if let Err(err) = run_status(status_args) {
-                    eprintln!("error: {}", err);
+                    eprintln!("error: {}", display_text(&err));
                     std::process::exit(1);
                 }
                 return;
@@ -2820,7 +2830,7 @@ fn main() {
     let log_writer = match open_log_writer(&args, &domain_label, resolved_log_format) {
         Ok(writer) => writer,
         Err(err) => {
-            monitor_eprintln!("error: {}", err);
+            monitor_eprintln!("error: {}", display_text(&err));
             if args.json {
                 monitor_println!(
                     "{{\"type\":\"error\",\"message\":\"{}\"}}",
@@ -2831,7 +2841,7 @@ fn main() {
         }
     };
     for warning in &args.warnings {
-        monitor_eprintln!("{}", warning);
+        monitor_eprintln!("{}", display_text(warning));
         if let Some(writer) = &log_writer {
             writer.warning(warning);
         }
@@ -2846,7 +2856,7 @@ fn main() {
         match start_sqlite_writer(&args, run_ctx.clone(), log_writer.clone()) {
             Ok(writer) => Some(writer),
             Err(err) => {
-                monitor_eprintln!("error: {}", err);
+                monitor_eprintln!("error: {}", display_text(&err));
                 if let Some(writer) = &log_writer {
                     writer.warning(&err);
                 }
@@ -2921,7 +2931,7 @@ fn main() {
                         escape_json(&message)
                     );
                 } else {
-                    monitor_eprintln!("warning: {}", message);
+                    monitor_eprintln!("warning: {}", display_text(&message));
                 }
                 if let Some(writer) = &log_writer {
                     writer.warning(&message);
@@ -3032,7 +3042,7 @@ fn main() {
                     escape_json(&error)
                 );
             } else {
-                monitor_eprintln!("warning: {}", error);
+                monitor_eprintln!("warning: {}", display_text(&error));
             }
             if let Some(writer) = &log_writer {
                 writer.warning(&error);
@@ -3458,7 +3468,7 @@ fn main() {
                                 Proto::Tcp => "tcp",
                                 Proto::Udp => "udp",
                             },
-                            domain_str,
+                            display_text(domain_str),
                             key.remote_port,
                             warning.window_seconds,
                             warning.process.pid,
@@ -5430,6 +5440,40 @@ fn paint(text: &str, color: Option<AnsiColor>, bold: bool, dim: bool, enabled: b
     format!("\x1b[{}m{}\x1b[0m", codes.join(";"), text)
 }
 
+/// Render an external value as one literal display field. Escape before adding
+/// our own terminal styling, leaving the original value intact in SQLite/JSON.
+/// Bidi controls and Unicode line separators can also forge the visible record
+/// order even though Rust does not classify them as control characters.
+fn display_text(value: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_display_char(ch: char) -> bool {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\\' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+    }
+    if !value.chars().any(unsafe_display_char) {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    use std::fmt::Write as _;
+
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if unsafe_display_char(ch) => {
+                // Writing into a String cannot fail.
+                let _ = write!(escaped, "\\u{{{:x}}}", ch as u32);
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(escaped)
+}
+
 fn default_patterns() -> Vec<String> {
     vec![
         "claude".to_string(),
@@ -5556,27 +5600,33 @@ fn banner(
     let line = format!(
         "{} patterns=[{}] interval={}ms json={} domain={} udp={} listening={} once={} sqlite={} stats={}ms log_file={} log_dir={}",
         headline,
-        patterns,
+        display_text(&patterns),
         args.interval_ms,
         args.json,
         domain_label,
         args.include_udp,
         args.include_listening,
         args.once,
-        if args.no_sqlite {
+        display_text(if args.no_sqlite {
             "disabled"
         } else {
             &args.sqlite_path
-        },
+        }),
         args.stats_interval_ms,
-        args.log_file
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "-".to_string()),
-        args.log_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "-".to_string()),
+        display_text(
+            &args
+                .log_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ),
+        display_text(
+            &args
+                .log_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ),
     );
 
     if args.json {
@@ -5586,7 +5636,7 @@ fn banner(
     }
 
     for note in notes {
-        let warning = format!("warning: {}", note);
+        let warning = format!("warning: {}", display_text(note));
         if args.json {
             monitor_eprintln!("{}", warning);
         } else {
@@ -5602,7 +5652,7 @@ fn banner(
             );
         }
         if let Some(writer) = log_writer.as_ref() {
-            writer.warning(&warning);
+            writer.warning(&format!("warning: {}", note));
         }
     }
 }
@@ -5842,7 +5892,11 @@ fn format_pretty_alert(
 
     let kind_str = match kind {
         AlertKind::DomainMatch { domain, pattern } => {
-            format!("domain_match | {} matched {}", domain, pattern)
+            format!(
+                "domain_match | {} matched {}",
+                display_text(domain),
+                display_text(pattern)
+            )
         }
         AlertKind::MaxConnections { current, threshold } => {
             format!(
@@ -5881,7 +5935,7 @@ fn format_pretty_alert(
         format!(
             " | pid={} | {} | {} | {}:{} -> {}:{}",
             info.pid,
-            info.comm,
+            display_text(&info.comm),
             proto,
             key.local_ip,
             key.local_port,
@@ -5894,7 +5948,11 @@ fn format_pretty_alert(
 
     format!(
         "{} {} | {} | {}{}",
-        alert_prefix, ts, severity_str, kind_str, conn_str
+        alert_prefix,
+        display_text(ts),
+        severity_str,
+        kind_str,
+        conn_str
     )
 }
 
@@ -6354,7 +6412,7 @@ fn format_pretty_event(
     };
 
     let event_text = paint(
-        event_label,
+        &display_text(event_label),
         style.event_color(event),
         true,
         false,
@@ -6374,9 +6432,15 @@ fn format_pretty_event(
         false,
         style.color,
     );
-    let comm_text = paint(comm, Some(AnsiColor::BrightWhite), true, false, style.color);
+    let comm_text = paint(
+        &display_text(comm),
+        Some(AnsiColor::BrightWhite),
+        true,
+        false,
+        style.color,
+    );
     let proto_text = paint(
-        proto,
+        &display_text(proto),
         Some(AnsiColor::BrightMagenta),
         true,
         false,
@@ -6384,7 +6448,7 @@ fn format_pretty_event(
     );
     let domain_text = if domain == "unknown" {
         paint(
-            domain,
+            &display_text(domain),
             Some(AnsiColor::BrightBlack),
             false,
             true,
@@ -6392,7 +6456,7 @@ fn format_pretty_event(
         )
     } else {
         paint(
-            domain,
+            &display_text(domain),
             Some(AnsiColor::BrightWhite),
             false,
             false,
@@ -6400,9 +6464,15 @@ fn format_pretty_event(
         )
     };
     let ts_text = if style.color {
-        paint(ts, Some(AnsiColor::BrightBlack), false, true, style.color)
+        paint(
+            &display_text(ts),
+            Some(AnsiColor::BrightBlack),
+            false,
+            true,
+            style.color,
+        )
     } else {
-        ts.to_string()
+        display_text(ts).into_owned()
     };
 
     let duration_text = duration_ms
@@ -6413,7 +6483,7 @@ fn format_pretty_event(
             format!("{} | {}", pid_text, comm_text)
         } else {
             let display = truncate_ancestry_list(chain);
-            let joined = display.join(" \u{2192} ");
+            let joined = display_text(&display.join(" \u{2192} ")).into_owned();
             paint(
                 &joined,
                 Some(AnsiColor::BrightWhite),
@@ -6433,8 +6503,8 @@ fn format_pretty_event(
         provider_text,
         process_text,
         proto_text,
-        local,
-        remote,
+        display_text(local),
+        display_text(remote),
         domain_text,
         duration_text,
     )
@@ -6752,7 +6822,7 @@ fn print_summary(
             paint("  Top Domains", style.accent(), true, false, style.color)
         );
         for (name, count) in top_n_string(&stats.per_domain, stats_top) {
-            monitor_println!("    {} {}", count, name);
+            monitor_println!("    {} {}", count, display_text(&name));
         }
     }
 
@@ -6772,7 +6842,7 @@ fn print_summary(
             paint("  Top Processes", style.accent(), true, false, style.color)
         );
         for (comm, count) in top_n_string(&stats.per_comm, stats_top) {
-            monitor_println!("    {} {}", count, comm);
+            monitor_println!("    {} {}", count, display_text(&comm));
         }
     }
 }
@@ -10114,7 +10184,7 @@ fn run_config_show(json: bool, options: &[String]) -> i32 {
     let args = match load_monitor_args(options) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("error: {}", redact_config_text(&error));
+            eprintln!("error: {}", display_text(&redact_config_text(&error)));
             return 1;
         }
     };
@@ -10158,7 +10228,7 @@ fn run_config_paths() -> i32 {
     if let Some(kv_path) = default_config_path() {
         let exists = kv_path.exists();
         let marker = if exists { "[found]" } else { "[not found]" };
-        println!("  {} {}", kv_path.display(), marker);
+        println!("  {} {}", display_text(&kv_path.to_string_lossy()), marker);
     }
 
     println!();
@@ -10168,7 +10238,11 @@ fn run_config_paths() -> i32 {
     for toml_path in default_provider_config_paths() {
         let exists = toml_path.exists();
         let marker = if exists { "[found]" } else { "[not found]" };
-        println!("  {} {}", toml_path.display(), marker);
+        println!(
+            "  {} {}",
+            display_text(&toml_path.to_string_lossy()),
+            marker
+        );
     }
 
     println!();
@@ -10195,12 +10269,12 @@ fn run_config_check(options: &[String]) -> i32 {
                 );
             }
             for warning in &args.warnings {
-                println!("warning: {}", redact_config_text(warning));
+                println!("warning: {}", display_text(&redact_config_text(warning)));
             }
             0
         }
         Err(error) => {
-            eprintln!("error: {}", redact_config_text(&error));
+            eprintln!("error: {}", display_text(&redact_config_text(&error)));
             1
         }
     }
@@ -10984,7 +11058,10 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
 
     println!(
         "{}Session Diff{}\n  old: {}\n  new: {}\n",
-        bold, reset, result.old_run_id, result.new_run_id
+        bold,
+        reset,
+        display_text(&result.old_run_id),
+        display_text(&result.new_run_id)
     );
 
     // Provider changes
@@ -10998,7 +11075,13 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             let color = if diff > 0 { green } else { red };
             println!(
                 "  {}: {} → {} ({}{}{}{})",
-                provider, old, new, color, sign, diff, reset
+                display_text(provider),
+                old,
+                new,
+                color,
+                sign,
+                diff,
+                reset
             );
         }
         println!();
@@ -11013,7 +11096,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             result.new_domains.len()
         );
         for domain in &result.new_domains {
-            println!("  {}+{} {}", green, reset, domain);
+            println!("  {}+{} {}", green, reset, display_text(domain));
         }
         println!();
     }
@@ -11027,7 +11110,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             result.removed_domains.len()
         );
         for domain in &result.removed_domains {
-            println!("  {}-{} {}", red, reset, domain);
+            println!("  {}-{} {}", red, reset, display_text(domain));
         }
         println!();
     }
@@ -11041,7 +11124,13 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             let color = if diff > 0 { green } else { red };
             println!(
                 "  {}: {} → {} ({}{}{}{})",
-                domain, old, new, color, sign, diff, reset
+                display_text(domain),
+                old,
+                new,
+                color,
+                sign,
+                diff,
+                reset
             );
         }
         println!();
@@ -11056,7 +11145,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             result.new_processes.len()
         );
         for proc in &result.new_processes {
-            println!("  {}+{} {}", green, reset, proc);
+            println!("  {}+{} {}", green, reset, display_text(proc));
         }
         println!();
     }
@@ -11070,7 +11159,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             result.removed_processes.len()
         );
         for proc in &result.removed_processes {
-            println!("  {}-{} {}", red, reset, proc);
+            println!("  {}-{} {}", red, reset, display_text(proc));
         }
         println!();
     }
@@ -11413,7 +11502,10 @@ fn expand_status_template(template: &str, data: &StatusData) -> String {
     result = result.replace("{openai}", &data.openai.to_string());
     result = result.replace("{google}", &data.google.to_string());
     result = result.replace("{state}", data.state.unwrap_or("unavailable"));
-    result = result.replace("{session_name}", data.session_name.as_deref().unwrap_or(""));
+    result = result.replace(
+        "{session_name}",
+        &display_text(data.session_name.as_deref().unwrap_or("")),
+    );
 
     result
 }
@@ -12092,7 +12184,7 @@ fn output_report_pretty(
                 "Range"
             }
         );
-        println!("  {} .. {}", since, until);
+        println!("  {} .. {}", display_text(since), display_text(until));
     }
 
     // Session info
@@ -12108,23 +12200,23 @@ fn output_report_pretty(
                 "Session"
             }
         );
-        println!("  Run ID:   {}", session.run_id);
-        println!("  Started:  {}", session.start_ts);
+        println!("  Run ID:   {}", display_text(&session.run_id));
+        println!("  Started:  {}", display_text(&session.start_ts));
         if let Some(end) = &session.end_ts {
-            println!("  Ended:    {}", end);
+            println!("  Ended:    {}", display_text(end));
             // Calculate and display duration
             if let Some(duration) = format_session_duration(&session.start_ts, end) {
                 println!("  Duration: {}", duration);
             }
         }
         if let Some(host) = &session.host {
-            println!("  Host:     {}", host);
+            println!("  Host:     {}", display_text(host));
         }
         if let Some(user) = &session.user {
-            println!("  User:     {}", user);
+            println!("  User:     {}", display_text(user));
         }
         if let Some(patterns) = &session.patterns {
-            println!("  Patterns: {}", patterns);
+            println!("  Patterns: {}", display_text(patterns));
         }
         match session.sqlite {
             Some(s) => println!(
@@ -12198,7 +12290,7 @@ fn output_report_pretty(
         );
         let provider_width = providers
             .iter()
-            .map(|p| p.provider.len())
+            .map(|p| display_text(&p.provider).len())
             .max()
             .unwrap_or(8)
             .max("Provider".len());
@@ -12259,7 +12351,7 @@ fn output_report_pretty(
         );
         for p in &providers {
             let label = provider_label(&p.provider, color);
-            let label = pad_right(&label, provider_width, p.provider.len());
+            let label = pad_right(&label, provider_width, display_text(&p.provider).len());
             println!(
                 "  {}  {:>events_width$}  {:>connects_width$}  {:>closes_width$}  {:>domains_width$}  {:>ips_width$}",
                 label,
@@ -12284,7 +12376,7 @@ fn output_report_pretty(
             let counts: Vec<_> = hour
                 .providers
                 .iter()
-                .map(|(provider, count)| format!("{provider}:{count}"))
+                .map(|(provider, count)| format!("{}:{count}", display_text(provider)))
                 .collect();
             println!("  {}  {}", hour.hour, counts.join(", "));
         }
@@ -12306,7 +12398,11 @@ fn output_report_pretty(
                 }
             );
             for root in roots {
-                println!("  {}: {} connections", root.root, root.connects);
+                println!(
+                    "  {}: {} connections",
+                    display_text(&root.root),
+                    root.connects
+                );
             }
         }
     }
@@ -12324,7 +12420,7 @@ fn output_report_pretty(
         );
         let provider_width = domains
             .iter()
-            .map(|d| d.provider.len())
+            .map(|d| display_text(&d.provider).len())
             .max()
             .unwrap_or(8)
             .max("Provider".len());
@@ -12354,11 +12450,15 @@ fn output_report_pretty(
         );
         for (i, d) in domains.iter().enumerate() {
             let domain = match d.source.as_deref() {
-                Some(source) => format!("{} [{}]", truncate_ascii(&d.domain, domain_width), source),
+                Some(source) => format!(
+                    "{} [{}]",
+                    truncate_ascii(&d.domain, domain_width),
+                    display_text(source)
+                ),
                 None => truncate_ascii(&d.domain, domain_width),
             };
             let provider = provider_label(&d.provider, color);
-            let provider = pad_right(&provider, provider_width, d.provider.len());
+            let provider = pad_right(&provider, provider_width, display_text(&d.provider).len());
             println!(
                 "  {:>2}  {:<domain_width$}  {:>events_width$}  {}",
                 i + 1,
@@ -12430,13 +12530,13 @@ fn output_report_pretty(
 
 fn provider_label(provider: &str, color: bool) -> String {
     if !color {
-        return provider.to_string();
+        return display_text(provider).into_owned();
     }
     match provider {
         "anthropic" => format!("\x1b[35m{}\x1b[0m", provider),
         "openai" => format!("\x1b[92m{}\x1b[0m", provider),
         "google" => format!("\x1b[94m{}\x1b[0m", provider),
-        _ => format!("\x1b[90m{}\x1b[0m", provider),
+        _ => format!("\x1b[90m{}\x1b[0m", display_text(provider)),
     }
 }
 
@@ -12451,6 +12551,8 @@ fn pad_right(value: &str, width: usize, visible_len: usize) -> String {
 }
 
 fn truncate_ascii(value: &str, max: usize) -> String {
+    // Escape first so truncation cannot leave active terminal controls in a label.
+    let value = display_text(value);
     if value.len() <= max {
         return value.to_string();
     }
@@ -20459,6 +20561,138 @@ mod tests {
         // Should still have the right block count when stripped
         let stripped = strip_ansi(&bar);
         assert_eq!(stripped, "█████");
+    }
+
+    #[test]
+    fn display_fields_escape_controls_and_preserve_printable_unicode() {
+        assert!(matches!(
+            display_text("café 雪 → 🦀"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(display_text("café 雪 → 🦀"), "café 雪 → 🦀");
+        assert_eq!(
+            display_text("name\n\r\t\\n\x1b]52;c;FAKE\x07\u{85}\u{2028}\u{2029}\u{202e}\u{2066}"),
+            "name\\n\\r\\t\\\\n\\u{1b}]52;c;FAKE\\u{7}\\u{85}\\u{2028}\\u{2029}\\u{202e}\\u{2066}"
+        );
+        for ch in (0u8..=159).map(char::from).filter(|ch| ch.is_control()) {
+            let input = format!("before{ch}after");
+            let escaped = display_text(&input);
+            assert!(!escaped.contains(ch), "unescaped control {ch:?}");
+            assert!(escaped.starts_with("before") && escaped.ends_with("after"));
+        }
+        assert_ne!(display_text("line\nnext"), display_text("line\\nnext"));
+        assert!(display_text("").is_empty());
+    }
+
+    #[test]
+    fn pretty_events_and_alerts_keep_hostile_fields_in_one_literal_record() {
+        let hostile = "fake\r\n[ALERT]\t\x1b]52;c;FAKE\x07\u{2028}\u{202e}雪";
+        let escaped = "fake\\r\\n[ALERT]\\t\\u{1b}]52;c;FAKE\\u{7}\\u{2028}\\u{202e}雪";
+        let ancestry = vec!["parent".to_string(), hostile.to_string()];
+        for chain in [None, Some(ancestry.as_slice())] {
+            let render = |color| {
+                format_pretty_event(
+                    "2026-01-20T12:00:00Z",
+                    "connect",
+                    7,
+                    hostile,
+                    "tcp",
+                    "127.0.0.1:1234",
+                    "127.0.0.1:443",
+                    hostile,
+                    Provider::Anthropic,
+                    chain,
+                    None,
+                    Some(OutputStyle {
+                        color,
+                        theme: Theme::Vivid,
+                    }),
+                )
+            };
+            let plain = render(false);
+            assert!(!plain.chars().any(char::is_control));
+            assert!(!plain.contains('\u{2028}') && !plain.contains('\u{202e}'));
+            assert!(plain.contains(escaped));
+            assert!(plain.contains("127.0.0.1:1234 <-> 127.0.0.1:443"));
+            let colored = render(true);
+            assert!(colored.contains("\x1b["), "intentional styling disappeared");
+            assert_eq!(strip_ansi(&colored), plain);
+        }
+
+        let (mut opening, mut info) = alert_test_connection();
+        opening.comm = hostile.to_string();
+        info.comm = hostile.to_string();
+        let kind = AlertKind::DomainMatch {
+            domain: hostile.to_string(),
+            pattern: hostile.to_string(),
+        };
+        let plain = format_pretty_alert(
+            "now",
+            &kind,
+            AlertSeverity::Critical,
+            Some(&opening.key),
+            Some(&info),
+            OutputStyle {
+                color: false,
+                theme: Theme::Mono,
+            },
+        );
+        assert!(!plain.chars().any(char::is_control));
+        assert!(plain.contains(escaped));
+        let json = format_json_alert(
+            "now",
+            &kind,
+            AlertSeverity::Critical,
+            Some(&opening.key),
+            Some(&info),
+        );
+        assert!(json.contains(&format!("\"comm\":\"{}\"", escape_json(hostile))));
+        let mut database = setup_test_db();
+        write_sqlite_batch(&mut database, &[opening]).unwrap();
+        let stored: String = database
+            .query_row("SELECT comm FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            stored, hostile,
+            "display escaping must not rewrite durable evidence"
+        );
+    }
+
+    #[test]
+    fn display_labels_status_values_and_pretty_warnings_are_literal() {
+        let hostile = "name\n\t\x1b]0;FAKE\x07\u{2029}";
+        let escaped = "name\\n\\t\\u{1b}]0;FAKE\\u{7}\\u{2029}";
+        let data = StatusData {
+            session_name: Some(hostile.to_string()),
+            total: 2,
+            ..StatusData::default()
+        };
+        assert_eq!(
+            expand_status_template("\x1b[32m{session_name}\x1b[0m/{total}", &data),
+            format!("\x1b[32m{escaped}\x1b[0m/2"),
+            "escape session data while preserving the operator's template"
+        );
+        assert_eq!(provider_label(hostile, false), escaped);
+        assert_eq!(strip_ansi(&provider_label(hostile, true)), escaped);
+        assert_eq!(truncate_ascii(hostile, 1000), escaped);
+        assert!(!truncate_ascii(hostile, 12).chars().any(char::is_control));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let writer = LogWriter {
+            file: Mutex::new(file.reopen().unwrap()),
+            format: LogFormat::Pretty,
+            failed: AtomicBool::new(false),
+        };
+        writer.warning(hostile);
+        writer.flush();
+        assert!(!writer.failed.load(Ordering::Relaxed));
+        assert_eq!(
+            fs::read_to_string(file.path()).unwrap(),
+            format!("{escaped}\n")
+        );
+        let notes = suppressed_banner_note_lines(&[hostile.to_string()], true);
+        assert_eq!(notes[0], format!("warning: {escaped}"));
+        assert!(notes[1].contains(&format!("\"message\":\"{}\"", escape_json(hostile))));
     }
 
     #[test]

@@ -756,6 +756,126 @@ finally:
 print('  Exclusion-chain evidence retained at '+str(exclusion_root),flush=True)
 PY
 
+e2e_section "Literal process names in terminal output and durable pretty logs"
+if [[ "$(uname -s)" == "Linux" ]]; then
+python3 - "${RANO}" <<'PY'
+import ctypes,json,os,pathlib,re,socket,sqlite3,subprocess,sys,tempfile
+
+binary=str(pathlib.Path(sys.argv[1]).resolve())
+root=pathlib.Path(tempfile.mkdtemp(prefix='rano-display-controls-'))
+name=b'x\n\r\t\x1b]52;FAKE\x07'
+hostile=name.decode()
+escaped=r'x\n\r\t\u{1b}]52;FAKE\u{7}'
+libc=ctypes.CDLL(None,use_errno=True)
+libc.prctl.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong]
+libc.prctl.restype=ctypes.c_int
+buffer=ctypes.create_string_buffer(name)
+assert libc.prctl(15,ctypes.byref(buffer),0,0,0)==0, 'cannot set controlled process name'
+assert pathlib.Path('/proc/self/comm').read_bytes()[:-1]==name, 'kernel comm differs from fixture'
+
+def plain(text):
+    # Only rano's deliberate SGR styling is permitted in a colored display.
+    return re.sub(r'\x1b\[[0-9;]*m','',text)
+
+def safe_display(text,label,colored=False):
+    if colored:text=plain(text)
+    forbidden=[ch for ch in text if (ord(ch)<32 and ch!='\n') or 127<=ord(ch)<=159
+        or ord(ch) in (0x61c,0x200e,0x200f,0x2028,0x2029,0x202a,0x202b,0x202c,0x202d,0x202e,
+            0x2066,0x2067,0x2068,0x2069)]
+    assert not forbidden, f'{label}: active display controls escaped the field boundary: {[hex(ord(ch)) for ch in forbidden]}'
+    assert hostile not in text, f'{label}: process name forged a multiline record'
+    return text
+
+def run(executable,args,label):
+    result=subprocess.run([executable,*args],capture_output=True,timeout=25)
+    (root/(label+'.stdout')).write_bytes(result.stdout)
+    (root/(label+'.stderr')).write_bytes(result.stderr)
+    assert result.returncode==0, f'{label}: observer failed ({result.returncode}); see retained stderr'
+    # Decode bytes explicitly: text-mode subprocess IO would normalize CR and hide defects.
+    return result.stdout.decode(),result.stderr.decode()
+
+with socket.socket() as listener,socket.socket() as client:
+    listener.bind(('127.0.0.1',0));listener.listen(1)
+    client.connect(listener.getsockname())
+    accepted,_=listener.accept()
+    with accepted:
+        inodes={os.readlink(f'/proc/self/fd/{fd}')[8:-1] for fd in (client.fileno(),accepted.fileno())}
+        assert len(inodes)==2, 'fixture requires two distinct held endpoints'
+        def monitor(executable,label,json_mode=False,colored=False,ancestry=False,baseline=False):
+            database=root/(label+'.sqlite');log=root/(label+'.log')
+            options=['--no-config','--pid',str(os.getpid()),'--no-descendants','--once',
+                '--no-dns','--no-udp','--no-banner','--stats-interval-ms','0',
+                '--sqlite',str(database),'--log-file',str(log),
+                '--log-format','json' if json_mode else 'pretty','--color','always' if colored else 'never',
+                '--alert-unknown-domain']
+            if json_mode:options+=['--json']
+            if ancestry:options+=['--show-ancestry']
+            stdout,stderr=run(executable,options,label)
+            logged=log.read_bytes().decode()
+            with sqlite3.connect(database) as connection:
+                rows=list(connection.execute("SELECT comm,ownership_json FROM events WHERE event='connect'"))
+                session=connection.execute('SELECT run_id,connects FROM sessions').fetchone()
+            assert len(rows)==2 and session[1]==2, f'{label}: missing actual socket observations'
+            assert all(comm==hostile for comm,_ in rows), f'{label}: display rendering modified stored names'
+            assert {json.loads(ownership)['inode'] for _,ownership in rows}==inodes, f'{label}: wrong sockets'
+            if baseline:
+                assert hostile in stdout and hostile in stderr, 'baseline did not reproduce process-name injection'
+                assert '\r' in logged and '\t' in logged, 'baseline pretty-file injection was not reproduced'
+                print('  PASS negative control: baseline injected process controls into live events, alerts and pretty files',flush=True)
+            elif json_mode:
+                events=[row for row in map(json.loads,stdout.splitlines()) if 'event' in row]
+                logged_events=[row for row in map(json.loads,logged.splitlines()) if 'event' in row]
+                assert len(events)==2 and logged_events==events, 'structured sink event mismatch'
+                assert all(row['comm']==hostile for row in events), 'JSON did not preserve exact process names'
+                alerts=[row for row in map(json.loads,stdout.splitlines()) if row.get('type')=='alert']
+                assert alerts and all(row['comm']==hostile for row in alerts), 'JSON alert lost original name'
+            else:
+                for text,sink in ((stdout,'stdout'),(stderr,'stderr'),(logged,'file')):
+                    rendered=safe_display(text,label+'/'+sink,colored and sink!='file')
+                    assert escaped in rendered, f'{label}/{sink}: process name not rendered as literal evidence'
+                assert plain(stdout).count('| + connect |')==2, f'{label}: pretty event boundary/count changed'
+                if colored:assert '\x1b[' in stdout, 'requested colors were removed'
+                else:assert '\x1b' not in stdout, 'unrequested terminal sequence'
+            return database,session[0]
+
+        baseline=os.environ.get('RANO_DISPLAY_BASELINE')
+        if baseline:monitor(str(pathlib.Path(baseline).resolve()),'baseline',baseline=True)
+        database,run_id=monitor(binary,'plain')
+        monitor(binary,'colored-ancestry',colored=True,ancestry=True)
+        monitor(binary,'structured',json_mode=True,ancestry=True)
+
+# Seed hostile historical fields in a separate copy, preserving the real socket evidence above.
+history=root/'history.sqlite'
+metadata='meta\r\n\t\x1b]0;FAKE\x07\u2028\u202e雪'
+shown=r'meta\r\n\t\u{1b}]0;FAKE\u{7}\u{2028}\u{202e}'+'雪'
+with sqlite3.connect(database) as source,sqlite3.connect(history) as destination:
+    source.backup(destination)
+    destination.execute('UPDATE sessions SET host=?,user=?,patterns=?,session_name=? WHERE run_id=?',
+        (metadata,metadata,metadata,metadata,run_id))
+    destination.execute('UPDATE events SET provider=?,domain=?,domain_source=?,ancestry_path=? WHERE run_id=?',
+        (metadata,metadata+'.test',metadata,metadata+':1',run_id))
+    destination.execute("INSERT INTO sessions(run_id,start_ts,end_ts) VALUES('display-empty','2025-01-01T00:00:00Z','2025-01-01T00:00:00Z')")
+
+report,_=run(binary,['report','--sqlite',str(history),'--run-id',run_id,'--no-color'],'history-report')
+assert shown in safe_display(report,'report'), 'report lost escaped metadata'
+report_json,_=run(binary,['report','--sqlite',str(history),'--run-id',run_id,'--json'],'history-report-json')
+assert json.loads(report_json)['session']['host']==metadata, 'JSON report changed stored metadata'
+diff,_=run(binary,['diff','--sqlite',str(history),'--old','display-empty','--new',run_id,'--no-color'],'history-diff')
+assert shown in safe_display(diff,'diff') and escaped in diff, 'diff did not escape historical names'
+status,_=run(binary,['status','--sqlite',str(history),'--format','prefix:{session_name}:suffix'],'history-status')
+assert status=='prefix:'+shown+':suffix\n', 'status substituted active controls or changed its template'
+export,_=run(binary,['export','--sqlite',str(history),'--run-id',run_id,'--format','jsonl',
+    '--fields','comm,domain,provider'],'history-export')
+exported=[json.loads(line) for line in export.split('\n') if line]
+assert len(exported)==2 and all(row['comm']==hostile and row['domain']==metadata+'.test'
+    and row['provider']==metadata for row in exported), 'export changed durable evidence'
+print('  PASS real process display: plain/colored events, ancestry, alerts, pretty files, stats, report, diff and status are literal; SQLite/JSON/export preserve originals',flush=True)
+print('  Display-control evidence retained at '+str(root),flush=True)
+PY
+else
+    e2e_info "Linux PR_SET_NAME control-character probe skipped on this platform"
+fi
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E process ancestry tests passed"
