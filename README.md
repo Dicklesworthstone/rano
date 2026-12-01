@@ -493,6 +493,23 @@ rano report --latest --color always
 
 All report sections use one database read snapshot. JSON schema `meta.version = "2.0"` labels filtered metrics separately from full-session metadata. Durations include only nonnegative integer `duration_ms` values on close rows; absent samples produce `null`, while a measured zero remains zero. Domain/IP counts exclude unknown domains and absent peer addresses. Count ties sort by name, and an IP with several known domains uses the alphabetically first as its display representative.
 
+Completed sessions also retain `session.observation`: total `polls`,
+`incomplete_polls`, `observation_errors`, a `failed` flag, and optional `pcap` and
+`ptr` health objects matching the final monitor summary. An unreadable or missing
+requested process can leave valid connection rows and healthy SQLite persistence
+while observation quality is degraded. A later complete poll does not erase that
+earlier gap. Incomplete polls, capture loss or runtime capture failure, and PTR
+worker failure make the monitor exit unsuccessfully; ordinary unresolved PTR
+lookups remain explicit health counters. A capture startup fallback is still
+reported by the startup warning and the session's effective domain mode.
+
+Observation accounting, the session end marker and SQLite accounting commit
+together after final hostname reconciliation. Legacy and unfinished sessions
+report `observation: null` (final accounting unavailable). Reports remain read-only
+and reject corrupt health metadata. Observation quality describes recorded
+monitoring failures, separately from final stdout/file delivery and the limits
+of polling; it does not certify that every network connection was observed.
+
 Connection counts, durations, peaks, endpoint rankings and ancestry connection counts exclude listener and bound-UDP lifetimes, including their `close` rows. Those observations and synthesized alerts remain in total events, provider event totals and hourly activity. Domain comparisons in `diff` likewise use known endpoint hostnames, so local socket or alert activity cannot manufacture a hostname change. Existing `provider_counts` and `session_summary` SQLite views adopt the corrected connection counts when monitoring next opens the database; stored observations are preserved.
 
 `summary.peak_active` reconstructs the stored connect/close ledger in UTC timestamp and event-ID order, carrying earlier history into a selected window. Aggregate reports take the maximum per session; they never add separate observers together. This event-order peak can differ from the monitor's reconciled poll-boundary peak and cannot recover connections missed by polling. Missing opening history, invalid timestamps, absent run identity or event ordering, and windows with no endpoint events produce a typed `peak_unavailable_reason`. Unfiltered reports count malformed-time rows in `unbucketed_events`; time-filtered queries refuse timestamps they cannot order. The filtered connect-close balance is historical arithmetic and can be negative when a window contains only closes.

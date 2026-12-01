@@ -38,6 +38,7 @@
     "connects": 3,
     "end_ts": "2026-01-18T11:10:00Z",
     "host": "test-host",
+    "observation": null,
     "patterns": "codex, claude",
     "run_id": "run-2",
     "sqlite": null,

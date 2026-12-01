@@ -11,6 +11,7 @@ Session
   User:     tester
   Patterns: codex, claude
   SQLite persistence: final accounting unavailable
+  Observation quality: final accounting unavailable
 
 Summary
   Events:  5 total (3 connects, 2 closes)

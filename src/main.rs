@@ -1511,6 +1511,8 @@ struct Stats {
     sqlite_outcome: SqliteOutcome,
     log_failed: bool,
     stdout_failed: bool,
+    polls: u64,
+    incomplete_polls: u64,
     observation_errors: u64,
     capture_health: Option<pcap_capture::CaptureHealth>,
     ptr_health: Option<PtrHealth>,
@@ -2252,6 +2254,7 @@ enum SqliteMsg {
         run_id: String,
         connects: u64,
         closes: u64,
+        observation: ObservationOutcome,
     },
 }
 
@@ -2286,6 +2289,55 @@ struct SqliteOutcome {
     metadata_lost: u64,
     failed: bool,
     error: Option<String>,
+}
+
+/// Final observation quality, independent of whether SQLite retained every
+/// accepted row. Capture/PTR objects use the same payloads as the live summary.
+#[derive(Clone, Debug, Default)]
+struct ObservationOutcome {
+    polls: u64,
+    incomplete_polls: u64,
+    observation_errors: u64,
+    failed: bool,
+    pcap: Option<String>,
+    ptr: Option<String>,
+}
+
+impl ObservationOutcome {
+    fn from_stats(stats: &Stats) -> Self {
+        Self {
+            polls: stats.polls,
+            incomplete_polls: stats.incomplete_polls,
+            observation_errors: stats.observation_errors,
+            failed: stats.incomplete_polls > 0
+                || stats.observation_errors > 0
+                || stats
+                    .capture_health
+                    .as_ref()
+                    .is_some_and(pcap_capture::CaptureHealth::unhealthy)
+                || stats
+                    .ptr_health
+                    .as_ref()
+                    .is_some_and(|health| health.failed),
+            pcap: stats
+                .capture_health
+                .as_ref()
+                .map(format_capture_health_json),
+            ptr: stats.ptr_health.as_ref().map(format_ptr_health_json),
+        }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            "{{\"polls\":{},\"incomplete_polls\":{},\"observation_errors\":{},\"failed\":{},\"pcap\":{},\"ptr\":{}}}",
+            self.polls,
+            self.incomplete_polls,
+            self.observation_errors,
+            self.failed,
+            self.pcap.as_deref().unwrap_or("null"),
+            self.ptr.as_deref().unwrap_or("null")
+        )
+    }
 }
 
 #[derive(Default)]
@@ -2459,7 +2511,13 @@ impl SqliteWriter {
         }
     }
 
-    fn shutdown(mut self, run_id: String, connects: u64, closes: u64) -> SqliteOutcome {
+    fn shutdown(
+        mut self,
+        run_id: String,
+        connects: u64,
+        closes: u64,
+        observation: ObservationOutcome,
+    ) -> SqliteOutcome {
         // One grace period covers the entire accepted backlog, including
         // metadata writes. This bounds SQLite contention/retry waits, not an
         // uninterruptible kernel filesystem operation.
@@ -2470,6 +2528,7 @@ impl SqliteWriter {
                 run_id,
                 connects,
                 closes,
+                observation,
             })
             .is_err()
         {
@@ -3364,6 +3423,8 @@ fn main() {
             }
         };
         let poll_valid = observation_errors.is_empty();
+        stats.polls += 1;
+        stats.incomplete_polls += u64::from(!poll_valid);
         stats.observation_errors += observation_errors.len() as u64;
         for error in new_observation_errors(&mut reported_observation_errors, observation_errors) {
             if args.json {
@@ -3949,9 +4010,15 @@ fn main() {
         log_writer.as_ref(),
         sqlite_writer.as_ref(),
     );
+    let observation = ObservationOutcome::from_stats(&stats);
+    let observation_failed = observation.failed;
     if let Some(writer) = sqlite_writer {
-        stats.sqlite_outcome =
-            writer.shutdown(run_ctx.run_id.clone(), stats.connects, stats.closes);
+        stats.sqlite_outcome = writer.shutdown(
+            run_ctx.run_id.clone(),
+            stats.connects,
+            stats.closes,
+            observation,
+        );
         stats.sqlite_dropped = stats.sqlite_outcome.queue_lost + stats.sqlite_outcome.write_lost;
     } else if stats.sqlite_enabled {
         stats.sqlite_outcome.write_lost = stats.sqlite_outcome.observed;
@@ -3968,14 +4035,7 @@ fn main() {
         alert_state.alert_count,
         alert_state.suppressed_count,
     );
-    if stats.sqlite_outcome.failed
-        || stats.log_failed
-        || stats.stdout_failed
-        || stats.observation_errors > 0
-        || stats
-            .capture_health
-            .as_ref()
-            .is_some_and(pcap_capture::CaptureHealth::unhealthy)
+    if stats.sqlite_outcome.failed || stats.log_failed || stats.stdout_failed || observation_failed
     {
         std::process::exit(1);
     }
@@ -6887,7 +6947,7 @@ fn summary(
         writer.write_record(
             &format_json_summary(stats, domain_mode, alert_count, suppressed_count),
             &format!(
-                "summary connects={} closes={} active={} peak_active={} sqlite_dropped={} alerts={} suppressed={} sqlite_observed={} sqlite_persisted={} sqlite_queue_lost={} sqlite_write_lost={} sqlite_metadata_lost={} sqlite_failed={} log_failed={} stdout_failed={} listens={} binds={} observation_errors={} socket_active={} socket_closes={} capture_health={} ptr_health={}",
+                "summary connects={} closes={} active={} peak_active={} sqlite_dropped={} alerts={} suppressed={} sqlite_observed={} sqlite_persisted={} sqlite_queue_lost={} sqlite_write_lost={} sqlite_metadata_lost={} sqlite_failed={} log_failed={} stdout_failed={} listens={} binds={} polls={} incomplete_polls={} observation_errors={} observation_failed={} socket_active={} socket_closes={} capture_health={} ptr_health={}",
                 stats.connects,
                 stats.closes,
                 stats.active,
@@ -6898,7 +6958,9 @@ fn summary(
                 stats.sqlite_outcome.observed, stats.sqlite_outcome.persisted,
                 stats.sqlite_outcome.queue_lost, stats.sqlite_outcome.write_lost,
                 stats.sqlite_outcome.metadata_lost,
-                stats.sqlite_outcome.failed, stats.log_failed, stats.stdout_failed, stats.listens, stats.binds, stats.observation_errors, stats.socket_active, stats.socket_closes,
+                stats.sqlite_outcome.failed, stats.log_failed, stats.stdout_failed, stats.listens, stats.binds,
+                stats.polls, stats.incomplete_polls, stats.observation_errors,
+                ObservationOutcome::from_stats(stats).failed, stats.socket_active, stats.socket_closes,
                 stats.capture_health.as_ref().map(format_capture_health_json).unwrap_or_else(|| "null".to_string()),
                 stats.ptr_health.as_ref().map(format_ptr_health_json).unwrap_or_else(|| "null".to_string())
             ),
@@ -7054,10 +7116,13 @@ fn print_summary(
         monitor_println!("  ptr {}", format_ptr_health_json(health));
     }
     monitor_println!(
-        "  listens={} binds={} observation_errors={}",
+        "  listens={} binds={} polls={} incomplete_polls={} observation_errors={} observation_failed={}",
         stats.listens,
         stats.binds,
-        stats.observation_errors
+        stats.polls,
+        stats.incomplete_polls,
+        stats.observation_errors,
+        ObservationOutcome::from_stats(stats).failed
     );
 
     if alert_count > 0 || suppressed_count > 0 {
@@ -7219,12 +7284,23 @@ fn format_json_summary(
     push_json_num(&mut out, "binds", stats.binds as i64, false);
     push_json_num(&mut out, "socket_active", stats.socket_active as i64, false);
     push_json_num(&mut out, "socket_closes", stats.socket_closes as i64, false);
+    push_json_num(&mut out, "polls", stats.polls as i64, false);
+    push_json_num(
+        &mut out,
+        "incomplete_polls",
+        stats.incomplete_polls as i64,
+        false,
+    );
     push_json_num(
         &mut out,
         "observation_errors",
         stats.observation_errors as i64,
         false,
     );
+    out.push_str(&format!(
+        ",\"observation_failed\":{}",
+        ObservationOutcome::from_stats(stats).failed
+    ));
     push_json_num(&mut out, "closes", stats.closes as i64, false);
     push_json_num(&mut out, "active", stats.active as i64, false);
     push_json_num(&mut out, "peak_active", stats.peak_active as i64, false);
@@ -7819,7 +7895,7 @@ fn sqlite_writer_loop(
     let mut batch: Vec<SqliteEvent> = Vec::with_capacity(batch_size);
     let mut last_flush = SystemTime::now();
     let flush_interval = Duration::from_millis(flush_ms);
-    let mut shutdown: Option<(String, u64, u64)> = None;
+    let mut shutdown: Option<(String, u64, u64, ObservationOutcome)> = None;
 
     loop {
         match receiver.recv_timeout(flush_interval) {
@@ -7842,8 +7918,9 @@ fn sqlite_writer_loop(
                 run_id,
                 connects,
                 closes,
+                observation,
             }) => {
-                shutdown = Some((run_id, connects, closes));
+                shutdown = Some((run_id, connects, closes, observation));
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -7880,15 +7957,16 @@ fn sqlite_writer_loop(
                 run_id,
                 connects,
                 closes,
+                observation,
             } => {
-                shutdown = Some((run_id, connects, closes));
+                shutdown = Some((run_id, connects, closes, observation));
             }
         }
     }
 
     flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
 
-    if let Some((run_id, connects, closes)) = shutdown {
+    if let Some((run_id, connects, closes, observation)) = shutdown {
         // Even after the retry budget expires, attempt finalization without
         // another busy wait. A released lock can still permit an honest end
         // marker; an unavailable sink remains an explicit terminal failure.
@@ -7900,9 +7978,14 @@ fn sqlite_writer_loop(
                 );
             }
         }
-        if let Err(err) =
-            finalize_session(&mut conn, &run_id, connects, closes, &counters.outcome())
-        {
+        if let Err(err) = finalize_session(
+            &mut conn,
+            &run_id,
+            connects,
+            closes,
+            &counters.outcome(),
+            &observation,
+        ) {
             counters.failure(
                 format!("sqlite finalize failed: {}", err),
                 log_writer.as_ref(),
@@ -13086,6 +13169,11 @@ fn format_report_json(
             None => "null".to_string(),
         };
         out.push_str(&format!("    \"sqlite\": {accounting},\n"));
+        let observation = session
+            .observation
+            .as_ref()
+            .map_or_else(|| "null".to_string(), ObservationOutcome::json);
+        out.push_str(&format!("    \"observation\": {observation},\n"));
         out.push_str(&format!(
             "    \"closes\": {}\n",
             session
@@ -13316,6 +13404,28 @@ fn output_report_pretty(
                 s.metadata_lost
             ),
             None => println!("  SQLite persistence: final accounting unavailable"),
+        }
+        match session.observation {
+            Some(observation) => {
+                println!(
+                    "  Observation quality: {} (polls={}, incomplete_polls={}, errors={})",
+                    if observation.failed {
+                        "degraded"
+                    } else {
+                        "no recorded failures"
+                    },
+                    observation.polls,
+                    observation.incomplete_polls,
+                    observation.observation_errors
+                );
+                if let Some(health) = &observation.pcap {
+                    println!("  Capture health: {}", display_text(health));
+                }
+                if let Some(health) = &observation.ptr {
+                    println!("  PTR health: {}", display_text(health));
+                }
+            }
+            None => println!("  Observation quality: final accounting unavailable"),
         }
     }
 
@@ -13704,6 +13814,7 @@ struct SessionInfo {
     connects: Option<u64>,
     closes: Option<u64>,
     sqlite: Option<SqliteOutcome>,
+    observation: Option<ObservationOutcome>,
 }
 
 struct SummaryStats {
@@ -13950,6 +14061,182 @@ fn decode_sqlite_count(column: usize, stored: i64) -> rusqlite::Result<u64> {
     u64::try_from(stored).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, stored))
 }
 
+/// History is untrusted input. Before embedding an optional health object in
+/// report JSON, require the same typed fields emitted by the monitor, without
+/// duplicate keys or a success flag that contradicts recorded capture loss.
+fn validate_observation_health_json(
+    conn: &Connection,
+    json: &str,
+    kind: &str,
+) -> Result<bool, String> {
+    let invalid = || format!("Invalid stored {kind} observation health");
+    let object: bool = conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(?1) THEN json_type(?1)='object' ELSE 0 END",
+            [json],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to validate {kind} observation health: {error}"))?;
+    if !object {
+        return Err(invalid());
+    }
+    let numeric: &[&str] = if kind == "pcap" {
+        &[
+            "packets",
+            "rejected_frames",
+            "mappings",
+            "delivered",
+            "drained",
+            "mapping_lost",
+            "kernel_dropped",
+            "interface_dropped",
+            "idle_polls",
+        ]
+    } else {
+        &[
+            "requested",
+            "completed",
+            "unresolved",
+            "deferred",
+            "expired",
+            "evicted",
+            "cancelled",
+            "pending",
+            "cached",
+            "oldest_pending_ms",
+            "cache_max",
+            "queue_capacity",
+            "workers",
+            "runtime_workers",
+        ]
+    };
+    let boolean: &[&str] = if kind == "pcap" {
+        &["offline", "unhealthy"]
+    } else {
+        &["failed"]
+    };
+    let mut statement = conn
+        .prepare("SELECT key,type,atom FROM json_each(?)")
+        .map_err(|error| format!("Failed to inspect {kind} observation health: {error}"))?;
+    let rows = statement
+        .query_map([json], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, rusqlite::types::Value>(2)?,
+            ))
+        })
+        .map_err(|error| format!("Failed to read {kind} observation health: {error}"))?;
+    let mut seen = HashSet::new();
+    let mut declared_failure = false;
+    let mut capture_failed = false;
+    for row in rows {
+        let (key, value_type, value) =
+            row.map_err(|error| format!("Failed to decode {kind} observation health: {error}"))?;
+        if !seen.insert(key.clone()) {
+            return Err(invalid());
+        }
+        if numeric.contains(&key.as_str()) {
+            let rusqlite::types::Value::Integer(count) = value else {
+                return Err(invalid());
+            };
+            if value_type != "integer" || count < 0 {
+                return Err(invalid());
+            }
+            if kind == "pcap"
+                && matches!(
+                    key.as_str(),
+                    "mapping_lost" | "kernel_dropped" | "interface_dropped"
+                )
+                && count > 0
+            {
+                capture_failed = true;
+            }
+        } else if boolean.contains(&key.as_str()) {
+            if !matches!(value_type.as_str(), "true" | "false") {
+                return Err(invalid());
+            }
+            if matches!(key.as_str(), "unhealthy" | "failed") {
+                declared_failure = value_type == "true";
+            }
+        } else if kind == "pcap" && key == "state" {
+            let rusqlite::types::Value::Text(state) = value else {
+                return Err(invalid());
+            };
+            capture_failed |= state == "failed";
+        } else if (kind == "pcap" && key == "error" && value_type == "text")
+            || (kind == "ptr"
+                && key == "shutdown_complete"
+                && matches!(value_type.as_str(), "true" | "false" | "null"))
+        {
+            // Optional capture error text and the PTR retirement result do not
+            // change the worker-failure semantics of their existing summaries.
+        } else {
+            return Err(invalid());
+        }
+    }
+    let extra = if kind == "pcap" {
+        "state"
+    } else {
+        "shutdown_complete"
+    };
+    if !seen.contains(extra)
+        || numeric
+            .iter()
+            .chain(boolean)
+            .any(|field| !seen.contains(*field))
+        || (kind == "pcap" && declared_failure != capture_failed)
+    {
+        return Err(invalid());
+    }
+    Ok(declared_failure)
+}
+
+fn query_observation_outcome(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<ObservationOutcome>, String> {
+    let outcome = conn
+        .query_row(
+            "SELECT polls,incomplete_polls,observation_errors,failed,pcap_json,ptr_json \
+             FROM session_observation_outcomes WHERE run_id=?",
+            [run_id],
+            |row| {
+                let count = |column| decode_sqlite_count(column, row.get(column)?);
+                let failed: i64 = row.get(3)?;
+                if !matches!(failed, 0 | 1) {
+                    return Err(rusqlite::Error::IntegralValueOutOfRange(3, failed));
+                }
+                Ok(ObservationOutcome {
+                    polls: count(0)?,
+                    incomplete_polls: count(1)?,
+                    observation_errors: count(2)?,
+                    failed: failed == 1,
+                    pcap: row.get(4)?,
+                    ptr: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read observation accounting: {error}"))?;
+    if let Some(outcome) = &outcome {
+        let mut failed = outcome.incomplete_polls > 0 || outcome.observation_errors > 0;
+        if let Some(json) = &outcome.pcap {
+            failed |= validate_observation_health_json(conn, json, "pcap")?;
+        }
+        if let Some(json) = &outcome.ptr {
+            failed |= validate_observation_health_json(conn, json, "ptr")?;
+        }
+        if outcome.incomplete_polls > outcome.polls
+            || outcome.observation_errors < outcome.incomplete_polls
+            || outcome.failed != failed
+        {
+            return Err("Inconsistent stored observation accounting".to_string());
+        }
+    }
+    Ok(outcome)
+}
+
 fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>, String> {
     let sql = "SELECT run_id, start_ts, end_ts, host, user, patterns, connects, closes
                FROM sessions WHERE run_id = ?";
@@ -13969,6 +14256,7 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
             connects: optional_count(6)?,
             closes: optional_count(7)?,
             sqlite: None,
+            observation: None,
         })
     }) {
         Ok(mut session) => {
@@ -13995,6 +14283,9 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
                     .map_err(|error| {
                         format!("Failed to read SQLite persistence accounting: {error}")
                     })?;
+            }
+            if session.end_ts.is_some() && table_exists(conn, "session_observation_outcomes")? {
+                session.observation = query_observation_outcome(conn, run_id)?;
             }
             Ok(Some(session))
         }
@@ -14395,6 +14686,15 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
             metadata_lost INTEGER NOT NULL,
             failed INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS session_observation_outcomes (
+            run_id TEXT PRIMARY KEY REFERENCES sessions(run_id),
+            polls INTEGER NOT NULL,
+            incomplete_polls INTEGER NOT NULL,
+            observation_errors INTEGER NOT NULL,
+            failed INTEGER NOT NULL,
+            pcap_json TEXT,
+            ptr_json TEXT
+        );
         ",
     )?;
 
@@ -14563,6 +14863,7 @@ fn finalize_session(
     connects: u64,
     closes: u64,
     outcome: &SqliteOutcome,
+    observation: &ObservationOutcome,
 ) -> rusqlite::Result<()> {
     let count = |value: u64| {
         i64::try_from(value)
@@ -14586,6 +14887,20 @@ fn finalize_session(
             count(outcome.write_lost)?,
             count(outcome.metadata_lost)?,
             outcome.failed
+        ],
+    )?;
+    expect_single_row(changed)?;
+    let changed = tx.execute(
+        "INSERT INTO session_observation_outcomes (run_id,polls,incomplete_polls,observation_errors,failed,pcap_json,ptr_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            run_id,
+            count(observation.polls)?,
+            count(observation.incomplete_polls)?,
+            count(observation.observation_errors)?,
+            observation.failed,
+            observation.pcap,
+            observation.ptr,
         ],
     )?;
     expect_single_row(changed)?;
@@ -16404,7 +16719,12 @@ mod tests {
         writer.enqueue(close);
         stats.sqlite_outcome.observed += 1;
         stats.observed_close(info.provider, opening.key.socket_kind);
-        let outcome = writer.shutdown(ctx.run_id, stats.connects, stats.closes);
+        let outcome = writer.shutdown(
+            ctx.run_id,
+            stats.connects,
+            stats.closes,
+            ObservationOutcome::from_stats(&stats),
+        );
         assert!(!outcome.failed, "{:?}", outcome.error);
         assert_eq!(
             (outcome.observed, outcome.persisted, outcome.metadata_lost),
@@ -16865,7 +17185,12 @@ mod tests {
                 );
                 assert_eq!(stats.ptr_health.as_ref().unwrap().completed, 1);
             }
-            let outcome = writer.shutdown(ctx.run_id, stats.connects, stats.closes);
+            let outcome = writer.shutdown(
+                ctx.run_id,
+                stats.connects,
+                stats.closes,
+                ObservationOutcome::from_stats(&stats),
+            );
             assert!(!outcome.failed, "{:?}", outcome.error);
             assert_eq!(
                 (outcome.observed, outcome.persisted, outcome.metadata_lost),
@@ -18918,7 +19243,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(get_status_data(&conn).unwrap().state, Some("degraded"));
-        finalize_session(&mut conn, &ctx.run_id, 1, 0, &counters.outcome()).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            1,
+            0,
+            &counters.outcome(),
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
         let status = get_status_data(&conn).unwrap();
         assert_eq!(
             (status.active, status.total, status.state),
@@ -19579,7 +19912,15 @@ mod tests {
             ),
             (2, 1, 1, 0, 0)
         );
-        finalize_session(&mut conn, &ctx.run_id, 2, 0, &outcome).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            2,
+            0,
+            &outcome,
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
         let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
         let saved = session.sqlite.unwrap();
         assert!(saved.failed);
@@ -19932,6 +20273,290 @@ mod tests {
     }
 
     #[test]
+    fn final_observation_health_retains_poll_capture_and_ptr_failures() {
+        for failure in ["none", "poll", "pcap", "ptr"] {
+            let mut conn = setup_test_db();
+            let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+            insert_session(&mut conn, &ctx).unwrap();
+            let stats = Stats {
+                polls: 2,
+                incomplete_polls: u64::from(failure == "poll"),
+                observation_errors: if failure == "poll" { 3 } else { 0 },
+                capture_health: Some(pcap_capture::CaptureHealth {
+                    state: "eof",
+                    offline: true,
+                    packets: 4,
+                    mapping_lost: u64::from(failure == "pcap"),
+                    error: (failure == "pcap").then(|| "capture \"lost\"\nmessage".to_string()),
+                    ..pcap_capture::CaptureHealth::default()
+                }),
+                ptr_health: Some(PtrHealth {
+                    requested: 1,
+                    completed: 1,
+                    failed: failure == "ptr",
+                    shutdown_complete: Some(true),
+                    ..PtrHealth::default()
+                }),
+                ..Stats::default()
+            };
+            // A successful last poll cannot erase an earlier observation gap.
+            publish_session_poll(
+                &mut conn,
+                &SessionPoll {
+                    run_id: ctx.run_id.clone(),
+                    ts: now_rfc3339(),
+                    active: 0,
+                    valid: true,
+                    domain_mode: "off".to_string(),
+                },
+                &SqliteCounters::default(),
+                None,
+            );
+            let observation = ObservationOutcome::from_stats(&stats);
+            assert_eq!(observation.failed, failure != "none", "{failure}");
+            finalize_session(
+                &mut conn,
+                &ctx.run_id,
+                0,
+                0,
+                &SqliteOutcome::default(),
+                &observation,
+            )
+            .unwrap();
+            let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+            assert!(!session.sqlite.unwrap().failed);
+            let retained = session.observation.unwrap();
+            assert_eq!(retained.json(), observation.json());
+            let filter = ReportFilter {
+                run_id: Some(ctx.run_id),
+                since: None,
+                until: None,
+            };
+            let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
+            let observed: (i64, i64, i64, bool, String, bool) = conn
+                .query_row(
+                    "SELECT json_extract(?1,'$.session.observation.polls'), \
+                 json_extract(?1,'$.session.observation.incomplete_polls'), \
+                 json_extract(?1,'$.session.observation.observation_errors'), \
+                 json_extract(?1,'$.session.observation.failed'), \
+                 json_extract(?1,'$.session.observation.pcap.state'), \
+                 json_extract(?1,'$.session.observation.ptr.failed')",
+                    [&report],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                observed,
+                (
+                    2,
+                    i64::try_from(stats.incomplete_polls).unwrap(),
+                    i64::try_from(stats.observation_errors).unwrap(),
+                    failure != "none",
+                    "eof".to_string(),
+                    failure == "ptr"
+                )
+            );
+            let live = format_json_summary(&stats, "off", 0, 0);
+            let live_counts: (i64, i64, bool) = conn.query_row(
+                "SELECT json_extract(?1,'$.summary.polls'),json_extract(?1,'$.summary.incomplete_polls'),json_extract(?1,'$.summary.observation_failed')",
+                [&live],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(
+                live_counts,
+                (
+                    2,
+                    i64::try_from(stats.incomplete_polls).unwrap(),
+                    failure != "none"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn observation_health_is_unknown_for_unfinished_and_legacy_sessions() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        assert!(
+            query_session(&conn, &ctx.run_id)
+                .unwrap()
+                .unwrap()
+                .observation
+                .is_none()
+        );
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            0,
+            0,
+            &SqliteOutcome::default(),
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
+        conn.execute("UPDATE sessions SET end_ts=NULL", []).unwrap();
+        assert!(
+            query_session(&conn, &ctx.run_id)
+                .unwrap()
+                .unwrap()
+                .observation
+                .is_none()
+        );
+        conn.execute("UPDATE sessions SET end_ts='2026-01-01T00:01:00Z'", [])
+            .unwrap();
+        conn.execute_batch("DROP TABLE session_observation_outcomes")
+            .unwrap();
+        let filter = ReportFilter {
+            run_id: Some(ctx.run_id),
+            since: None,
+            until: None,
+        };
+        let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
+        let observation_type: String = conn
+            .query_row(
+                "SELECT json_type(?1,'$.session.observation')",
+                [&report],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observation_type, "null");
+        assert!(!table_exists(&conn, "session_observation_outcomes").unwrap());
+    }
+
+    #[test]
+    fn observation_finalization_failure_rolls_back_end_and_both_receipts() {
+        for table in ["session_sqlite_outcomes", "session_observation_outcomes"] {
+            let mut conn = setup_test_db();
+            let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+            insert_session(&mut conn, &ctx).unwrap();
+            conn.execute_batch(&format!("CREATE TRIGGER ignore_receipt BEFORE INSERT ON {table} BEGIN SELECT RAISE(IGNORE); END;")).unwrap();
+            assert!(
+                finalize_session(
+                    &mut conn,
+                    &ctx.run_id,
+                    3,
+                    2,
+                    &SqliteOutcome::default(),
+                    &ObservationOutcome::default()
+                )
+                .is_err()
+            );
+            let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+            assert!(
+                session.end_ts.is_none()
+                    && session.sqlite.is_none()
+                    && session.observation.is_none()
+            );
+            assert_eq!((session.connects, session.closes), (None, None));
+            for receipt in ["session_sqlite_outcomes", "session_observation_outcomes"] {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {receipt}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "{receipt} survived a failed finalization");
+            }
+        }
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let overflow = ObservationOutcome {
+            polls: u64::MAX,
+            ..ObservationOutcome::default()
+        };
+        assert!(
+            finalize_session(
+                &mut conn,
+                &ctx.run_id,
+                0,
+                0,
+                &SqliteOutcome::default(),
+                &overflow
+            )
+            .is_err()
+        );
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert!(
+            session.end_ts.is_none() && session.sqlite.is_none() && session.observation.is_none()
+        );
+    }
+
+    #[test]
+    fn report_rejects_corrupt_observation_counters_and_health_objects() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let observation = ObservationOutcome::from_stats(&Stats {
+            polls: 2,
+            capture_health: Some(pcap_capture::CaptureHealth {
+                state: "eof",
+                ..pcap_capture::CaptureHealth::default()
+            }),
+            ptr_health: Some(PtrHealth {
+                shutdown_complete: Some(true),
+                ..PtrHealth::default()
+            }),
+            ..Stats::default()
+        });
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            0,
+            0,
+            &SqliteOutcome::default(),
+            &observation,
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: Some(ctx.run_id),
+            since: None,
+            until: None,
+        };
+        for corrupt in [
+            "polls=-1",
+            "incomplete_polls=-1",
+            "observation_errors=-1",
+            "failed=2",
+            "incomplete_polls=3,observation_errors=3,failed=1",
+            "incomplete_polls=1,observation_errors=0,failed=1",
+            "observation_errors=1",
+            "pcap_json='not json'",
+            "pcap_json='[]'",
+            "pcap_json='{}'",
+            "pcap_json=json_set(pcap_json,'$.packets',-1)",
+            "pcap_json=json_set(pcap_json,'$.packets',1.5)",
+            "pcap_json=json_set(pcap_json,'$.mapping_lost',1)",
+            "pcap_json=substr(pcap_json,1,length(pcap_json)-1)||',\"unhealthy\":false}'",
+            "ptr_json=json_set(ptr_json,'$.failed','false')",
+            "ptr_json=json_set(ptr_json,'$.failed',json('true'))",
+            "ptr_json=json_set(ptr_json,'$.shutdown_complete',42)",
+        ] {
+            conn.execute_batch("SAVEPOINT corrupt_observation").unwrap();
+            conn.execute(
+                &format!("UPDATE session_observation_outcomes SET {corrupt}"),
+                [],
+            )
+            .unwrap();
+            assert!(
+                format_report_json(&conn, &filter, 5, true, true).is_err(),
+                "accepted {corrupt}"
+            );
+            conn.execute_batch("ROLLBACK TO corrupt_observation; RELEASE corrupt_observation")
+                .unwrap();
+        }
+        assert!(format_report_json(&conn, &filter, 5, true, true).is_ok());
+    }
+
+    #[test]
     fn ignored_event_rolls_back_other_rows_in_the_same_batch() {
         let mut conn = setup_test_db();
         conn.execute_batch("CREATE TRIGGER skip_close BEFORE INSERT ON events WHEN NEW.event='close' BEGIN SELECT RAISE(IGNORE); END").unwrap();
@@ -19966,7 +20591,17 @@ mod tests {
             error: None,
         };
         conn.execute_batch("CREATE TRIGGER ignore_outcome BEFORE INSERT ON session_sqlite_outcomes BEGIN SELECT RAISE(IGNORE); END").unwrap();
-        assert!(finalize_session(&mut conn, &ctx.run_id, 3, 2, &outcome).is_err());
+        assert!(
+            finalize_session(
+                &mut conn,
+                &ctx.run_id,
+                3,
+                2,
+                &outcome,
+                &ObservationOutcome::default()
+            )
+            .is_err()
+        );
         let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
         assert!(session.end_ts.is_none());
         assert!(session.sqlite.is_none());
@@ -19975,7 +20610,15 @@ mod tests {
             .unwrap();
         assert!(query_session(&conn, &ctx.run_id).is_err());
         conn.execute_batch("DROP TRIGGER ignore_outcome").unwrap();
-        finalize_session(&mut conn, &ctx.run_id, 3, 2, &outcome).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            3,
+            2,
+            &outcome,
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
         let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
         assert!(session.end_ts.is_some());
         let saved = session.sqlite.unwrap();
@@ -20003,16 +20646,44 @@ mod tests {
             persisted: max,
             ..SqliteOutcome::default()
         };
-        assert!(finalize_session(&mut conn, &ctx.run_id, max + 1, 0, &outcome).is_err());
+        assert!(
+            finalize_session(
+                &mut conn,
+                &ctx.run_id,
+                max + 1,
+                0,
+                &outcome,
+                &ObservationOutcome::default()
+            )
+            .is_err()
+        );
         let overflowing = SqliteOutcome {
             queue_lost: max + 1,
             ..SqliteOutcome::default()
         };
-        assert!(finalize_session(&mut conn, &ctx.run_id, 1, 0, &overflowing).is_err());
+        assert!(
+            finalize_session(
+                &mut conn,
+                &ctx.run_id,
+                1,
+                0,
+                &overflowing,
+                &ObservationOutcome::default()
+            )
+            .is_err()
+        );
         let unfinished = query_session(&conn, &ctx.run_id).unwrap().unwrap();
         assert!(unfinished.end_ts.is_none() && unfinished.sqlite.is_none());
         assert_eq!((unfinished.connects, unfinished.closes), (None, None));
-        finalize_session(&mut conn, &ctx.run_id, max, 0, &outcome).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            max,
+            0,
+            &outcome,
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
         let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
         assert_eq!(session.connects, Some(max));
         assert_eq!(session.sqlite.unwrap().persisted, max);
@@ -20029,11 +20700,26 @@ mod tests {
         let mut conn = setup_test_db();
         let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
         assert!(matches!(
-            finalize_session(&mut conn, &ctx.run_id, 0, 0, &SqliteOutcome::default()),
+            finalize_session(
+                &mut conn,
+                &ctx.run_id,
+                0,
+                0,
+                &SqliteOutcome::default(),
+                &ObservationOutcome::default()
+            ),
             Err(rusqlite::Error::StatementChangedRows(0))
         ));
         insert_session(&mut conn, &ctx).unwrap();
-        finalize_session(&mut conn, &ctx.run_id, 8, 3, &SqliteOutcome::default()).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            8,
+            3,
+            &SqliteOutcome::default(),
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
         assert!(insert_session(&mut conn, &ctx).is_err());
         let connects: i64 = conn
             .query_row("SELECT connects FROM sessions", [], |row| row.get(0))
@@ -20164,7 +20850,7 @@ mod tests {
         // shutdown must not renew this budget after queue admission blocks.
         writer.counters.begin_shutdown(Duration::from_millis(100));
         let started = Instant::now();
-        let outcome = writer.shutdown(ctx.run_id, 9, 0);
+        let outcome = writer.shutdown(ctx.run_id, 9, 0, ObservationOutcome::default());
         let elapsed = started.elapsed();
         let durable: i64 = blocker
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
@@ -20232,7 +20918,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             blocker.execute_batch("ROLLBACK").unwrap();
         });
-        let outcome = writer.shutdown(ctx.run_id, 4, 0);
+        let outcome = writer.shutdown(ctx.run_id, 4, 0, ObservationOutcome::default());
         release.join().unwrap();
         assert!(!outcome.failed, "{:?}", outcome.error);
         assert_eq!(
@@ -20339,7 +21025,7 @@ mod tests {
             "connect",
             Provider::Anthropic,
         ));
-        let outcome = writer.shutdown(ctx.run_id, 1, 0);
+        let outcome = writer.shutdown(ctx.run_id, 1, 0, ObservationOutcome::default());
         assert_eq!(
             (outcome.observed, outcome.persisted, outcome.write_lost),
             (1, 1, 0)
@@ -20378,7 +21064,7 @@ mod tests {
         ));
         assert_eq!(writer.counters.queue_lost.load(Ordering::Relaxed), 1);
         drop(receiver);
-        let outcome = writer.shutdown("test-run".to_string(), 1, 1);
+        let outcome = writer.shutdown("test-run".to_string(), 1, 1, ObservationOutcome::default());
         assert_eq!(
             (
                 outcome.observed,
@@ -21051,7 +21737,7 @@ mod tests {
             "connect",
             Provider::Anthropic,
         ));
-        let outcome = writer.shutdown("test-run".to_string(), 1, 0);
+        let outcome = writer.shutdown("test-run".to_string(), 1, 0, ObservationOutcome::default());
         assert_eq!(
             (outcome.observed, outcome.persisted, outcome.write_lost),
             (1, 0, 1)
@@ -21971,6 +22657,8 @@ mod tests {
             sqlite_outcome: SqliteOutcome::default(),
             log_failed: false,
             stdout_failed: false,
+            polls: 0,
+            incomplete_polls: 0,
             observation_errors: 0,
             capture_health: None,
             ptr_health: None,

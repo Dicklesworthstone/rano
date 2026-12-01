@@ -88,6 +88,25 @@ Duration: 1h 25m 4s
 
 Source: `sessions` table
 
+For a selected session, observation quality comes from
+`session_observation_outcomes`. Its final receipt is committed atomically with
+the session end marker and `session_sqlite_outcomes`, after final capture/PTR
+reconciliation. `polls` counts process/socket scans that reach the poll-validity
+decision; `incomplete_polls` counts those with observation errors, and
+`observation_errors` counts all errors across those polls. Later successful polls
+do not erase earlier failures. `failed` also covers unhealthy capture and PTR
+worker failure; unresolved/deferred PTR work is reported separately in its
+existing health object. These counters also appear in the live final summary.
+
+The JSON field `session.observation` contains those counters, `failed`, and
+optional full `pcap`/`ptr` summary objects. Pretty reports display observation
+quality separately from SQLite persistence. Legacy archives and unfinished
+sessions return `null`, never an invented successful receipt. Readers validate
+counter ranges, failure consistency and the health objects before rendering;
+they do not migrate history. A clean observation receipt means no recorded
+monitoring failures, not complete packet history or successful final stdout/file
+delivery. It remains full-session metadata when report event metrics are filtered.
+
 ### Summary Statistics
 
 ```
@@ -232,6 +251,14 @@ Shape outline; ellipses stand for data objects, not literal JSON values.
     "closes": 1180,
     "end_ts": "2026-01-17T14:00:00Z",
     "host": "myhost",
+    "observation": {
+      "polls": 512,
+      "incomplete_polls": 0,
+      "observation_errors": 0,
+      "failed": false,
+      "pcap": null,
+      "ptr": null
+    },
     "patterns": "claude, codex, gemini",
     "run_id": "1234-1705512345000",
     "start_ts": "2026-01-17T12:34:56Z",

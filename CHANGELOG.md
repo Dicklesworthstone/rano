@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Retain completed sessions' observation quality alongside SQLite accounting.
+  Reports expose incomplete polls, observation errors and final capture/PTR
+  health even after a later successful poll; legacy or unfinished sessions stay
+  explicitly unknown. Session completion and both receipts commit atomically.
 - Keep credentials in URL queries and fragments out of protected command-line
   artifacts, including parameters after an ordinary query field, percent-encoded
   credential names, OAuth codes and signed-URL signatures. Mask the complete URL

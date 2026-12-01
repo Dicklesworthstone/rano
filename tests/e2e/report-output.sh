@@ -129,6 +129,7 @@ for key in ["meta", "summary", "providers", "top_domains", "top_ips"]:
     if key not in data:
         raise SystemExit(f"missing key: {key}")
 
+assert data['session']['observation'] is None, 'legacy history must not invent observation health'
 summary = data["summary"]
 assert summary['avg_duration_ms']==850 and summary['max_duration_ms']==1100 and summary['duration_samples']==2,'valid close duration formula incorrect'
 assert summary['peak_active']==2 and summary['peak_basis']=='max_per_session_stored_episode_balance' and summary['peak_unavailable_reason'] is None,'observed event peak incorrect'
@@ -184,4 +185,94 @@ data = json.loads(Path(sys.argv[1]).read_text())
 summary = data.get("summary", {})
 if summary.get("total_events") != 5:
     raise SystemExit(f"range total_events mismatch: {summary.get('total_events')}")
+PY
+
+e2e_section "Durable observation quality from real complete and incomplete polls"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "durable observation health regression failed"
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+
+if sys.platform != 'linux':
+    print('SKIP live Linux observation health; seeded/legacy report checks completed')
+    sys.exit(0)
+
+binary = str(Path(sys.argv[1]).resolve())
+artifacts = Path(sys.argv[2]) / 'observation-health'
+artifacts.mkdir()
+missing_pid = 2147483647
+assert not Path(f'/proc/{missing_pid}').exists(), 'absent-PID negative control is not absent'
+
+def run(name, command):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    (artifacts / f'{name}.out').write_bytes(result.stdout)
+    (artifacts / f'{name}.err').write_bytes(result.stderr)
+    (artifacts / f'{name}.status').write_text(f'{result.returncode}\n')
+    return result
+
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    listener.settimeout(5)
+    client = socket.create_connection(listener.getsockname(), timeout=5)
+    peer, _ = listener.accept()
+    with client, peer:
+        port = listener.getsockname()[1]
+        for label, degraded in [('incomplete', True), ('healthy', False)]:
+            database = artifacts / f'{label}.sqlite'
+            command = [binary, '--no-config', '--once', '--json', '--no-banner', '--no-dns',
+                       '--no-descendants', '--pattern', 'rano-observation-health-unmatched',
+                       '--pid', str(os.getpid()), '--sqlite', str(database)]
+            if degraded:
+                command += ['--pid', str(missing_pid)]
+            monitor = run(f'{label}-monitor', command)
+            assert monitor.returncode == int(degraded), (label, monitor.returncode, monitor.stderr)
+            summaries = [item['summary'] for line in monitor.stdout.splitlines()
+                         if 'summary' in (item := json.loads(line))]
+            assert len(summaries) == 1, (label, 'expected one final summary', summaries)
+            summary = summaries[0]
+            with sqlite3.connect(database) as connection:
+                captured = connection.execute(
+                    "SELECT COUNT(*) FROM events WHERE pid=? AND event='connect' AND (local_port=? OR remote_port=?)",
+                    (os.getpid(), port, port)).fetchone()[0]
+                assert captured == 2, (label, 'both held endpoints must be observed', captured)
+                run_id, end = connection.execute('SELECT run_id,end_ts FROM sessions').fetchone()
+                assert end is not None, (label, 'session did not finalize')
+                event_count = connection.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            connection.close()
+            original = hashlib.sha256(database.read_bytes()).hexdigest()
+            reported = run(f'{label}-report', [binary, 'report', '--sqlite', str(database),
+                                             '--run-id', run_id, '--json'])
+            assert reported.returncode == 0, reported.stderr
+            data = json.loads(reported.stdout)
+            observation = data['session'].get('observation')
+            assert observation is not None, (label, 'durable observation outcome is missing')
+            assert observation == {
+                'polls': 1, 'incomplete_polls': int(degraded),
+                'observation_errors': int(degraded), 'failed': degraded,
+                'pcap': None, 'ptr': None,
+            }, (label, observation)
+            for field in ('polls', 'incomplete_polls', 'observation_errors'):
+                assert summary[field] == observation[field], (label, field, summary, observation)
+            assert summary['observation_failed'] == degraded
+            persistence = data['session']['sqlite']
+            assert persistence['failed'] is False, (label, persistence)
+            assert persistence['observed'] == persistence['persisted'] == event_count
+            assert persistence['queue_lost'] == persistence['write_lost'] == persistence['metadata_lost'] == 0
+            assert data['summary']['connects'] == summary['connects'] >= 2
+            assert data['summary']['closes'] == summary['closes'] == 0
+            pretty = run(f'{label}-pretty', [binary, 'report', '--sqlite', str(database),
+                                            '--run-id', run_id, '--no-color'])
+            assert pretty.returncode == 0, pretty.stderr
+            quality = b'degraded' if degraded else b'no recorded failures'
+            assert b'Observation quality: ' + quality in pretty.stdout, pretty.stdout
+            assert hashlib.sha256(database.read_bytes()).hexdigest() == original, 'report changed history'
+            print(f'PASS {label}: two real endpoints, polls=1, incomplete={int(degraded)}, '
+                  f'observation.failed={degraded}, SQLite failed=False, final report reconciles')
+print(f'Observation health evidence retained at {artifacts}')
 PY
