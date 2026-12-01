@@ -29,6 +29,8 @@ use std::net::Ipv4Addr;
 #[cfg(not(target_os = "macos"))]
 use std::net::Ipv6Addr;
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::rc::Rc;
@@ -42,6 +44,8 @@ mod pcap_capture;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static MONITOR_STDOUT: MonitorStdout = MonitorStdout::new();
+#[cfg(unix)]
+static MONITOR_OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 
 struct MonitorStdout {
     failed: AtomicBool,
@@ -66,23 +70,227 @@ impl MonitorStdout {
             return Ok(());
         }
         if let Err(error) = writeln!(writer, "{message}") {
-            let _ = self.error.set(error.to_string());
-            self.failed.store(true, Ordering::Relaxed);
-            running.store(false, Ordering::SeqCst);
+            self.record_failure(running, &error);
             return Err(error);
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self, running: &AtomicBool, error: &io::Error) {
+        let _ = self.error.set(error.to_string());
+        self.failed.store(true, Ordering::Relaxed);
+        running.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Retain normal output backpressure, but let shutdown cancel a stalled pipe.
+/// Writes use the borrowed descriptor under the shared monitor output lock and
+/// its ordinary stdout/stderr lock;
+/// there is no output queue or additional record buffer. O_NONBLOCK prevents a
+/// write after readiness notification from blocking in a race with another
+/// writer. It is restored before releasing the stream lock.
+#[cfg(unix)]
+struct MonitorFdWriter<'a> {
+    fd: RawFd,
+    running: &'a AtomicBool,
+    added_nonblocking: bool,
+}
+
+#[cfg(unix)]
+impl<'a> MonitorFdWriter<'a> {
+    fn new(output: &'a impl AsRawFd, running: &'a AtomicBool) -> io::Result<Self> {
+        let fd = output.as_raw_fd();
+        // SAFETY: the borrowed output keeps the descriptor open for this writer.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let added_nonblocking = flags & libc::O_NONBLOCK == 0;
+        if added_nonblocking {
+            // SAFETY: F_SETFL changes only status flags on the borrowed descriptor.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            fd,
+            running,
+            added_nonblocking,
+        })
+    }
+
+    fn restore_flags(&mut self) -> io::Result<()> {
+        if !self.added_nonblocking {
+            return Ok(());
+        }
+        // Preserve other status flags if their owner changed them while output
+        // was waiting. Reverse only the nonblocking bit this writer added.
+        // SAFETY: this writer still borrows the live output descriptor.
+        let flags = unsafe { libc::fcntl(self.fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            // SAFETY: F_SETFL only restores the borrowed descriptor's status flags.
+            if unsafe { libc::fcntl(self.fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        self.added_nonblocking = false;
+        Ok(())
+    }
+
+    fn cancelled() -> io::Error {
+        // Write::write_all retries Interrupted, which would turn cancellation
+        // back into an unbounded shutdown wait.
+        io::Error::other("output blocked during shutdown; remaining display bytes were not written")
+    }
+
+    fn wait_writable(&self) -> io::Result<()> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Err(Self::cancelled());
+        }
+        let mut readiness = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // A signal can be handled by a different thread. The finite wait still
+        // notices the shared shutdown flag without spinning on a full pipe.
+        // SAFETY: readiness is one initialized, writable pollfd.
+        let result = unsafe { libc::poll(&mut readiness, 1, 50) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return if self.running.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(Self::cancelled())
+                };
+            }
+            return Err(error);
+        }
+        if readiness.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if readiness.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "output destination disconnected",
+            ));
+        }
+        if result > 0 && readiness.revents & libc::POLLOUT == 0 {
+            return Err(io::Error::other("output readiness failed"));
         }
         Ok(())
     }
 }
 
+#[cfg(unix)]
+impl Write for MonitorFdWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            // Attempt a nonblocking write even after shutdown: a healthy output
+            // must still receive the current poll's records and final summary.
+            // SAFETY: bytes is readable for its length and fd remains borrowed.
+            let written = unsafe { libc::write(self.fd, bytes.as_ptr().cast(), bytes.len()) };
+            if written >= 0 {
+                return Ok(written as usize);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => self.wait_writable()?,
+                io::ErrorKind::Interrupted if self.running.load(Ordering::SeqCst) => {}
+                io::ErrorKind::Interrupted => return Err(Self::cancelled()),
+                _ => return Err(error),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MonitorFdWriter<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore_flags();
+    }
+}
+
+#[cfg(unix)]
+fn with_monitor_fd_writer(
+    output: &impl AsRawFd,
+    running: &AtomicBool,
+    write: impl FnOnce(&mut MonitorFdWriter<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut writer = MonitorFdWriter::new(output, running)?;
+    let result = write(&mut writer);
+    let restored = writer.restore_flags();
+    match (result, restored) {
+        (Err(error), Err(restore)) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}; cannot restore output flags: {restore}"),
+        )),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(io::Error::new(
+            error.kind(),
+            format!("cannot restore output flags: {error}"),
+        )),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn with_monitor_output_lock(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    // `2>&1` gives the two streams a shared open-file description, including
+    // status flags. Keep their entire guarded writes exclusive so one stream
+    // cannot restore blocking mode while the other still relies on O_NONBLOCK.
+    // Acquire this before either std stream lock; diagnostics run after release.
+    let _output = MONITOR_OUTPUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    write()
+}
+
 // Diagnostic pipes can close together with stdout. Their failure must not
 // interrupt accounting for the current poll or finalizing durable sinks.
 fn write_monitor_diagnostic(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr().lock(), "{message}");
+    write_monitor_stderr(format_args!("{message}\n"));
+}
+
+fn write_monitor_stderr(message: std::fmt::Arguments<'_>) {
+    #[cfg(unix)]
+    {
+        let _ = with_monitor_output_lock(|| {
+            let stderr = io::stderr().lock();
+            with_monitor_fd_writer(&stderr, &RUNNING, |writer| writer.write_fmt(message))
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = io::stderr().lock().write_fmt(message);
 }
 
 fn write_monitor_stdout(message: std::fmt::Arguments<'_>) {
-    if let Err(error) = MONITOR_STDOUT.write_line(&mut io::stdout().lock(), &RUNNING, message) {
+    if MONITOR_STDOUT.failed.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(unix)]
+    let result = with_monitor_output_lock(|| {
+        let stdout = io::stdout().lock();
+        with_monitor_fd_writer(&stdout, &RUNNING, |writer| {
+            MONITOR_STDOUT.write_line(writer, &RUNNING, message)
+        })
+    });
+    #[cfg(not(unix))]
+    let result = MONITOR_STDOUT.write_line(&mut io::stdout().lock(), &RUNNING, message);
+    if let Err(error) = result {
+        // Descriptor setup/restoration failures also make stdout unsuccessful.
+        MONITOR_STDOUT.record_failure(&RUNNING, &error);
         write_monitor_diagnostic(format_args!(
             "error: stdout write failed: {error}; stopping monitoring and finalizing durable sinks"
         ));
@@ -5762,7 +5970,7 @@ fn emit_alert(
     }
 
     if bell {
-        let _ = write!(io::stderr().lock(), "\x07"); // Bell character
+        write_monitor_stderr(format_args!("\x07"));
     }
     AlertReceipt { ts, json }
 }
@@ -16741,6 +16949,261 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
         assert!(!running.load(Ordering::SeqCst));
         assert!(stdout.failed.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    fn monitor_test_pipe() -> (fs::File, fs::File) {
+        use std::os::fd::FromRawFd;
+
+        let mut descriptors = [-1; 2];
+        // SAFETY: pipe initializes both descriptors on success.
+        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+        // SAFETY: these files take ownership of the two newly created descriptors.
+        unsafe {
+            (
+                fs::File::from_raw_fd(descriptors[0]),
+                fs::File::from_raw_fd(descriptors[1]),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    fn monitor_test_fd_flags(output: &impl AsRawFd) -> libc::c_int {
+        // SAFETY: output borrows a live descriptor.
+        let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        flags
+    }
+
+    #[cfg(unix)]
+    fn fill_monitor_test_pipe(output: &fs::File) {
+        let flags = monitor_test_fd_flags(output);
+        // SAFETY: the private test pipe is live and has no concurrent writer.
+        assert_eq!(
+            unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let bytes = [b'x'; 4096];
+        let mut total = 0;
+        loop {
+            // SAFETY: bytes is readable and output is the live pipe writer.
+            let written =
+                unsafe { libc::write(output.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            if written < 0 {
+                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
+            assert!(written > 0);
+            total += written;
+        }
+        assert!(total > 0);
+        // SAFETY: restore the private fixture's original flags after filling it.
+        assert_eq!(
+            unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags) },
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stalled_monitor_outputs_wait_normally_and_cancel_on_shutdown() {
+        for diagnostic in [false, true] {
+            let (reader, output) = monitor_test_pipe();
+            fill_monitor_test_pipe(&output);
+            let original_flags = monitor_test_fd_flags(&output);
+            let running = Arc::new(AtomicBool::new(true));
+            let shutdown = Arc::clone(&running);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (finished_tx, finished_rx) = mpsc::channel();
+            let release_reader = std::thread::spawn(move || {
+                if ready_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                    return (true, true);
+                }
+                let returned_before_shutdown =
+                    finished_rx.recv_timeout(Duration::from_millis(75)).is_ok();
+                shutdown.store(false, Ordering::SeqCst);
+                // Close the reader if cancellation regresses, so the test fails
+                // instead of hanging forever on its intentionally full pipe.
+                let forced_close = !returned_before_shutdown
+                    && finished_rx.recv_timeout(Duration::from_secs(2)).is_err();
+                drop(reader);
+                (returned_before_shutdown, forced_close)
+            });
+            let stdout = MonitorStdout::new();
+            let result = with_monitor_fd_writer(&output, &running, |writer| {
+                ready_tx.send(()).unwrap();
+                if diagnostic {
+                    writer.write_fmt(format_args!("diagnostic\n"))
+                } else {
+                    stdout.write_line(writer, &running, format_args!("observed event"))
+                }
+            });
+            let _ = finished_tx.send(());
+            let (returned_before_shutdown, forced_close) = release_reader.join().unwrap();
+            assert!(
+                !returned_before_shutdown,
+                "ordinary backpressure was discarded"
+            );
+            assert!(
+                !forced_close,
+                "shutdown required the consumer to close its pipe"
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert!(error.to_string().contains("output blocked during shutdown"));
+            assert!(!running.load(Ordering::SeqCst));
+            assert_eq!(stdout.failed.load(Ordering::Relaxed), !diagnostic);
+            assert_eq!(monitor_test_fd_flags(&output), original_flags);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writable_monitor_output_finishes_after_shutdown_and_preserves_inherited_flags() {
+        use std::io::Read;
+
+        for already_nonblocking in [false, true] {
+            let (mut reader, output) = monitor_test_pipe();
+            if already_nonblocking {
+                let flags = monitor_test_fd_flags(&output);
+                // SAFETY: change only the private test pipe's status flags.
+                assert_eq!(
+                    unsafe {
+                        libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                    },
+                    0
+                );
+            }
+            let original_flags = monitor_test_fd_flags(&output);
+            let running = AtomicBool::new(false);
+            let stdout = MonitorStdout::new();
+            with_monitor_fd_writer(&output, &running, |writer| {
+                stdout.write_line(writer, &running, format_args!("final summary"))
+            })
+            .unwrap();
+            assert_eq!(monitor_test_fd_flags(&output), original_flags);
+            assert!(!stdout.failed.load(Ordering::Relaxed));
+            drop(output);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"final summary\n");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_monitor_output_restores_flags_and_preserves_first_error() {
+        for already_nonblocking in [false, true] {
+            let (reader, output) = monitor_test_pipe();
+            drop(reader);
+            if already_nonblocking {
+                let flags = monitor_test_fd_flags(&output);
+                // SAFETY: change only the private test pipe's status flags.
+                assert_eq!(
+                    unsafe {
+                        libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                    },
+                    0
+                );
+            }
+            let original_flags = monitor_test_fd_flags(&output);
+            let running = AtomicBool::new(true);
+            let stdout = MonitorStdout::new();
+            let error = with_monitor_fd_writer(&output, &running, |writer| {
+                stdout.write_line(writer, &running, format_args!("observed event"))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(monitor_test_fd_flags(&output), original_flags);
+            assert!(!running.load(Ordering::SeqCst));
+            assert!(stdout.failed.load(Ordering::Relaxed));
+            assert_eq!(stdout.error.get(), Some(&error.to_string()));
+            stdout.record_failure(&running, &io::Error::other("later output error"));
+            assert_eq!(stdout.error.get(), Some(&error.to_string()));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn monitor_output_restore_preserves_unrelated_flag_changes_and_drop_restores() {
+        let (_reader, output) = monitor_test_pipe();
+        let original_flags = monitor_test_fd_flags(&output);
+        let running = AtomicBool::new(true);
+        with_monitor_fd_writer(&output, &running, |writer| {
+            let flags = monitor_test_fd_flags(&output);
+            assert_ne!(flags & libc::O_NONBLOCK, 0);
+            // SAFETY: add an independent flag to the private test descriptor.
+            assert_eq!(
+                unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_APPEND) },
+                0
+            );
+            writer.write_all(b"event")
+        })
+        .unwrap();
+        assert_eq!(
+            monitor_test_fd_flags(&output),
+            original_flags | libc::O_APPEND
+        );
+        {
+            let _writer = MonitorFdWriter::new(&output, &running).unwrap();
+            assert_ne!(monitor_test_fd_flags(&output) & libc::O_NONBLOCK, 0);
+        }
+        assert_eq!(
+            monitor_test_fd_flags(&output),
+            original_flags | libc::O_APPEND
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn aliased_monitor_streams_serialize_nonblocking_flag_lifetimes() {
+        use std::io::Read;
+
+        let (mut reader, output) = monitor_test_pipe();
+        let first = output.try_clone().unwrap();
+        let second = output.try_clone().unwrap();
+        let original_flags = monitor_test_fd_flags(&output);
+        let running = Arc::new(AtomicBool::new(true));
+        let first_running = Arc::clone(&running);
+        let (first_ready_tx, first_ready_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let first_write = std::thread::spawn(move || {
+            with_monitor_output_lock(|| {
+                with_monitor_fd_writer(&first, &first_running, |writer| {
+                    assert_ne!(monitor_test_fd_flags(&first) & libc::O_NONBLOCK, 0);
+                    first_ready_tx.send(()).unwrap();
+                    release_first_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    writer.write_all(b"first\n")
+                })
+            })
+        });
+        first_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (second_ready_tx, second_ready_rx) = mpsc::channel();
+        let second_write = std::thread::spawn(move || {
+            with_monitor_output_lock(|| {
+                with_monitor_fd_writer(&second, &running, |writer| {
+                    assert_ne!(monitor_test_fd_flags(&second) & libc::O_NONBLOCK, 0);
+                    second_ready_tx.send(()).unwrap();
+                    writer.write_all(b"second\n")
+                })
+            })
+        });
+        let overlapping = second_ready_rx
+            .recv_timeout(Duration::from_millis(75))
+            .is_ok();
+        // The first writer also has a timeout, so a regression cannot leave
+        // the shared lock held indefinitely if the test fails early.
+        let _ = release_first_tx.send(());
+        first_write.join().unwrap().unwrap();
+        second_write.join().unwrap().unwrap();
+        assert!(!overlapping, "aliased streams changed flags concurrently");
+        assert_eq!(monitor_test_fd_flags(&output), original_flags);
+        drop(output);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"first\nsecond\n");
     }
 
     #[test]

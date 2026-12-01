@@ -1366,6 +1366,15 @@ log receives a separate `stdout_error` record after its single summary. File log
 are finalized first so stdout can still report a file error discovered while
 writing the summary.
 
+If a pipe stays open but its reader stops consuming output, SIGINT or SIGTERM
+cancels a display write that cannot make progress. This also applies to stderr
+diagnostics, so a blocked diagnostic pipe cannot prevent durable finalization.
+Immediately writable shutdown output still proceeds normally. Cancelling a
+blocked stdout write may leave a partial terminal record; its complete file and
+SQLite records still follow the normal current-poll accounting, and the run
+reports `stdout_failed` with a nonzero exit status. While monitoring continues,
+slow readers retain ordinary backpressure without an unbounded output queue.
+
 ### Provider Configuration (`rano.toml`)
 
 Customize provider pattern matching without recompiling. rano searches for config at:

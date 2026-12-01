@@ -748,6 +748,271 @@ finally:
 PY
 # END STDOUT_FAILURE_REGRESSION
 
+# BEGIN OUTPUT_BACKPRESSURE_REGRESSION
+e2e_section "Open but stalled output consumers cannot prevent signal shutdown"
+/usr/bin/python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_OUTPUT_BACKPRESSURE_BASELINE:-}" <<'PY' || e2e_fail "output backpressure regression failed; inspect retained captures"
+import array
+import fcntl
+import hashlib
+import json
+import os
+import select
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+assert sys.platform == 'linux', 'output backpressure qualification requires Linux pipe sizing and FIONREAD'
+root = Path(tempfile.mkdtemp(prefix='output-backpressure-', dir=sys.argv[2]))
+print(f'  retained output backpressure fixtures={root}', flush=True)
+holder_code = '''import json,socket,sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());accepted,_=server.accept()
+print(json.dumps({'endpoints':[[*s.getsockname(),*s.getpeername()] for s in [client,accepted]]}),flush=True)
+sys.stdin.read(1)
+'''
+holder = subprocess.Popen(['/usr/bin/python3', '-u', '-c', holder_code, 'claude', 'x' * 32768],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+monitor = None
+
+def queued(fd):
+    available = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, available, True)
+    return available[0]
+
+def records(path):
+    if not path.exists(): return []
+    return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')]
+
+try:
+    assert select.select([holder.stdout], [], [], 5)[0], 'socket holder did not become ready'
+    manifest = json.loads(holder.stdout.readline())
+    expected = {(holder.pid, 'tcp', *endpoint) for endpoint in manifest['endpoints']}
+    assert len(expected) == 2, 'holder did not establish two distinct TCP endpoints'
+    (root / 'holder.json').write_text(json.dumps({'pid': holder.pid, 'benign_argument_bytes': 32768, **manifest}, indent=2))
+    variants = []
+    if sys.argv[3]: variants.append(('baseline', str(Path(sys.argv[3]).resolve()), True))
+    variants.append(('candidate', str(Path(sys.argv[1]).resolve()), False))
+    for variant, binary, baseline in variants:
+        assert Path(binary).is_file() and os.access(binary, os.X_OK), f'{variant}: missing executable {binary}'
+        cases = [
+            ('stdout', True, False, False),
+            ('stdout-and-stderr', True, True, False),
+            ('stderr-alert-bell', False, True, False),
+        ]
+        if not baseline:
+            # The adapter must preserve an inherited nonblocking descriptor,
+            # as well as restore the blocking descriptors used above.
+            cases.append(('stdout-inherited-nonblocking', True, False, True))
+        for name, blocked_stdout, blocked_stderr, initially_nonblocking in cases:
+            case = root / f'{variant}-{name}'; case.mkdir()
+            database = case / 'events.sqlite'
+            logfile = case / 'file.jsonl'
+            pipes = {}
+            files = []
+            captured = {}
+            monitor = None
+            result = {'variant': variant, 'case': name, 'binary': binary,
+                      'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(), 'pipes': {}}
+
+            def make_pipe(stream, prefill=False):
+                read_fd, write_fd = os.pipe()
+                capacity = fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, 4096)
+                assert capacity == 4096, f'{name}: expected a 4096-byte pipe, received {capacity}'
+                if initially_nonblocking:
+                    fcntl.fcntl(write_fd, fcntl.F_SETFL, fcntl.fcntl(write_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+                initial = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+                if prefill:
+                    assert os.write(write_fd, b'p' * capacity) == capacity
+                pipes[stream] = (read_fd, write_fd, initial, capacity)
+                captured[stream] = bytearray()
+                result['pipes'][stream] = {'capacity': capacity, 'initial_flags': initial, 'prefilled': prefill}
+                return write_fd
+
+            def database_state():
+                conn = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1)
+                try:
+                    conn.execute('BEGIN')
+                    return {'events': conn.execute('SELECT count(*) FROM events').fetchone()[0],
+                            'sessions': conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchall()}
+                finally:
+                    conn.close()
+
+            def save_result():
+                (case / 'result.json').write_text(json.dumps(result, indent=2))
+
+            try:
+                assert holder.poll() is None, f'{name}: real socket holder exited early'
+                if blocked_stdout:
+                    output = make_pipe('stdout')
+                else:
+                    output = (case / 'stdout.txt').open('wb'); files.append(output)
+                if blocked_stderr:
+                    errors = make_pipe('stderr', prefill=True)
+                else:
+                    errors = (case / 'stderr.txt').open('wb'); files.append(errors)
+                command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
+                    '--no-banner', '--domain-mode', 'ptr', '--interval-ms', '20', '--stats-interval-ms', '0',
+                    '--sqlite', str(database), '--log-file', str(logfile), '--log-format', 'json',
+                    '--db-batch-size', '200', '--db-flush-ms', '60000', '--db-queue-max', '1000', '--color', 'never']
+                if blocked_stdout:
+                    command.append('--json')
+                else:
+                    # Avoid startup notes so the full stderr is reached by a
+                    # real endpoint's pretty alert, followed by its bell write.
+                    command.extend(['--alert-unknown-domain', '--alert-bell', '--alert-cooldown-ms', '600000'])
+                result['command'] = command
+                save_result()
+                monitor = subprocess.Popen(command, stdout=output, stderr=errors)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    assert monitor.poll() is None, f'{variant}-{name}: observer exited before the stalled write'
+                    if blocked_stdout:
+                        ready = queued(pipes['stdout'][0]) == pipes['stdout'][3]
+                    else:
+                        ready = sum(row.get('event') == 'connect' for row in records(logfile)) == 1
+                    if ready: break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError(f'{variant}-{name}: output did not reach the deliberately full pipe')
+                for stream, (read_fd, write_fd, _, capacity) in pipes.items():
+                    amount = queued(read_fd)
+                    assert amount == capacity, f'{variant}-{name}: {stream} pipe was not full'
+                    result['pipes'][stream]['queued_before_signal'] = amount
+                    result['pipes'][stream]['flags_during_backpressure'] = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+                result['before_signal'] = database_state()
+                assert result['before_signal']['events'] == 0 and result['before_signal']['sessions'][0][0] is None, \
+                    f'{variant}-{name}: fixture did not block inside the first observed endpoint'
+                if not blocked_stdout:
+                    assert not any(row.get('type') == 'alert' for row in records(logfile)), \
+                        'pretty alert was not blocked before its durable receipt'
+                save_result()
+                monitor.send_signal(signal.SIGTERM)
+                sent = time.monotonic()
+                try:
+                    monitor.wait(timeout=6.25)
+                    still_running = False
+                except subprocess.TimeoutExpired:
+                    still_running = True
+                result['wait_seconds'] = time.monotonic() - sent
+                result['still_running_after_signal'] = still_running
+                result['after_wait'] = database_state()
+                result['drained_before_exit'] = False
+                save_result()
+                if baseline:
+                    assert still_running and result['after_wait']['sessions'][0][0] is None, \
+                        f'{name}: baseline did not reproduce its blocked, unfinalized shutdown'
+                    assert result['after_wait']['events'] == 0, 'baseline unexpectedly accounted for the blocked endpoint'
+                    # Retain every parent write descriptor until the observer
+                    # exits, so its shared file-status flags remain inspectable.
+                    result['drained_before_exit'] = True
+                    save_result()
+                    deadline = time.monotonic() + 15
+                    while monitor.poll() is None or any(queued(pipe[0]) for pipe in pipes.values()):
+                        assert time.monotonic() < deadline, f'{name}: baseline failed to finish after readers resumed'
+                        ready = select.select([pipe[0] for pipe in pipes.values()], [], [], 0.05)[0]
+                        for stream, (read_fd, _, _, _) in pipes.items():
+                            if read_fd in ready: captured[stream].extend(os.read(read_fd, 65536))
+                    assert monitor.wait(timeout=5) == 0, 'baseline did not finish normally after output was drained'
+                else:
+                    assert not still_running, f'{name}: SIGTERM could not finalize while the reader remained stalled'
+                    assert monitor.returncode == (1 if blocked_stdout else 0), \
+                        f'{name}: incorrect cancellation status {monitor.returncode}'
+                    assert result['after_wait']['sessions'][0][0], 'candidate exited without finalizing its session'
+                result['exit_code'] = monitor.returncode
+                for stream, (read_fd, write_fd, initial, _) in pipes.items():
+                    final = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+                    result['pipes'][stream]['final_flags'] = final
+                    assert final == initial, f'{name}: {stream} changed inherited file-status flags: {initial:#x} -> {final:#x}'
+                save_result()
+                # Only now release the retained writers and consume the pipes.
+                # The candidate has already exited without any reader progress.
+                for stream, (read_fd, write_fd, initial, capacity) in list(pipes.items()):
+                    os.close(write_fd)
+                    pipes[stream] = (read_fd, None, initial, capacity)
+                    while (chunk := os.read(read_fd, 65536)):
+                        captured[stream].extend(chunk)
+                    (case / f'{stream}.bin').write_bytes(captured[stream])
+                for file in files: file.close()
+                if baseline and not blocked_stdout:
+                    assert b'[ALERT]' in captured['stderr'] and b'\x07' in captured['stderr'], \
+                        'baseline did not resume the blocked pretty alert and bell'
+
+                raw = logfile.read_bytes()
+                assert raw.endswith(b'\n'), f'{name}: incomplete durable log record'
+                output_records = [json.loads(line) for line in raw.splitlines()]
+                events = [row for row in output_records if row.get('event') == 'connect']
+                summaries = [row['summary'] for row in output_records if 'summary' in row]
+                assert len(events) == 2 and len(summaries) == 1, f'{name}: lost events or final summary in the file log'
+                assert all('x' * 32768 in row['cmdline'] for row in events), 'large benign argv was absent from the observed events'
+                assert {(row['pid'], row['proto'], *row['local'].split(':'), *row['remote'].split(':')) for row in events} == {
+                    (pid, proto, local_ip, str(local_port), remote_ip, str(remote_port))
+                    for pid, proto, local_ip, local_port, remote_ip, remote_port in expected}, 'file endpoint identities differ from held sockets'
+                summary = summaries[0]
+                result['summary'] = summary
+                assert summary['connects'] == summary['active'] == summary['peak_active'] == 2 and summary['closes'] == 0, summary
+                assert summary['stdout_failed'] == (blocked_stdout and not baseline), summary
+                assert not summary['log_failed'] and summary['observation_errors'] == 0, summary
+                accounting = summary['sqlite']
+                assert accounting['observed'] == accounting['persisted'] == 2 and summary['sqlite_dropped'] == 0, accounting
+                assert not accounting['failed'] and all(accounting[key] == 0 for key in ('queue_lost', 'write_lost', 'metadata_lost')), accounting
+                alerts = [row for row in output_records if row.get('type') == 'alert']
+                assert len(alerts) == (0 if blocked_stdout else 1), f'{name}: required pretty alert/bell was not exercised'
+                assert summary['alerts'] == len(alerts)
+                if alerts: assert alerts[0]['kind'] == 'unknown_domain'
+                with sqlite3.connect(database) as conn:
+                    stored = conn.execute("SELECT pid,proto,local_ip,local_port,remote_ip,remote_port FROM events WHERE event='connect'").fetchall()
+                    assert len(stored) == 2 and set(stored) == expected, f'{name}: durable endpoint identities differ from held sockets'
+                    assert conn.execute('SELECT count(*) FROM events').fetchone()[0] == 2
+                    assert conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchone()[1:] == (2, 0)
+                    assert conn.execute('SELECT end_ts FROM sessions').fetchone()[0], 'session finalization missing'
+                    receipts = [row[0] for row in conn.execute('SELECT alert_json FROM events WHERE alert=1 ORDER BY id')]
+                    emitted = [line.decode() for line in raw.splitlines() if json.loads(line).get('type') == 'alert']
+                    assert receipts == emitted, f'{name}: blocked stderr lost or changed its durable alert receipt'
+                    assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone() == (2, 2, 0, 0, 0, 0)
+                    assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+                result['passed'] = True
+                save_result()
+                print(f'  PASS {variant}-{name}: full open pipe, signal wait={result["wait_seconds"]:.3f}s, '
+                      f'exit={monitor.returncode}, durable2, stdout_failed={summary["stdout_failed"]}, inherited flags restored', flush=True)
+            except BaseException as error:
+                result['failure'] = str(error)
+                save_result()
+                raise
+            finally:
+                if monitor is not None and monitor.poll() is None:
+                    monitor.kill(); monitor.wait(timeout=5)
+                if not result.get('passed'):
+                    # Failed readiness must retain the diagnostic which may
+                    # have filled stderr, without advancing a reader before
+                    # the asserted shutdown deadline or concealing a failure.
+                    result['cleanup_exit_code'] = None if monitor is None else monitor.returncode
+                    for stream, (read_fd, write_fd, _, _) in pipes.items():
+                        result['pipes'][stream]['queued_at_cleanup'] = queued(read_fd)
+                        if write_fd is not None:
+                            result['pipes'][stream]['flags_at_cleanup'] = fcntl.fcntl(write_fd, fcntl.F_GETFL)
+                        while (amount := queued(read_fd)):
+                            captured[stream].extend(os.read(read_fd, amount))
+                        (case / f'{stream}-at-cleanup.bin').write_bytes(captured[stream])
+                    save_result()
+                for read_fd, write_fd, _, _ in pipes.values():
+                    if write_fd is not None: os.close(write_fd)
+                    os.close(read_fd)
+                for file in files: file.close()
+finally:
+    if holder.poll() is None:
+        holder.stdin.write(b'q'); holder.stdin.flush()
+        try: holder.wait(timeout=5)
+        except subprocess.TimeoutExpired: holder.kill(); holder.wait(timeout=5)
+    holder.stdin.close(); holder.stdout.close(); holder.stderr.close()
+PY
+# END OUTPUT_BACKPRESSURE_REGRESSION
+
 # =============================================================================
 # Summary
 # =============================================================================
