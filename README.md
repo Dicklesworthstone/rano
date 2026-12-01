@@ -124,6 +124,14 @@ An unresolved latest release or failed archive download exits unsuccessfully; th
 
 Archive installation requires a valid SHA256 using `sha256sum` or stock macOS `shasum`, a supported regular-file archive layout and a binary whose reported version matches the selected release. `--artifact-url`, `--checksum` and `--checksum-url` support explicit archives and checksum sidecars. Candidates are verified before installation, and verification failures return nonzero; prior destination bytes and temporary/source files are retained for recovery. `--quiet` suppresses ordinary output, and startup files are changed only with explicit `--easy-mode`. The updater completes its installer download before execution and passes custom OWNER/REPO and literal arguments to the installer process.
 
+Both archive and source installs stage the executable beside the destination,
+verify the staged bytes and version, and run the requested self-test before an
+atomic rename activates it. A failed copy, failed verification, or interruption
+before activation leaves the installed executable untouched. A previous
+executable is copied into retained recovery files before replacement, and failed
+staging files are also retained. Readers of the installed path see a complete
+old or new executable throughout activation.
+
 ### Platform support
 
 Native monitoring has two backends with the same events and output:

@@ -53,6 +53,52 @@ sha256_file() {
   fi
 }
 
+install_verified_binary() {
+  # The lock directory is inside DEST, so promotion is a same-filesystem
+  # rename. A failed or interrupted copy must never truncate the live binary.
+  local staged="$LOCK_DIR/rano"
+  local staged_checksum staged_version
+  if { [ -e "$DEST/rano" ] || [ -L "$DEST/rano" ]; } && [ ! -f "$DEST/rano" ]; then
+    err "Install destination is not a regular file: $DEST/rano"
+    return 1
+  fi
+  if ! install -m 0755 "$BIN" "$staged"; then
+    err "Could not stage the new executable; previous installation is unchanged"
+    return 1
+  fi
+  staged_checksum=$(sha256_file "$staged") || return 1
+  if [ "$staged_checksum" != "$BINARY_SHA256" ]; then
+    err "Staged executable checksum mismatch; previous installation is unchanged"
+    return 1
+  fi
+  staged_version=$("$staged" --version) || {
+    err "Staged executable --version failed; previous installation is unchanged"
+    return 1
+  }
+  if [ "$staged_version" != "$VERSION_OUTPUT" ]; then
+    err "Staged executable version changed; previous installation is unchanged"
+    return 1
+  fi
+  if [ "$VERIFY" -eq 1 ]; then
+    "$staged" --help >/dev/null || {
+      err "Staged executable self-test failed; previous installation is unchanged"
+      return 1
+    }
+  fi
+  if [ -e "$DEST/rano" ]; then
+    cp -p "$DEST/rano" "$TMP/previous-rano" || {
+      err "Could not preserve the previous executable; installation is unchanged"
+      return 1
+    }
+  fi
+  # Target the parent directory so an unexpected directory at DEST/rano cannot
+  # turn promotion into a successful install at DEST/rano/rano.
+  mv -f "$staged" "$DEST/" || {
+    err "Could not activate the new executable; previous installation is unchanged"
+    return 1
+  }
+}
+
 require_value() {
   if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then
     err "$1 requires a value"
@@ -381,9 +427,7 @@ PY
     err "Source binary version '$VERSION_OUTPUT' does not match $VERSION"; exit 1
   fi
   BINARY_SHA256=$(sha256_file "$BIN")
-  if [ "$VERIFY" -eq 1 ]; then "$BIN" --help >/dev/null || { err "Source self-test failed"; exit 1; }; fi
-  if [ -e "$DEST/rano" ]; then cp -p "$DEST/rano" "$TMP/previous-rano"; fi
-  install -m 0755 "$BIN" "$DEST/rano"
+  install_verified_binary
   ok "Installed to $DEST/rano (source $SOURCE_COMMIT; $VERSION_OUTPUT; sha256=$BINARY_SHA256)"
   maybe_add_path
   if [ "$VERIFY" -eq 1 ]; then
@@ -432,10 +476,8 @@ fi
 [ -f "$BIN" ] && [ -x "$BIN" ] || { err "Binary not found in supported archive layout"; exit 1; }
 VERSION_OUTPUT=$("$BIN" --version) || { err "Downloaded binary --version failed"; exit 1; }
 [ "$VERSION_OUTPUT" = "rano ${VERSION#v}" ] || { err "Downloaded binary version '$VERSION_OUTPUT' does not match $VERSION"; exit 1; }
-if [ "$VERIFY" -eq 1 ]; then "$BIN" --help >/dev/null || { err "Downloaded binary self-test failed"; exit 1; }; fi
 BINARY_SHA256=$(sha256_file "$BIN")
-if [ -e "$DEST/rano" ]; then cp -p "$DEST/rano" "$TMP/previous-rano"; fi
-install -m 0755 "$BIN" "$DEST/rano"
+install_verified_binary
 ok "Installed to $DEST/rano ($VERSION_OUTPUT; archive sha256=$ACTUAL_CHECKSUM; binary sha256=$BINARY_SHA256)"
 maybe_add_path
 

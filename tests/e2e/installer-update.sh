@@ -64,7 +64,7 @@ def run(label,args,success,extra=None,path=None):
     if success:
         assert hashlib.sha256(existing.read_bytes()).hexdigest()==hashlib.sha256(binary.read_bytes()).hexdigest(),'installed bytes differ from the actual compiled artifact'
         assert subprocess.check_output([str(existing),'--version'],text=True).strip()==f'rano {version}','installed executable version differs'
-    else:assert existing.read_text()=='preserved previous operator fixture\n',f'{label}: failed verification overwrote the prior fixture'
+    else:assert existing.read_bytes()==b'preserved previous operator fixture\n',f'{label}: failed verification overwrote the prior fixture'
     assert not (destination/'.rano-install.lock').exists(),f'{label}: own lock was not retained/released'
     return result
 base=['--version','v'+version,'--artifact-url',archive.as_uri(),'--checksum',digest,'--no-gum']
@@ -160,7 +160,9 @@ fake_cargo.write_text('''#!/usr/bin/env python3
 import json,os,pathlib,shutil,sys
 open(os.environ['CARGO_CAPTURE'],'a').write(json.dumps({'args':sys.argv[1:],'cwd':os.getcwd(),'target_dir':os.environ.get('CARGO_TARGET_DIR')})+'\\n')
 target=pathlib.Path(os.environ['CARGO_TARGET_DIR'])/'custom-triple'/'release'/'rano';target.parent.mkdir(parents=True,exist_ok=True)
-shutil.copy2(os.environ['REAL_RANO_FIXTURE'],target)
+# The preserved input may be read-only; a Cargo output remains executable and
+# replaceable by the next invocation of this controlled artifact-path seam.
+shutil.copyfile(os.environ['REAL_RANO_FIXTURE'],target);target.chmod(0o755)
 print(json.dumps({'reason':'compiler-artifact','target':{'name':'rano','kind':['bin']},'executable':str(target)}))
 ''');fake_cargo.chmod(0o755)
 source_env={'GIT_CAPTURE':str(git_capture),'CARGO_CAPTURE':str(cargo_capture),'REAL_RANO_FIXTURE':str(binary),'CARGO_TARGET_DIR':str(root/'redirected target')}
@@ -179,6 +181,54 @@ git_calls=list(map(json.loads,git_capture.read_text().splitlines()))
 assert any('fetch' in call and call[-1]=='refs/tags/v'+version for call in git_calls),'source install ignored the selected release tag'
 run('nonexistent-tag-seam',['--from-source','--version','v99.0.0','--quiet'],False,extra={**source_env,'MISSING_SOURCE_REF':'1'},path=source_path)
 run('source-version-mismatch-seam',['--from-source','--version','v99.0.0','--quiet'],False,extra=source_env,path=source_path)
+
+# Exercise failures after the verified artifact is ready, while the real
+# platform install command copies it. Limit only that command's file writes;
+# downloads, extraction, and the prior executable are not test substitutes.
+fault_tools=root/'copy-fault-tools';fault_tools.mkdir()
+fault_install=fault_tools/'install'
+fault_install.write_text('#!'+sys.executable+'''\nimport json,os,pathlib,resource,signal,subprocess,sys
+mode=os.environ['INSTALL_COPY_FAULT']
+capture=pathlib.Path(os.environ['INSTALL_COPY_CAPTURE'])
+if mode=='file-size-limit':
+    resource.setrlimit(resource.RLIMIT_FSIZE,(4096,4096))
+    signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
+result=subprocess.run([os.environ['REAL_INSTALL_COMMAND'],*sys.argv[1:]],restore_signals=False)
+destination=pathlib.Path(sys.argv[-1])
+record={'mode':mode,'args':sys.argv[1:],'returncode':result.returncode,
+        'copied_bytes':destination.stat().st_size if destination.exists() else None}
+capture.write_text(json.dumps(record))
+if result.returncode:sys.exit(1)
+if mode=='corrupt-copy':
+    with destination.open('r+b') as output:
+        output.seek(-1,2);last=output.read(1);output.seek(-1,2)
+        output.write(bytes([last[0]^1]))
+elif mode=='interrupt-copy':
+    os.kill(os.getppid(),signal.SIGTERM)
+''')
+fault_install.chmod(0o755)
+for route in ('archive','source'):
+    for fault in ('file-size-limit','corrupt-copy','interrupt-copy'):
+        label=f'{route}-{fault}'
+        fault_capture=root/f'{label}-copy.json'
+        fault_env={'INSTALL_COPY_FAULT':fault,'INSTALL_COPY_CAPTURE':str(fault_capture),
+                   'REAL_INSTALL_COMMAND':shutil.which('install')}
+        args=base+['--verify','--quiet']
+        fault_path=str(fault_tools)+os.pathsep+os.environ['PATH']
+        if route=='source':
+            fault_env.update(source_env)
+            args=['--from-source','--ref','reviewed-branch','--verify','--quiet']
+            fault_path=str(fault_tools)+os.pathsep+source_path
+        result=run(label,args,False,extra=fault_env,path=fault_path)
+        assert fault_capture.exists(),f'{label}: fixture never reached the actual install copy'
+        receipt=json.loads(fault_capture.read_text())
+        if fault=='file-size-limit':
+            assert receipt['returncode']!=0 and receipt['copied_bytes']==4096,receipt
+        else:
+            assert receipt['returncode']==0 and receipt['copied_bytes']==binary.stat().st_size,receipt
+        if fault=='corrupt-copy':
+            assert 'Staged executable checksum mismatch' in result.stderr,result.stderr
+        print(f'PASS {label}: actual copy fault leaves previous destination intact',flush=True)
 print('PASS actual archive/checksum/install/version/quiet/shasum; missing/truncated/mismatched/broken/argument failures preserve prior fixture; controlled release-resolution refusal',flush=True)
 print('PASS controlled Git/Cargo seams: exact branch/tag/commit routing and actual Cargo executable path; absent refs/version mismatches refuse. No Rust source-build qualification claimed.',flush=True)
 PY
