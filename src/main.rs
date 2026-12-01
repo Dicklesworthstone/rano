@@ -20,8 +20,6 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
-#[cfg(not(target_os = "macos"))]
-use std::io::Read;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::net::IpAddr;
 #[cfg(any(test, not(target_os = "macos")))]
@@ -2032,6 +2030,12 @@ fn is_credential_url_parameter(name: &str) -> bool {
 fn credential_url_prefix(token: &str) -> Option<&str> {
     let scheme_end = token.find("://")?;
     let scheme_start = token[..scheme_end].find('=').map_or(0, |index| index + 1);
+    // A shell command before an assignment may already contain credentials.
+    // Let the composite-argument rule mask that complete command instead of
+    // retaining its prefix while masking only the final URL.
+    if token[..scheme_start].contains(char::is_whitespace) {
+        return None;
+    }
     let scheme = &token[scheme_start..scheme_end];
     if !scheme
         .as_bytes()
@@ -8873,10 +8877,19 @@ fn process_task_ids(process_dir: &Path, pid: u32) -> Result<Vec<u32>, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_task_stat(task_dir: &Path, tid: u32) -> Option<ProcStat> {
+struct TaskStat {
+    process: ProcStat,
+    terminal: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_task_stat(task_dir: &Path, tid: u32) -> Option<TaskStat> {
     let content = fs::read(task_dir.join("stat")).ok()?;
-    let stat = parse_proc_stat(&String::from_utf8_lossy(&content))?;
-    (stat.identity.pid == tid).then_some(stat)
+    let (process, state) = parse_proc_stat_fields(&String::from_utf8_lossy(&content))?;
+    (process.identity.pid == tid).then_some(TaskStat {
+        process,
+        terminal: matches!(state, b'Z' | b'X' | b'x'),
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -8900,7 +8913,14 @@ fn scan_process_task_inodes(
             ));
             continue;
         };
-        observed_tasks.push((task_dir.clone(), before.identity));
+        observed_tasks.push((task_dir.clone(), before.process.identity));
+        // A main thread may exit while its workers continue using the process's
+        // sockets. Terminal tasks have released their descriptors and namespace
+        // references; those absent links are not an access failure. Still check
+        // their identities and the complete task set at the end of this scan.
+        if before.terminal {
+            continue;
+        }
         match (
             own_namespace.as_ref(),
             fs::read_link(task_dir.join("ns/net")),
@@ -8960,7 +8980,9 @@ fn scan_process_task_inodes(
                 )),
             }
         }
-        if read_task_stat(&task_dir, *tid).map(|stat| stat.identity) != Some(before.identity) {
+        if read_task_stat(&task_dir, *tid).map(|stat| stat.process.identity)
+            != Some(before.process.identity)
+        {
             errors.push(format!(
                 "PID {pid} task {tid} identity changed or became unreadable during fd scan; socket ownership rejected"
             ));
@@ -8979,7 +9001,7 @@ fn scan_process_task_inodes(
         Err(error) => errors.push(error),
     }
     for (task_dir, before) in observed_tasks {
-        if read_task_stat(&task_dir, before.pid).map(|stat| stat.identity) != Some(before) {
+        if read_task_stat(&task_dir, before.pid).map(|stat| stat.process.identity) != Some(before) {
             errors.push(format!(
                 "PID {pid} task {} changed before fd scan completed; socket observations incomplete",
                 before.pid
@@ -9308,14 +9330,64 @@ fn decode_argv(data: &[u8]) -> Vec<String> {
 
 #[cfg(not(target_os = "macos"))]
 fn read_argv(pid: u32) -> Option<Vec<String>> {
-    let path = format!("/proc/{}/cmdline", pid);
-    let mut data = Vec::new();
-    if let Ok(mut file) = fs::File::open(path) {
-        if file.read_to_end(&mut data).is_ok() {
-            return Some(decode_argv(&data));
-        }
+    read_process_argv(&PathBuf::from(format!("/proc/{pid}")), pid, |path| {
+        fs::read(path).ok().map(|data| decode_argv(&data))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_process_argv(
+    process_dir: &Path,
+    pid: u32,
+    mut read: impl FnMut(&Path) -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    // An inaccessible command line must remain an observation failure. Only a
+    // successful empty read can be the normal consequence of leader exit.
+    let direct = read(&process_dir.join("cmdline"))?;
+    if !direct.is_empty() {
+        return Some(direct);
     }
-    None
+    let leader = read_task_stat(process_dir, pid)?;
+    if !leader.terminal {
+        return Some(direct);
+    }
+    let tasks = process_task_ids(process_dir, pid).ok()?;
+    let mut terminal_tasks = Vec::new();
+    for tid in &tasks {
+        if *tid == pid {
+            continue;
+        }
+        // Kernel task-directory membership establishes the same thread group;
+        // a numeric /proc/TID lookup alone would not establish that relationship.
+        let task_dir = process_dir.join("task").join(tid.to_string());
+        let before = read_task_stat(&task_dir, *tid)?;
+        if before.terminal {
+            terminal_tasks.push((task_dir, before.process.identity));
+            continue;
+        }
+        let argv = read(&task_dir.join("cmdline"))?;
+        let after = read_task_stat(&task_dir, *tid)?;
+        let leader_after = read_task_stat(process_dir, pid)?;
+        return (after.process.identity == before.process.identity
+            && !after.terminal
+            && leader_after.process == leader.process
+            && leader_after.terminal)
+            .then_some(argv);
+    }
+    // All tasks have exited. Do not turn an unreadable or changing worker set
+    // into an empty command line and silently lose pattern/provider selection.
+    let leader_after = read_task_stat(process_dir, pid)?;
+    if leader_after.process != leader.process
+        || !leader_after.terminal
+        || process_task_ids(process_dir, pid).ok()? != tasks
+        || terminal_tasks.into_iter().any(|(task_dir, identity)| {
+            read_task_stat(&task_dir, identity.pid)
+                .is_none_or(|task| task.process.identity != identity || !task.terminal)
+        })
+    {
+        return None;
+    }
+    Some(direct)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -9327,6 +9399,10 @@ fn read_proc_stat(pid: u32) -> Option<ProcStat> {
 }
 
 fn parse_proc_stat(content: &str) -> Option<ProcStat> {
+    parse_proc_stat_fields(content).map(|(stat, _)| stat)
+}
+
+fn parse_proc_stat_fields(content: &str) -> Option<(ProcStat, u8)> {
     let (pid, rest) = content.split_once(' ')?;
     let pid = pid.parse::<u32>().ok()?;
     let rest = rest.strip_prefix('(')?;
@@ -9341,11 +9417,14 @@ fn parse_proc_stat(content: &str) -> Option<ProcStat> {
     }
     let ppid = fields.get(1)?.parse().ok()?;
     let start_time = fields.get(19)?.parse().ok()?;
-    Some(ProcStat {
-        identity: ProcessIdentity { pid, start_time },
-        ppid,
-        comm,
-    })
+    Some((
+        ProcStat {
+            identity: ProcessIdentity { pid, start_time },
+            ppid,
+            comm,
+        },
+        fields[0].as_bytes()[0],
+    ))
 }
 
 fn format_ownership_json(
@@ -17511,20 +17590,22 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn task_stat_fixture(path: &Path, tid: u32, state: &str, start_time: u64) {
+        let mut fields = vec!["0"; 20];
+        fields[0] = state;
+        fields[1] = "1";
+        let start_time = start_time.to_string();
+        fields[19] = &start_time;
+        fs::write(path, format!("{tid} (worker name) {}\n", fields.join(" "))).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     fn task_socket_fixture(process_dir: &Path, tid: u32, namespace: &str, inodes: Option<&[u64]>) {
         use std::os::unix::fs::symlink;
 
         let task = process_dir.join("task").join(tid.to_string());
         fs::create_dir_all(task.join("ns")).unwrap();
-        let mut fields = vec!["0"; 20];
-        fields[0] = "S";
-        fields[1] = "1";
-        fields[19] = "100";
-        fs::write(
-            task.join("stat"),
-            format!("{tid} (worker name) {}\n", fields.join(" ")),
-        )
-        .unwrap();
+        task_stat_fixture(&task.join("stat"), tid, "S", 100);
         symlink(namespace, task.join("ns/net")).unwrap();
         if let Some(inodes) = inodes {
             fs::create_dir(task.join("fd")).unwrap();
@@ -17601,6 +17682,132 @@ mod tests {
                 .unwrap_err()
                 .contains("omitted its selected identity")
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn task_socket_scan_skips_only_positively_terminal_tasks() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        let leader = process.join("task/42");
+        fs::create_dir_all(&leader).unwrap();
+        task_socket_fixture(&process, 43, "net:[same]", Some(&[101, 102]));
+        let namespace = Ok(PathBuf::from("net:[same]"));
+        for state in ["Z", "X", "x"] {
+            // A terminal leader has neither namespace links nor descriptors.
+            task_stat_fixture(&leader.join("stat"), 42, state, 100);
+            let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+            assert_eq!(inodes, HashSet::from([101, 102]));
+            assert!(errors.is_empty(), "{state}: {errors:?}");
+        }
+        task_stat_fixture(&leader.join("stat"), 42, "S", 100);
+        let (_, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        assert!(errors.iter().any(|error| error.contains("task 42")));
+        fs::write(leader.join("stat"), "unreadable identity").unwrap();
+        let (_, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        assert!(errors.iter().any(|error| error.contains("before fd scan")));
+
+        task_stat_fixture(&leader.join("stat"), 42, "Z", 100);
+        fs::write(process.join("task/43/stat"), "unreadable live worker").unwrap();
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        assert!(inodes.is_empty());
+        assert!(errors.iter().any(|error| error.contains("task 43")));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leader_argv_fixture() -> PathBuf {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        fs::write(process.join("cmdline"), "").unwrap();
+        task_stat_fixture(&process.join("stat"), 42, "Z", 100);
+        for (tid, state) in [(42, "Z"), (43, "S")] {
+            let task = process.join("task").join(tid.to_string());
+            fs::create_dir_all(&task).unwrap();
+            task_stat_fixture(&task.join("stat"), tid, state, 100);
+        }
+        fs::write(
+            process.join("task/43/cmdline"),
+            b"worker\0--provider=claude\0--password\0FAKE WORDS\0",
+        )
+        .unwrap();
+        process
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn leader_exit_arguments_come_from_a_verified_live_group_member() {
+        let process = leader_argv_fixture();
+        let read = |path: &Path| fs::read(path).ok().map(|data| decode_argv(&data));
+        let argv = read_process_argv(&process, 42, read).unwrap();
+        assert_eq!(
+            argv,
+            ["worker", "--provider=claude", "--password", "FAKE WORDS"]
+        );
+        assert_eq!(
+            provider_from_text("worker name", &argv.join(" "), &ProviderMatcher::default()),
+            Provider::Anthropic
+        );
+        // An ordinary live process can intentionally have an empty argv.
+        // Its workers must not override a successful direct observation.
+        task_stat_fixture(&process.join("stat"), 42, "S", 100);
+        assert_eq!(read_process_argv(&process, 42, read), Some(Vec::new()));
+        fs::write(process.join("cmdline"), b"direct\0--provider=codex\0").unwrap();
+        assert_eq!(
+            read_process_argv(&process, 42, read).unwrap(),
+            ["direct", "--provider=codex"]
+        );
+
+        let process = leader_argv_fixture();
+        // Explicit nonleader selection retains its own task scope.
+        fs::write(process.join("status"), "Tgid:\t99\n").unwrap();
+        assert_eq!(read_process_argv(&process, 42, read), Some(Vec::new()));
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        task_stat_fixture(&process.join("task/43/stat"), 43, "Z", 100);
+        assert_eq!(read_process_argv(&process, 42, read), Some(Vec::new()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn leader_exit_argument_fallback_preserves_read_and_identity_failures() {
+        let read = |path: &Path| fs::read(path).ok().map(|data| decode_argv(&data));
+        for inaccessible in ["cmdline", "task/43/cmdline"] {
+            let process = leader_argv_fixture();
+            let denied = process.join(inaccessible);
+            let mut paths = Vec::new();
+            assert!(
+                read_process_argv(&process, 42, |path| {
+                    paths.push(path.to_path_buf());
+                    (path != denied).then(|| read(path)).flatten()
+                })
+                .is_none()
+            );
+            assert_eq!(paths.last(), Some(&denied));
+        }
+        for (path, pid, state, start_time) in [
+            ("task/43/stat", 43, "S", 101),
+            ("task/43/stat", 44, "S", 100),
+            ("task/43/stat", 43, "Z", 100),
+            ("stat", 42, "Z", 101),
+            ("stat", 42, "S", 100),
+        ] {
+            let process = leader_argv_fixture();
+            assert!(
+                read_process_argv(&process, 42, |argument_path| {
+                    let result = read(argument_path);
+                    if argument_path == process.join("task/43/cmdline") {
+                        task_stat_fixture(&process.join(path), pid, state, start_time);
+                    }
+                    result
+                })
+                .is_none(),
+                "accepted changed {path}, pid={pid}, state={state}, start_time={start_time}"
+            );
+        }
+        let process = leader_argv_fixture();
+        fs::write(process.join("task/43/stat"), "unreadable live worker").unwrap();
+        assert!(read_process_argv(&process, 42, read).is_none());
+        fs::write(process.join("status"), "invalid thread group").unwrap();
+        assert!(read_process_argv(&process, 42, read).is_none());
     }
 
     #[test]
@@ -21335,6 +21542,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn requested_fifo_log_requires_reader_and_preserves_records() {
+        use std::io::Read;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -26873,6 +27081,7 @@ mod tests {
             "curl 'https://example.test/?page=one&access_token=quiet-azalea'",
             "curl \"https://example.test/?page=one&access_token=quiet-azalea\"",
             "curl '--url=https://example.test/?page=one&access_token=quiet-azalea'",
+            "curl --password quiet '--url=https://example.test/?page=one&access_token=quiet-azalea'",
             "curl 'https://example.test/#/callback?view=full&client_secret=quiet-azalea'",
         ] {
             assert_eq!(

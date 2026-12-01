@@ -149,6 +149,10 @@ Target-specific visibility failures during monitoring remain explicit observatio
 Selecting a Linux process includes sockets in all its worker threads, including
 threads with independent descriptor tables. A socket shared by several threads
 is counted once for that process, and provider attribution stays with the process.
+If the main thread exits while workers continue, rano reads the shared command
+line from a verified surviving thread and keeps observing sockets under the
+original process PID. An exited thread's absent descriptor and namespace links
+do not make the surviving workers unobservable.
 An explicit nonleader thread ID keeps its narrower, single-thread descriptor
 scope. Detected task changes or inaccessible tables make the poll incomplete;
 earlier socket episodes remain open until a later complete observation can

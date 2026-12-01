@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Keep observing Linux worker sockets after their main thread exits. Recover
+  shared arguments from a verified surviving task and skip only confirmed
+  terminal task descriptor tables, preserving group identity, provider matching
+  and real socket lifetimes without inventing closes during leader exit.
 - Retain completed sessions' observation quality alongside SQLite accounting.
   Reports expose incomplete polls, observation errors and final capture/PTR
   health even after a later successful poll; legacy or unfinished sessions stay

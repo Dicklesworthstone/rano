@@ -1454,6 +1454,223 @@ else
 fi
 # END THREAD_SOCKET_OWNERSHIP_REGRESSION
 
+# BEGIN LEADER_EXIT_REGRESSION
+e2e_section "Linux process observation after main-thread exit"
+if [[ "$(uname -s)" == "Linux" ]]; then
+python3 - "$RANO" "$E2E_OUTPUT_DIR" <<'PY' || e2e_fail "leader exit regression failed; inspect retained evidence"
+import hashlib
+import json
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+root = Path(tempfile.mkdtemp(prefix='leader-exit-', dir=sys.argv[2]))
+print(f'  retained leader exit fixtures={root}', flush=True)
+holder_code = r'''
+import ctypes,json,os,queue,socket,sys,threading,time
+ready=queue.Queue();handoff=threading.Event()
+def worker():
+    tid=threading.get_native_id();sockets=[]
+    def open_pair():
+        listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+        client=socket.create_connection(listener.getsockname());accepted,_=listener.accept()
+        listener.close();sockets.extend([client,accepted])
+    def state():
+        fields=open('/proc/%d/stat'%os.getpid()).read().rsplit(')',1)[1].split()
+        return {'pid':os.getpid(),'tid':tid,'leader_state':fields[0],'start_time':fields[19],
+            'inodes':[os.readlink('/proc/self/task/%d/fd/%d'%(tid,s.fileno()))[8:-1] for s in sockets],
+            'endpoints':[[*s.getsockname(),*s.getpeername()] for s in sockets]}
+    open_pair();ready.put(state());handoff.wait()
+    while state()['leader_state']!='Z':time.sleep(.001)
+    print(json.dumps({'kind':'leader_exited',**state()}),flush=True)
+    for line in sys.stdin:
+        command=line.strip()
+        if command=='proof':
+            sockets[0].sendall(b'alive');assert sockets[1].recv(5)==b'alive'
+        elif command=='close':
+            for sock in sockets:sock.close()
+            sockets.clear()
+        elif command=='open':
+            assert not sockets;open_pair()
+        elif command=='quit':os._exit(0)
+        else:raise AssertionError(command)
+        print(json.dumps({'kind':command,**state()}),flush=True)
+    os._exit(0)
+threading.Thread(target=worker).start()
+print(json.dumps({'kind':'ready',**ready.get(timeout=5)}),flush=True)
+if sys.stdin.readline().strip()!='leave':os._exit(1)
+handoff.set()
+libc=ctypes.CDLL(None);libc.pthread_exit.argtypes=[ctypes.c_void_p]
+libc.pthread_exit(None)
+'''
+
+def records(path):
+    if not path.exists():return []
+    return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')]
+
+def exercise(executable, label, selection, repaired):
+    executable=str(Path(executable).resolve(strict=True))
+    case=root/label;case.mkdir();marker='rano-leader-'+uuid.uuid4().hex+'-claude'
+    holder=subprocess.Popen(['python3','-u','-c',holder_code,marker],executable=sys.executable,
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+    monitor=None;database=case/'events.sqlite'
+    result={'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
+        'selection':selection,'repaired':repaired}
+    def receive():
+        assert select.select([holder.stdout],[],[],10)[0], f'{label}: holder did not respond'
+        return json.loads(holder.stdout.readline())
+    def command(value):
+        holder.stdin.write(value+'\n');holder.stdin.flush();return receive()
+    def events(kind):return [row for row in records(case/'stdout.jsonl') if row.get('event')==kind]
+    def poll():
+        with sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=1) as conn:
+            return conn.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+    def wait_until(predicate, description):
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            assert monitor.poll() is None, f'{label}: observer exited before {description}'
+            try:
+                if predicate():return
+            except sqlite3.OperationalError:pass
+            time.sleep(.01)
+        raise AssertionError(f'{label}: timed out waiting for {description}; '+(case/'stderr').read_text())
+    try:
+        ready=receive();result['ready']=ready
+        assert ready['kind']=='ready' and ready['pid']==holder.pid and ready['tid']!=holder.pid
+        selected=['--pattern',marker] if selection=='pattern' else ['--pid',str(holder.pid)]
+        if selection=='pid-only':selected+=['--no-descendants']
+        argv=[executable,'--no-config',*selected,'--no-dns','--no-banner','--json',
+            '--show-ancestry','--interval-ms','100','--stats-interval-ms','0',
+            '--db-flush-ms','10','--db-batch-size','1','--sqlite',str(database),
+            '--log-file',str(case/'file.jsonl'),'--log-format','json',
+            '--alert-max-connections','3','--alert-max-per-provider','3',
+            '--alert-duration-ms','1','--alert-cooldown-ms','0']
+        result['command']=argv
+        with (case/'stdout.jsonl').open('w') as output,(case/'stderr').open('w') as errors:
+            monitor=subprocess.Popen(argv,stdout=output,stderr=errors)
+            wait_until(lambda:len(events('connect'))==2 and poll()[1:]==(2,1),'initial two endpoints')
+            # Make the stable post-exit state the next sampled input, rather
+            # than depending on a poll landing inside the short exit syscall.
+            monitor.send_signal(signal.SIGSTOP)
+            wait_until(lambda:Path(f'/proc/{monitor.pid}/stat').read_text().rsplit(')',1)[1].split()[0]=='T',
+                'observer pause before leader exit')
+            old_poll=poll()[0];exited=command('leave');result['leader_exited']=exited
+            assert exited['kind']=='leader_exited' and exited['leader_state']=='Z'
+            assert exited['start_time']==ready['start_time'] and exited['inodes']==ready['inodes']
+            assert Path(f'/proc/{holder.pid}/cmdline').read_bytes()==b'', 'leader still has argv'
+            assert marker.encode() in Path(f'/proc/{holder.pid}/task/{ready["tid"]}/cmdline').read_bytes()
+            assert command('proof')['endpoints']==ready['endpoints'], 'worker sockets stopped carrying data'
+            monitor.send_signal(signal.SIGCONT)
+            if repaired:
+                wait_until(lambda:poll()[0]!=old_poll and poll()[1:]==(2,1),'healthy worker-only observation')
+                assert len(events('connect'))==2 and not events('close'), 'leader exit invented a socket episode'
+                assert not [row for row in records(case/'stdout.jsonl') if row.get('type')=='alert']
+            elif selection=='pattern':
+                wait_until(lambda:len(events('close'))==2 and poll()[1:]==(0,1),'baseline lost argv-pattern selection')
+            else:
+                wait_until(lambda:poll()[1:]==(2,0),'baseline permanently incomplete leader scan')
+
+            # A fresh observer must discover the same group even though its
+            # leader had already exited before the first process snapshot.
+            cold=subprocess.run([executable,'--no-config',*selected,'--once','--no-sqlite',
+                '--no-dns','--no-banner','--json','--show-ancestry','--stats-interval-ms','0'],
+                capture_output=True,text=True,timeout=10)
+            (case/'cold.jsonl').write_text(cold.stdout);(case/'cold.stderr').write_text(cold.stderr)
+            cold_rows=[row for row in map(json.loads,cold.stdout.splitlines()) if row.get('event')=='connect']
+            result['cold']={'exit_code':cold.returncode,'connects':len(cold_rows)}
+            assert len(cold_rows)==(2 if repaired else 0), result['cold']
+            assert cold.returncode==(0 if repaired or selection=='pattern' else 1), result['cold']
+            for row in cold_rows:
+                owner=json.loads(row['ownership_json'])
+                assert row['pid']==owner['pid']==owner['root_pid']==holder.pid
+                assert owner['start_time']==owner['root_start_time']==ready['start_time']
+                assert row['provider']=='anthropic' and owner['provider_origin']['pid']==holder.pid
+                assert owner['inode'] in ready['inodes']
+
+            old_poll=poll()[0];command('close')
+            if repaired:
+                wait_until(lambda:len(events('close'))==2 and poll()[1:]==(0,1),'first genuine close')
+            else:
+                wait_until(lambda:poll()[0]!=old_poll,'baseline post-close poll')
+                assert len(events('close'))==(2 if selection=='pattern' else 0)
+            reopened=command('open');result['reopened']=reopened
+            assert len(set(reopened['inodes']))==2 and set(reopened['inodes']).isdisjoint(ready['inodes'])
+            assert command('proof')['endpoints']==reopened['endpoints']
+            old_poll=poll()[0]
+            if repaired:
+                wait_until(lambda:len(events('connect'))==4 and poll()[1:]==(2,1),'new sockets after leader exit')
+            else:
+                wait_until(lambda:poll()[0]!=old_poll,'baseline post-reconnect poll')
+                assert len(events('connect'))==2, 'baseline unexpectedly discovered the new worker sockets'
+            command('close')
+            if repaired:
+                wait_until(lambda:len(events('close'))==4 and poll()[1:]==(0,1),'second genuine close')
+            monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+
+        live=records(case/'stdout.jsonl');summaries=[row['summary'] for row in live if 'summary' in row]
+        assert len(summaries)==1;summaries=summaries[0]
+        result.update(summary=summaries,exit_code=monitor.returncode)
+        event_rows=[row for row in live if 'event' in row]
+        assert [row for row in records(case/'file.jsonl') if 'event' in row]==event_rows
+        if repaired:
+            assert monitor.returncode==0 and summaries['observation_errors']==0, result
+            assert (summaries['connects'],summaries['closes'],summaries['active'],summaries['peak_active'])==(4,4,0,2)
+            alerts=[row for row in live if row.get('type')=='alert']
+            assert len(alerts)==summaries['alerts']==4 and all(row['kind']=='long_duration' for row in alerts)
+            episodes={}
+            for row in event_rows:
+                owner=json.loads(row['ownership_json'])
+                assert row['pid']==owner['pid']==owner['root_pid']==holder.pid
+                assert owner['start_time']==owner['root_start_time']==ready['start_time']
+                assert owner['provider_origin']['pid']==holder.pid and row['provider']=='anthropic'
+                assert [item['pid'] for item in owner['owners']]==[holder.pid]
+                episodes.setdefault(owner['observation_id'],[]).append(row['event'])
+            assert len(episodes)==4 and all(value==['connect','close'] for value in episodes.values())
+            with sqlite3.connect(database) as conn:
+                assert conn.execute('SELECT event,count(*) FROM events GROUP BY event ORDER BY event').fetchall()==[('close',4),('connect',4)]
+                assert conn.execute('SELECT DISTINCT pid,provider FROM events').fetchall()==[(holder.pid,'anthropic')]
+                assert conn.execute('SELECT end_ts,active_at_poll,poll_valid FROM sessions').fetchone()[0]
+                assert conn.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()==(0,1)
+                assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(8,8,0,0,0,0)
+                assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+        else:
+            assert (summaries['observation_errors']>0)==(selection!='pattern')
+            assert monitor.returncode==(0 if selection=='pattern' else 1)
+        result['passed']=True;(case/'result.json').write_text(json.dumps(result,indent=2))
+        proof=('four real endpoint episodes with group ownership, retained provider and durable true closes'
+            if repaired else 'lost cold/continued worker observations after a stable leader exit')
+        print(f'  PASS {label}: {proof}',flush=True)
+    except BaseException as error:
+        result['failure']=str(error);(case/'result.json').write_text(json.dumps(result,indent=2));raise
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGCONT);monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        if holder.poll() is None:
+            holder.stdin.write('quit\n');holder.stdin.flush()
+            try:holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        (case/'holder.stderr').write_text(holder.stderr.read())
+        holder.stdin.close();holder.stdout.close();holder.stderr.close()
+
+baseline=os.environ.get('RANO_LEADER_EXIT_BASELINE')
+for selection in ['pid','pid-only','pattern']:
+    if baseline:exercise(baseline,'baseline-'+selection,selection,False)
+    exercise(sys.argv[1],'candidate-'+selection,selection,True)
+PY
+else
+    e2e_info "SKIP leader exit fixture: requires Linux task descriptors"
+fi
+# END LEADER_EXIT_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E process ancestry tests passed"

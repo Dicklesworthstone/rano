@@ -42,7 +42,7 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'quiet cedar', 'small maple', 'gentle-birch', 'plain willow',
         'light oak', 'mellow pine', 'soft elm',
         'quiet-azalea', 'mild-wisteria', 'soft-linden', 'pale-juniper', 'calm-cypress',
-        'muted-holly']
+        'muted-holly', 'quiet-aspen']
 holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
                '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
@@ -59,6 +59,7 @@ holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[
                f'https://example.test/?page=one&x-amz-signature={fake[23]}',
                f'https://example.test/?page=one&code={fake[24]}',
                f"curl 'https://example.test/?page=one&access_token={fake[25]}'",
+               f"curl --password {fake[26]} '--url=https://example.test/?page=one&access_token={fake[20]}'",
                '--url=https://example.test/path@version',
                '--url=https://example.test/?page=one&view=full#chapter',
                '--url=https://example.test/?q=why?code=example',
