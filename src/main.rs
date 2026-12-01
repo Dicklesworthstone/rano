@@ -9095,6 +9095,34 @@ fn copy_domain_primary(
     evidence.offline = previous.offline;
 }
 
+/// Cache expiry or eviction limits new DNS associations; it does not erase a
+/// hostname already observed on this same socket episode. Keep the original
+/// evidence time and scope while exposing current cache uncertainty. An actual
+/// conflicting candidate or TLS conflict still invalidates the old selection.
+fn retain_observed_dns_evidence(
+    previous: Option<&pcap_capture::DomainEvidence>,
+    evidence: &mut pcap_capture::DomainEvidence,
+) {
+    let Some(previous) =
+        previous.filter(|previous| previous.source == Some(pcap_capture::DomainSource::Dns))
+    else {
+        return;
+    };
+    let Some(hostname) = &previous.hostname else {
+        return;
+    };
+    if evidence.hostname.is_none()
+        && !evidence.sni_ambiguous
+        && evidence.dns_candidate_count <= 1
+        && evidence
+            .dns_candidates
+            .iter()
+            .all(|candidate| candidate == hostname)
+    {
+        copy_domain_primary(evidence, previous);
+    }
+}
+
 /// The bounded cache is only a recent view of a socket's evidence. Retain the
 /// observation's newer SNI and conflict timestamp independently of the primary
 /// DNS/PTR fallback, so cache eviction cannot reorder or resolve that history.
@@ -9181,6 +9209,7 @@ fn resolve_observed_domain(
                 .unwrap_or_default()
         });
     }
+    retain_observed_dns_evidence(previous, &mut evidence);
     if evidence.hostname.is_none() && ptr_enabled {
         evidence.hostname = dns
             .as_mut()
@@ -9292,6 +9321,7 @@ fn reconcile_captured_observation(
             cache.lookup_dns_observed(key.remote_ip, info.last_seen)
         });
     }
+    retain_observed_dns_evidence(Some(previous), &mut evidence);
     if previous.source == Some(pcap_capture::DomainSource::Ptr) && evidence.hostname.is_none() {
         copy_domain_primary(&mut evidence, previous);
     }
@@ -14616,6 +14646,261 @@ mod tests {
         assert!(resolver.cache.is_empty());
         resolver.shutdown();
         assert!(resolver.health.shutdown_complete.is_some());
+    }
+
+    #[test]
+    fn held_dns_survives_expiry_and_eviction_without_attributing_new_episodes() {
+        let (opening, _) = alert_test_connection();
+        let captured_at = SystemTime::now() - Duration::from_secs(10);
+        let previous = pcap_capture::DomainEvidence {
+            hostname: Some("observed.test".to_string()),
+            source: Some(pcap_capture::DomainSource::Dns),
+            scope: "host-ip",
+            captured_at: Some(captured_at),
+            offline: true,
+            dns_candidates: vec!["observed.test".to_string()],
+            dns_candidate_count: 1,
+            ..pcap_capture::DomainEvidence::default()
+        };
+        let mut resolver = Some(PtrResolver::with_lookup(|_| {
+            panic!("retained DNS must not request a weaker PTR lookup")
+        }));
+        for proto in [Proto::Tcp, Proto::Udp] {
+            for missing in ["expired", "evicted", "same-name-incomplete"] {
+                let mut key = opening.key.clone();
+                key.proto = proto;
+                key.remote_ip = "203.0.113.42".parse().unwrap();
+                resolver.as_mut().unwrap().cache.insert(
+                    key.remote_ip,
+                    DnsCacheEntry {
+                        value: Some("weaker.reverse.test".to_string()),
+                        stored_at: Instant::now(),
+                    },
+                );
+                let mut cache = pcap_capture::DomainCache::with_max_entries(1);
+                cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                    ip: key.remote_ip,
+                    hostname: "observed.test".to_string(),
+                    captured_at,
+                    ttl_seconds: if missing == "expired" { 1 } else { 300 },
+                    offline: true,
+                });
+                if missing != "expired" {
+                    cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                        ip: "203.0.113.43".parse().unwrap(),
+                        hostname: "unrelated.test".to_string(),
+                        captured_at: SystemTime::now(),
+                        ttl_seconds: 300,
+                        offline: false,
+                    });
+                }
+                if missing == "same-name-incomplete" {
+                    cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                        ip: key.remote_ip,
+                        hostname: "observed.test".to_string(),
+                        captured_at: SystemTime::now(),
+                        ttl_seconds: 300,
+                        offline: false,
+                    });
+                }
+                let evidence = resolve_observed_domain(
+                    &key,
+                    Some(&previous),
+                    Some(&mut cache),
+                    &mut resolver,
+                    true,
+                    UNIX_EPOCH,
+                );
+                assert_eq!(evidence.hostname.as_deref(), Some("observed.test"));
+                assert_eq!(evidence.source, Some(pcap_capture::DomainSource::Dns));
+                assert_eq!(evidence.scope, "host-ip");
+                assert_eq!(evidence.captured_at, Some(captured_at));
+                assert!(
+                    evidence.offline,
+                    "new scratch evidence changed capture origin"
+                );
+                assert_eq!(evidence.dns_incomplete, missing != "expired");
+                assert_eq!(
+                    evidence.dns_candidate_count,
+                    usize::from(missing == "same-name-incomplete")
+                );
+                let new_episode = resolve_observed_domain(
+                    &key,
+                    None,
+                    Some(&mut cache),
+                    &mut None,
+                    false,
+                    SystemTime::now(),
+                );
+                assert!(
+                    new_episode.hostname.is_none(),
+                    "{missing} evidence was reused"
+                );
+                assert!(new_episode.source.is_none());
+            }
+        }
+        assert_eq!(resolver.as_ref().unwrap().health.requested, 0);
+    }
+
+    #[test]
+    fn held_dns_does_not_hide_conflicts_or_replace_fresh_evidence() {
+        let (opening, _) = alert_test_connection();
+        let captured_at = SystemTime::now() - Duration::from_secs(10);
+        let previous = pcap_capture::DomainEvidence {
+            hostname: Some("observed.test".to_string()),
+            source: Some(pcap_capture::DomainSource::Dns),
+            scope: "host-ip",
+            captured_at: Some(captured_at),
+            offline: true,
+            ..pcap_capture::DomainEvidence::default()
+        };
+        for conflict in ["dns", "incomplete-alternative", "sni"] {
+            let mut cache = pcap_capture::DomainCache::with_max_entries(
+                if conflict == "incomplete-alternative" {
+                    1
+                } else {
+                    10
+                },
+            );
+            for hostname in ["observed.test", "conflicting.test"] {
+                cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                    ip: opening.key.remote_ip,
+                    hostname: hostname.to_string(),
+                    captured_at,
+                    ttl_seconds: 300,
+                    offline: true,
+                });
+            }
+            if conflict == "incomplete-alternative" {
+                // Evict the whole ambiguous group, then retain only a known
+                // alternative. Incompleteness must not revive the old name.
+                cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                    ip: opening.key.remote_ip,
+                    hostname: "conflicting.test".to_string(),
+                    captured_at: SystemTime::now(),
+                    ttl_seconds: 300,
+                    offline: true,
+                });
+            } else if conflict == "sni" {
+                cache = pcap_capture::DomainCache::with_max_entries(10);
+                for hostname in ["first-tls.test", "second-tls.test"] {
+                    cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                        flow: socket_flow(&opening.key),
+                        hostname: hostname.to_string(),
+                        captured_at,
+                        offline: true,
+                    });
+                }
+            }
+            let evidence = resolve_observed_domain(
+                &opening.key,
+                Some(&previous),
+                Some(&mut cache),
+                &mut None,
+                false,
+                UNIX_EPOCH,
+            );
+            assert!(
+                evidence.hostname.is_none(),
+                "retained a name after {conflict}"
+            );
+            assert!(evidence.source.is_none());
+            assert_eq!(evidence.sni_ambiguous, conflict == "sni");
+            assert_eq!(
+                evidence.dns_incomplete,
+                conflict == "incomplete-alternative"
+            );
+        }
+        for source in [
+            pcap_capture::DomainSource::Dns,
+            pcap_capture::DomainSource::Sni,
+        ] {
+            let mut cache = pcap_capture::DomainCache::with_max_entries(10);
+            let fresh_at = SystemTime::now();
+            cache.apply_msg(if source == pcap_capture::DomainSource::Dns {
+                pcap_capture::PcapMsg::DnsMapping {
+                    ip: opening.key.remote_ip,
+                    hostname: "fresh.test".to_string(),
+                    captured_at: fresh_at,
+                    ttl_seconds: 300,
+                    offline: false,
+                }
+            } else {
+                pcap_capture::PcapMsg::SniMapping {
+                    flow: socket_flow(&opening.key),
+                    hostname: "fresh.test".to_string(),
+                    captured_at: fresh_at,
+                    offline: false,
+                }
+            });
+            let evidence = resolve_observed_domain(
+                &opening.key,
+                Some(&previous),
+                Some(&mut cache),
+                &mut None,
+                false,
+                UNIX_EPOCH,
+            );
+            assert_eq!(evidence.hostname.as_deref(), Some("fresh.test"));
+            assert_eq!(evidence.source, Some(source));
+            assert_eq!(evidence.captured_at, Some(fresh_at));
+            assert!(!evidence.offline);
+        }
+    }
+
+    #[test]
+    fn captured_reconciliation_retains_historical_dns_after_expiry() {
+        let (opening, mut info) = alert_test_connection();
+        let now = SystemTime::now();
+        info.opened_at = now - Duration::from_secs(20);
+        info.last_seen = now - Duration::from_secs(5);
+        let captured_at = now - Duration::from_secs(10);
+        let mut stats = Stats::default();
+        stats.observed_open(info.provider, opening.key.socket_kind);
+        apply_domain_evidence(
+            &opening.key,
+            &mut info,
+            pcap_capture::DomainEvidence {
+                hostname: Some("historical.test".to_string()),
+                source: Some(pcap_capture::DomainSource::Dns),
+                scope: "host-ip",
+                captured_at: Some(captured_at),
+                offline: true,
+                dns_candidates: vec!["historical.test".to_string()],
+                dns_candidate_count: 1,
+                ..pcap_capture::DomainEvidence::default()
+            },
+            &mut stats,
+        );
+        let mut cache = pcap_capture::DomainCache::with_max_entries(10);
+        cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+            ip: opening.key.remote_ip,
+            hostname: "historical.test".to_string(),
+            captured_at,
+            ttl_seconds: 1,
+            offline: true,
+        });
+        assert!(reconcile_captured_observation(
+            &opening.key,
+            &mut info,
+            Some(&cache),
+            &mut stats
+        ));
+        assert_eq!(info.domain.as_deref(), Some("historical.test"));
+        assert_eq!(info.domain_source.as_deref(), Some("dns"));
+        assert_eq!(info.domain_evidence.scope, "host-ip");
+        assert_eq!(info.domain_evidence.captured_at, Some(captured_at));
+        assert!(info.domain_evidence.offline);
+        assert_eq!(info.domain_evidence.dns_candidate_count, 0);
+        assert_eq!(info.last_seen, now - Duration::from_secs(5));
+        assert_eq!(stats.per_domain.get("historical.test"), Some(&1));
+        assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+        assert!(!reconcile_captured_observation(
+            &opening.key,
+            &mut info,
+            Some(&cache),
+            &mut stats
+        ));
     }
 
     #[test]

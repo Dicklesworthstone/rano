@@ -154,6 +154,167 @@ with (root / 'holder.stderr').open('w') as holder_errors:
             holder.wait(timeout=5)
 PY
 
+e2e_section "Observed DNS history survives cache expiry without attributing new sockets"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "observed DNS retention failed; inspect retained fixtures"
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='pcap-dns-retention-', dir=sys.argv[2]))
+hostname = 'retained.history.test'
+print(f'retained DNS history fixtures={root}', flush=True)
+
+def capture(path):
+    name = b''.join(bytes([len(label)]) + label.encode() for label in hostname.split('.')) + b'\0'
+    dns = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + name + struct.pack('!HH', 1, 1)
+           + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 2, 4) + socket.inet_aton('127.0.0.1'))
+    udp = struct.pack('!HHHH', 53, 53000, 8 + len(dns), 0) + dns
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 1, 0x4000, 64, 17, 0,
+                     socket.inet_aton('192.0.2.53'), socket.inet_aton('127.0.0.1'))
+    frame = bytes(12) + b'\x08\x00' + ip + udp
+    now = time.time()
+    path.write_bytes(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+                     + struct.pack('<IIII', int(now), int((now - int(now)) * 1_000_000), len(frame), len(frame))
+                     + frame)
+
+def metadata(row):
+    return json.loads(row.get('ownership_json', '{}'))
+
+for ptr_enabled in (False, True):
+    label = 'ptr-enabled' if ptr_enabled else 'no-ptr'
+    directory = root / label
+    directory.mkdir()
+    listener = socket.socket()
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    sockets = [listener]
+
+    def pairs():
+        client = socket.create_connection(listener.getsockname())
+        server, _ = listener.accept()
+        first = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        second = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        first.bind(('127.0.0.1', 0))
+        second.bind(('127.0.0.1', 0))
+        first.connect(second.getsockname())
+        second.connect(first.getsockname())
+        endpoints = [client, server, first, second]
+        sockets.extend(endpoints)
+        return endpoints
+
+    original_sockets = pairs()
+    original_inodes = {sock.fileno(): os.readlink(f'/proc/self/fd/{sock.fileno()}') for sock in original_sockets}
+    fixture = directory / 'dns-ttl2.pcap'
+    capture(fixture)
+    database = directory / 'history.sqlite'
+    stdout = directory / 'stdout.jsonl'
+    stderr = directory / 'stderr'
+    file_log = directory / 'file.jsonl'
+    command = [binary, '--no-config', '--no-descendants', '--pattern', '_dns_retention_fixture_',
+               '--pid', str(os.getpid()), '--json', '--no-banner', '--pcap',
+               '--interval-ms', '50', '--stats-interval-ms', '0', '--db-flush-ms', '20',
+               '--sqlite', str(database), '--log-file', str(file_log), '--log-format', 'json']
+    if not ptr_enabled:
+        command.append('--no-dns')
+
+    def records():
+        text = stdout.read_text()
+        return [json.loads(line) for line in text[:text.rfind('\n') + 1].splitlines()]
+
+    def wait_for(predicate, description):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            current = records()
+            if predicate(current):
+                return current
+            assert process.poll() is None, (label, description, process.returncode, stderr.read_text())
+            time.sleep(0.025)
+        raise AssertionError((label, description, 'deadline', current))
+
+    with stdout.open('w') as output, stderr.open('w') as errors:
+        process = subprocess.Popen(command, stdout=output, stderr=errors,
+                                   env=dict(os.environ, RANO_PCAP_FILE=str(fixture)))
+        try:
+            current = wait_for(lambda rows: len([row for row in rows if row.get('event') == 'connect']) == 4,
+                               'initial TCP and UDP observations')
+            openings = [row for row in current if row.get('event') == 'connect']
+            assert all(row['domain'] == hostname and row.get('domain_source') == 'dns' for row in openings), (label, openings)
+            original = {metadata(row)['observation_id']: metadata(row)['domain_evidence'] for row in openings}
+            tcp_ids = {metadata(row)['observation_id'] for row in openings if row['proto'] == 'tcp'}
+            assert len(original) == 4 and len(tcp_ids) == 2
+            current = wait_for(
+                lambda rows: {metadata(row).get('observation_id') for row in rows
+                              if row.get('event') == 'domain_update'
+                              and metadata(row)['domain_evidence']['dns_candidate_count'] == 0} >= original.keys(),
+                'observed DNS cache expiry')
+            assert all(os.readlink(f'/proc/self/fd/{fd}') == inode for fd, inode in original_inodes.items()), 'socket generation changed'
+            expired_updates = [row for row in current if row.get('event') == 'domain_update']
+            assert all(row['domain'] == hostname and row.get('domain_source') == 'dns' for row in expired_updates), (label, 'expiry erased observed DNS', expired_updates)
+
+            pairs()
+            current = wait_for(lambda rows: len([row for row in rows if row.get('event') == 'connect']) == 8,
+                               'new TCP and UDP observations after expiry')
+            new_ids = {metadata(row)['observation_id'] for row in current if row.get('event') == 'connect'} - original.keys()
+            assert len(new_ids) == 4
+            if ptr_enabled:
+                wait_for(lambda rows: {metadata(row).get('observation_id') for row in rows
+                                      if row.get('domain_source') == 'ptr'} >= new_ids,
+                         'new sockets receive independent PTR fallback')
+            # Exercise close-time reconciliation for TCP and final shutdown
+            # reconciliation for the still-held original UDP observations.
+            for sock in original_sockets[:2]:
+                sock.close()
+            wait_for(lambda rows: {metadata(row).get('observation_id') for row in rows
+                                   if row.get('event') == 'close'} >= tcp_ids,
+                     'original TCP observations close')
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+            process.wait(timeout=15)
+            for sock in sockets:
+                sock.close()
+    assert process.returncode == 0, (label, process.returncode, stderr.read_text())
+    streams = [('stdout', records()), ('file', [json.loads(line) for line in file_log.read_text().splitlines()])]
+    exported = subprocess.run([binary, 'export', '--sqlite', str(database), '--format', 'jsonl'],
+                              capture_output=True, text=True, timeout=15)
+    (directory / 'export.jsonl').write_text(exported.stdout)
+    (directory / 'export.stderr').write_text(exported.stderr)
+    assert exported.returncode == 0, exported.stderr
+    streams.append(('SQLite/export', [json.loads(line) for line in exported.stdout.splitlines()]))
+    for sink, rows in streams:
+        old_rows = [row for row in rows if metadata(row).get('observation_id') in original]
+        assert len([row for row in old_rows if row['event'] == 'connect']) == 4, (label, sink)
+        assert len([row for row in old_rows if row['event'] == 'close']) == 2, (label, sink)
+        for row in old_rows:
+            assert row['domain'] == hostname and row.get('domain_source') == 'dns', (label, sink, row)
+            evidence = metadata(row)['domain_evidence']
+            observed = original[metadata(row)['observation_id']]
+            assert all(evidence[key] == observed[key] for key in ('scope', 'captured_at', 'capture_kind')), (label, sink, evidence)
+        new_rows = [row for row in rows if metadata(row).get('observation_id') in new_ids]
+        assert len([row for row in new_rows if row['event'] == 'connect']) == 4, (label, sink)
+        assert all(row.get('domain_source') != 'dns' and row['domain'] != hostname for row in new_rows), (label, sink, 'expired DNS reused')
+    summary = next(row['summary'] for row in streams[0][1] if 'summary' in row)
+    assert summary['connects'] == 8 and summary['closes'] == 2, summary
+    assert summary['sqlite']['observed'] == summary['sqlite']['persisted'] == 10, summary
+    assert summary['sqlite']['metadata_lost'] == 0 and not summary['sqlite']['failed'], summary
+    assert summary['pcap']['state'] == 'complete' and not summary['pcap']['unhealthy'], summary
+    report = subprocess.run([binary, 'report', '--latest', '--json', '--sqlite', str(database)],
+                            capture_output=True, text=True, timeout=15)
+    (directory / 'report.json').write_text(report.stdout)
+    assert report.returncode == 0, report.stderr
+    assert sum(row['events'] for row in json.loads(report.stdout)['top_domains'] if row['domain'] == hostname) == 6, (label, 'report lost observed DNS')
+    print(f'PASS {label}: held TCP/UDP DNS survives TTL, close and shutdown in stdout/file/SQLite/export/report; new sockets never reuse it', flush=True)
+PY
+
 e2e_section "IPv4 capture evidence on mapped dual-stack sockets"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "mapped IPv4 attribution proof failed"
 import json,os,pathlib,socket,sqlite3,struct,subprocess,sys,tempfile,time
