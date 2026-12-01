@@ -456,9 +456,16 @@ include_listening=true\n\
 stats_interval_ms=1000\n\
 stats_top=10\n";
 
+#[derive(Debug)]
 enum PresetSource {
     Builtin,
     User(PathBuf),
+}
+
+#[derive(Debug)]
+struct LoadedPreset {
+    values: Vec<(String, String)>,
+    source: PresetSource,
 }
 
 struct PresetInfo {
@@ -491,7 +498,7 @@ impl PresetLoader {
         }
     }
 
-    fn load_preset(&self, name: &str) -> Result<Vec<(String, String)>, String> {
+    fn load_preset(&self, name: &str) -> Result<LoadedPreset, String> {
         if name.is_empty()
             || !name
                 .bytes()
@@ -503,15 +510,24 @@ impl PresetLoader {
         // Search user preset directories
         for dir in &self.user_preset_dirs {
             let path = dir.join(format!("{}.conf", name));
-            if path.exists() {
+            if configuration_file_present(&path)? {
                 let content = fs::read_to_string(&path)
                     .map_err(|e| format!("Failed to read preset {}: {}", path.display(), e))?;
-                return self.parse_preset_content(&content);
+                let values = self
+                    .parse_preset_content(&content)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                return Ok(LoadedPreset {
+                    values,
+                    source: PresetSource::User(path),
+                });
             }
         }
 
         if let Some(content) = self.builtin_presets.get(name) {
-            return self.parse_preset_content(content);
+            return Ok(LoadedPreset {
+                values: self.parse_preset_content(content)?,
+                source: PresetSource::Builtin,
+            });
         }
 
         // Preset not found - list available presets
@@ -4157,18 +4173,15 @@ fn load_monitor_args(argv: &[String]) -> Result<MonitorArgs, String> {
     if !preset_names.is_empty() {
         let loader = PresetLoader::new();
         for name in preset_names {
-            let values = loader.load_preset(&name)?;
-            apply_preset_values(&values, &mut args)?;
-            let path = loader
-                .user_preset_dirs
-                .iter()
-                .map(|dir| dir.join(format!("{name}.conf")))
-                .find(|path| path.exists());
-            let origin = path.as_ref().map_or_else(
-                || format!("builtin:{name}"),
-                |path| path.display().to_string(),
-            );
-            let mut keys: Vec<_> = values.iter().map(|(key, _)| key.clone()).collect();
+            let preset = loader.load_preset(&name)?;
+            apply_preset_values(&preset.values, &mut args)?;
+            // Report the source actually read, without rediscovering it after
+            // the values have already been resolved.
+            let (kind, origin) = match preset.source {
+                PresetSource::Builtin => ("builtin_preset", format!("builtin:{name}")),
+                PresetSource::User(path) => ("user_preset", path.display().to_string()),
+            };
+            let mut keys: Vec<_> = preset.values.iter().map(|(key, _)| key.clone()).collect();
             keys.sort();
             keys.dedup();
             for key in &keys {
@@ -4177,11 +4190,7 @@ fn load_monitor_args(argv: &[String]) -> Result<MonitorArgs, String> {
                 }
             }
             args.config_sources.push(ConfigSource {
-                kind: if path.is_some() {
-                    "user_preset"
-                } else {
-                    "builtin_preset"
-                },
+                kind,
                 origin,
                 keys,
                 provider_mode: None,
@@ -5199,22 +5208,91 @@ fn default_config_path() -> Option<PathBuf> {
     xdg_config_home().map(|dir| dir.join("rano/config.conf"))
 }
 
+/// Only genuine absence makes an optional configuration source skippable.
+/// `Path::exists` also hides permission/I/O errors and dangling links, which
+/// would silently replace a selected privacy or provider policy with defaults.
+/// Inspect missing paths' ancestors too: a broken directory symlink is an
+/// invalid source location, not an absent optional config within a valid one.
+fn configuration_file_present(path: &Path) -> Result<bool, String> {
+    let inspect_error = |path: &Path, error: io::Error| {
+        format!(
+            "cannot inspect configuration path {}: {error}",
+            path.display()
+        )
+    };
+    let follow_link = |path: &Path, entry: fs::Metadata| {
+        if entry.file_type().is_symlink() {
+            fs::metadata(path).map_err(|error| inspect_error(path, error))
+        } else {
+            Ok(entry)
+        }
+    };
+    let entry = match fs::symlink_metadata(path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            for parent in path.ancestors().skip(1) {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                match fs::symlink_metadata(parent) {
+                    Ok(entry) => {
+                        if !follow_link(parent, entry)?.is_dir() {
+                            return Err(format!(
+                                "configuration parent is not a directory: {}",
+                                parent.display()
+                            ));
+                        }
+                        return Ok(false);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(inspect_error(parent, error)),
+                }
+            }
+            return Ok(false);
+        }
+        Err(error) => return Err(inspect_error(path, error)),
+    };
+    if !follow_link(path, entry)?.is_file() {
+        return Err(format!(
+            "configuration source is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
+fn environment_config_path(name: &str) -> Result<Option<PathBuf>, String> {
+    env::var_os(name)
+        .map(|value| {
+            if let Some(text) = value.to_str() {
+                if text.trim().is_empty() {
+                    return Err(format!("{name} is set but empty"));
+                }
+                Ok(PathBuf::from(text.trim()))
+            } else {
+                // Native paths can contain non-UTF-8 bytes. Treating env::var's
+                // NotUnicode error as an absent override would discard policy.
+                Ok(PathBuf::from(value))
+            }
+        })
+        .transpose()
+}
+
 fn selected_config_path(config: &ConfigPaths) -> Result<Option<PathBuf>, String> {
     if !config.use_config {
         return Ok(None);
     }
     let selected = if let Some(path) = &config.kv_path {
         Some((path.clone(), "--config"))
-    } else if let Ok(value) = env::var("RANO_CONFIG") {
-        if value.trim().is_empty() {
-            return Err("RANO_CONFIG is set but empty".to_string());
-        }
-        Some((PathBuf::from(value.trim()), "RANO_CONFIG"))
+    } else if let Some(path) = environment_config_path("RANO_CONFIG")? {
+        Some((path, "RANO_CONFIG"))
     } else {
         None
     };
     if let Some((path, source)) = selected {
-        if !path.is_file() {
+        if !configuration_file_present(&path).map_err(|error| format!("{source}: {error}"))? {
             return Err(format!(
                 "{source} path not found or not a regular file: {}",
                 path.display()
@@ -5222,7 +5300,10 @@ fn selected_config_path(config: &ConfigPaths) -> Result<Option<PathBuf>, String>
         }
         return Ok(Some(path));
     }
-    Ok(default_config_path().filter(|path| path.exists()))
+    match default_config_path() {
+        Some(path) if configuration_file_present(&path)? => Ok(Some(path)),
+        _ => Ok(None),
+    }
 }
 
 fn apply_config_file(path: &Path, args: &mut MonitorArgs) -> Result<(), String> {
@@ -5404,37 +5485,35 @@ fn provider_config_paths(config: &ConfigPaths) -> (Vec<PathBuf>, Vec<String>) {
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     for candidate in default_provider_config_paths() {
-        if candidate.exists() {
-            push_unique_path(&mut paths, &mut seen, candidate);
+        match configuration_file_present(&candidate) {
+            Ok(true) => push_unique_path(&mut paths, &mut seen, candidate),
+            Ok(false) => {}
+            Err(error) => notes.push(format!("provider config: {error}")),
         }
     }
 
     if let Some(path) = config.toml_path.as_ref() {
-        if path.exists() {
-            push_unique_path(&mut paths, &mut seen, path.clone());
-        } else {
-            notes.push(format!(
+        match configuration_file_present(path) {
+            Ok(true) => push_unique_path(&mut paths, &mut seen, path.clone()),
+            Ok(false) => notes.push(format!(
                 "provider config: --config-toml path not found: {}",
                 path.display()
-            ));
+            )),
+            Err(error) => notes.push(format!("provider config: --config-toml: {error}")),
         }
     }
 
-    if let Ok(env_path) = env::var("RANO_CONFIG_TOML") {
-        let trimmed = env_path.trim();
-        if trimmed.is_empty() {
-            notes.push("provider config: RANO_CONFIG_TOML is set but empty".to_string());
-        } else {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.exists() {
-                push_unique_path(&mut paths, &mut seen, candidate);
-            } else {
-                notes.push(format!(
-                    "provider config: RANO_CONFIG_TOML path not found: {}",
-                    candidate.display()
-                ));
-            }
-        }
+    match environment_config_path("RANO_CONFIG_TOML") {
+        Ok(Some(candidate)) => match configuration_file_present(&candidate) {
+            Ok(true) => push_unique_path(&mut paths, &mut seen, candidate),
+            Ok(false) => notes.push(format!(
+                "provider config: RANO_CONFIG_TOML path not found: {}",
+                candidate.display()
+            )),
+            Err(error) => notes.push(format!("provider config: RANO_CONFIG_TOML: {error}")),
+        },
+        Ok(None) => {}
+        Err(error) => notes.push(format!("provider config: {error}")),
     }
 
     (paths, notes)
@@ -5462,8 +5541,8 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path:
 }
 
 fn xdg_config_home() -> Option<PathBuf> {
-    if let Ok(path) = env::var("XDG_CONFIG_HOME") {
-        if !path.trim().is_empty() {
+    if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
+        if !path.to_string_lossy().trim().is_empty() {
             return Some(PathBuf::from(path));
         }
     }
@@ -5471,7 +5550,7 @@ fn xdg_config_home() -> Option<PathBuf> {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    env::var("HOME").ok().map(PathBuf::from)
+    env::var_os("HOME").map(PathBuf::from)
 }
 
 fn apply_provider_config(
@@ -11402,11 +11481,21 @@ fn run_config_show(json: bool, options: &[String]) -> i32 {
 
 fn run_config_paths() -> i32 {
     println!("Configuration file search locations:\n");
+    let mut failed = false;
+    let mut print_path = |path: &Path| match configuration_file_present(path) {
+        Ok(present) => println!(
+            "  {} {}",
+            display_text(&path.to_string_lossy()),
+            if present { "[found]" } else { "[not found]" }
+        ),
+        Err(error) => {
+            failed = true;
+            println!("  [error] {}", display_text(&error));
+        }
+    };
 
     if let Some(kv_path) = default_config_path() {
-        let exists = kv_path.exists();
-        let marker = if exists { "[found]" } else { "[not found]" };
-        println!("  {} {}", display_text(&kv_path.to_string_lossy()), marker);
+        print_path(&kv_path);
     }
 
     println!();
@@ -11414,13 +11503,7 @@ fn run_config_paths() -> i32 {
     // TOML provider config paths
     println!("TOML provider config (rano.toml):");
     for toml_path in default_provider_config_paths() {
-        let exists = toml_path.exists();
-        let marker = if exists { "[found]" } else { "[not found]" };
-        println!(
-            "  {} {}",
-            display_text(&toml_path.to_string_lossy()),
-            marker
-        );
+        print_path(&toml_path);
     }
 
     println!();
@@ -11429,7 +11512,7 @@ fn run_config_paths() -> i32 {
     println!("Environment variables:");
     println!("  RANO_CONFIG       Override key-value config path");
     println!("  RANO_CONFIG_TOML  Override TOML config path");
-    0
+    i32::from(failed)
 }
 
 /// Validate every configured source: the default discovery paths plus any
@@ -24319,12 +24402,136 @@ mod tests {
         .unwrap();
         let mut loader = PresetLoader::new();
         loader.user_preset_dirs = vec![directory];
-        let values = loader.load_preset("audit").unwrap();
+        let preset = loader.load_preset("audit").unwrap();
         let mut args = MonitorArgs::default();
-        apply_preset_values(&values, &mut args).unwrap();
+        apply_preset_values(&preset.values, &mut args).unwrap();
+        assert!(matches!(preset.source, PresetSource::User(path) if path.ends_with("audit.conf")));
         assert!(!args.summary_only && !args.include_udp);
         assert_eq!(args.patterns, ["first", "second"]);
         assert!(loader.load_preset("../audit").is_err());
+    }
+
+    #[test]
+    fn configuration_discovery_distinguishes_absent_and_nonregular_sources() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let absent = directory.join("absent/nested/config.conf");
+        assert!(!configuration_file_present(&absent).unwrap());
+        let regular = directory.join("config.conf");
+        fs::write(&regular, "redact_cmdline=all\n").unwrap();
+        assert!(configuration_file_present(&regular).unwrap());
+        assert!(configuration_file_present(&regular.join("nested.conf")).is_err());
+        let wrong_type = directory.join("directory.conf");
+        fs::create_dir(&wrong_type).unwrap();
+        assert!(
+            configuration_file_present(&wrong_type)
+                .unwrap_err()
+                .contains("regular file")
+        );
+
+        let mut paths = ConfigPaths {
+            kv_path: Some(wrong_type),
+            toml_path: None,
+            use_config: true,
+        };
+        assert!(selected_config_path(&paths).is_err());
+        paths.use_config = false;
+        assert!(selected_config_path(&paths).unwrap().is_none());
+
+        let mut loader = PresetLoader::new();
+        loader.user_preset_dirs = vec![directory.join("absent/presets")];
+        let builtin = loader.load_preset("audit").unwrap();
+        assert!(matches!(builtin.source, PresetSource::Builtin));
+        assert!(
+            builtin
+                .values
+                .contains(&("redact_cmdline".to_string(), "secrets".to_string()))
+        );
+        let user_presets = directory.join("presets");
+        fs::create_dir_all(user_presets.join("audit.conf")).unwrap();
+        loader.user_preset_dirs = vec![user_presets];
+        assert!(
+            loader
+                .load_preset("audit")
+                .unwrap_err()
+                .contains("regular file")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn configuration_discovery_checks_dangling_links_and_allows_valid_native_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let regular = directory.join(std::ffi::OsString::from_vec(b"policy-\xff.conf".to_vec()));
+        fs::write(&regular, "redact_cmdline=all\n").unwrap();
+        assert!(configuration_file_present(&regular).unwrap());
+        let linked = directory.join("linked.conf");
+        symlink(&regular, &linked).unwrap();
+        assert!(configuration_file_present(&linked).unwrap());
+        let linked_directory = directory.join("linked-directory");
+        symlink(&directory, &linked_directory).unwrap();
+        assert!(configuration_file_present(&linked_directory.join("linked.conf")).unwrap());
+        assert!(!configuration_file_present(&linked_directory.join("absent.conf")).unwrap());
+
+        let dangling = directory.join("dangling.conf");
+        symlink(directory.join("missing-file"), &dangling).unwrap();
+        let error = configuration_file_present(&dangling).unwrap_err();
+        assert!(error.contains("cannot inspect") && error.contains("dangling.conf"));
+        let dangling_directory = directory.join("dangling-directory");
+        symlink(directory.join("missing-directory"), &dangling_directory).unwrap();
+        let error =
+            configuration_file_present(&dangling_directory.join("nested/config.conf")).unwrap_err();
+        assert!(error.contains("cannot inspect") && error.contains("dangling-directory"));
+        let cycle_a = directory.join("cycle-a");
+        let cycle_b = directory.join("cycle-b");
+        symlink(&cycle_b, &cycle_a).unwrap();
+        symlink(&cycle_a, &cycle_b).unwrap();
+        assert!(configuration_file_present(&cycle_a).is_err());
+
+        let presets = directory.join("presets");
+        fs::create_dir(&presets).unwrap();
+        symlink(directory.join("missing-preset"), presets.join("audit.conf")).unwrap();
+        let mut loader = PresetLoader::new();
+        loader.user_preset_dirs = vec![presets];
+        assert!(
+            loader
+                .load_preset("audit")
+                .unwrap_err()
+                .contains("cannot inspect")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn configuration_discovery_rejects_fifo_sources_without_opening_them() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let fifo = directory.join("audit.conf");
+        create_log_test_fifo(&fifo);
+        assert!(
+            configuration_file_present(&fifo)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        let paths = ConfigPaths {
+            kv_path: Some(fifo),
+            toml_path: None,
+            use_config: true,
+        };
+        assert!(
+            selected_config_path(&paths)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        let mut loader = PresetLoader::new();
+        loader.user_preset_dirs = vec![directory];
+        assert!(
+            loader
+                .load_preset("audit")
+                .unwrap_err()
+                .contains("regular file")
+        );
     }
 
     #[test]
@@ -24947,7 +25154,7 @@ mod tests {
         let values = loader
             .load_preset("audit")
             .expect("audit preset should exist");
-        let values: BTreeMap<_, _> = values.into_iter().collect();
+        let values: BTreeMap<_, _> = values.values.into_iter().collect();
         assert_eq!(values.get("summary_only"), Some(&"true".to_string()));
         assert_eq!(values.get("stats_interval_ms"), Some(&"0".to_string()));
     }
@@ -24958,7 +25165,7 @@ mod tests {
         let values = loader
             .load_preset("quiet")
             .expect("quiet preset should exist");
-        let values: BTreeMap<_, _> = values.into_iter().collect();
+        let values: BTreeMap<_, _> = values.values.into_iter().collect();
         assert_eq!(values.get("summary_only"), Some(&"true".to_string()));
         assert_eq!(values.get("no_banner"), Some(&"true".to_string()));
     }
@@ -24969,7 +25176,7 @@ mod tests {
         let values = loader
             .load_preset("live")
             .expect("live preset should exist");
-        let values: BTreeMap<_, _> = values.into_iter().collect();
+        let values: BTreeMap<_, _> = values.values.into_iter().collect();
         assert_eq!(values.get("stats_interval_ms"), Some(&"500".to_string()));
         assert_eq!(values.get("stats_top"), Some(&"10".to_string()));
     }
@@ -24980,7 +25187,7 @@ mod tests {
         let values = loader
             .load_preset("verbose")
             .expect("verbose preset should exist");
-        let values: BTreeMap<_, _> = values.into_iter().collect();
+        let values: BTreeMap<_, _> = values.values.into_iter().collect();
         assert_eq!(values.get("include_udp"), Some(&"true".to_string()));
         assert_eq!(values.get("include_listening"), Some(&"true".to_string()));
     }

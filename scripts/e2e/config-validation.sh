@@ -414,6 +414,211 @@ finally:
 print(f'Retained effective configuration matrix: {root}',flush=True)
 PY
 
+# BEGIN CONFIG_DISCOVERY_REGRESSION
+e2e_section "Configuration discovery preserves selected privacy and provider policies"
+python3 - "${RANO}" "${TEMP_CONFIG_DIR}" "${RANO_CONFIG_DISCOVERY_BASELINE:-}" <<'PY' || e2e_fail "configuration discovery regression failed"
+import hashlib,json,os,pathlib,select,sqlite3,subprocess,sys,tempfile
+
+candidate,evidence,baseline=sys.argv[1:]
+root=pathlib.Path(tempfile.mkdtemp(prefix='config-discovery-',dir=evidence))
+secret='FAKE PRIVATE VALUE FOR CONFIG DISCOVERY'
+base_env=os.environ.copy()
+for key in ['HOME','RANO_CONFIG','RANO_CONFIG_TOML']:
+    base_env.pop(key,None)
+provider_text='[providers]\nmode="replace"\nanthropic=[]\nopenai=["claude"]\ngoogle=[]\n'
+later_text='[providers]\nmode="replace"\nanthropic=[]\nopenai=[]\ngoogle=["claude"]\n'
+holder_code='''import json,os,socket,sys
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+client=socket.create_connection(listener.getsockname());accepted,_=listener.accept()
+print(json.dumps({'pid':os.getpid(),'endpoints':[[*s.getsockname(),*s.getpeername()] for s in [client,accepted]]}),flush=True)
+sys.stdin.read(1)
+'''
+# A runtime path containing "codex" would make the builtin provider match
+# ambiguous. Give this owned process an explicit neutral argv[0].
+holder=subprocess.Popen(['python3','-u','-c',holder_code,'claude','--password',secret],executable=sys.executable,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+results=[]
+
+def display_path(path):
+    return os.fsencode(path).decode('utf-8','replace')
+
+def invoke(binary,args,env,directory,label,timeout=5):
+    try:
+        run=subprocess.run([binary,*args],cwd=directory,env=env,capture_output=True,text=True,timeout=timeout)
+        code,out,err=run.returncode,run.stdout,run.stderr
+    except subprocess.TimeoutExpired as error:
+        code=None
+        out=error.stdout or b'';err=error.stderr or b''
+        if isinstance(out,bytes):out=out.decode('utf-8','replace')
+        if isinstance(err,bytes):err=err.decode('utf-8','replace')
+    (directory/f'{label}.stdout').write_text(out)
+    (directory/f'{label}.stderr').write_text(err)
+    return code,out,err
+
+def exercise(binary,variant,kind,mode):
+    name=f'{kind}-{mode}'
+    directory=root/variant/name;directory.mkdir(parents=True)
+    env=base_env.copy();xdg=directory/'xdg';config_dir=xdg/'rano'
+    config_dir.mkdir(parents=True);env['XDG_CONFIG_HOME']=str(xdg)
+    options=[];protected=None
+    redaction='all';summary_only=False;provider='anthropic';origins=[]
+    if kind=='kv':
+        source=config_dir/'config.conf';content='redact_cmdline=all\n';source_kind='kv'
+    elif kind=='preset':
+        source=config_dir/'presets'/'audit.conf';source.parent.mkdir()
+        content='redact_cmdline=all\nsummary_only=false\n';source_kind='user_preset'
+        options=['--preset','audit']
+    else:
+        source=config_dir/'rano.toml';content=provider_text;source_kind='providers'
+        options=['--redact-cmdline','all'];provider='openai'
+    expected_source=source
+    bad=mode in ['permission','dangling','directory','fifo','dangling-parent','not-directory','bad-earlier-valid-later','no-config-preset']
+    if mode=='absent':
+        if kind=='kv':redaction='off'
+        elif kind=='preset':redaction='secrets';summary_only=True
+        else:provider='anthropic'
+        expected_source=None
+    elif mode in ['dangling-parent','not-directory']:
+        # Preset lookup must inspect its parent even when the leaf seems absent.
+        # Move the empty original directory aside; retain every fixture.
+        source.parent.rename(config_dir/'presets-original')
+        if mode=='dangling-parent':source.parent.symlink_to(directory/'missing-parent',target_is_directory=True)
+        else:source.parent.write_text('a regular file cannot hold presets\n')
+    elif mode in ['dangling','bad-earlier-valid-later','explicit-replaces-bad-default','no-config','no-config-preset']:
+        source.symlink_to(directory/'missing-policy')
+    elif mode=='directory':
+        source.mkdir()
+    elif mode=='fifo':
+        os.mkfifo(source)
+    elif mode in ['symlink','permission']:
+        private=directory/'private';private.mkdir()
+        target=private/source.name;target.write_text(content);source.symlink_to(target)
+        if mode=='permission':
+            private.chmod(0);protected=private
+            try:
+                with source.open():pass
+            except PermissionError:
+                pass
+            else:
+                protected.chmod(0o700)
+                results.append({'variant':variant,'case':name,'outcome':'UNPROVEN: host bypasses fixture permissions'})
+                print(f'UNPROVEN {variant} {name}: host can open chmod-denied policy',flush=True)
+                return
+    elif mode=='native-env':
+        expected_source=directory/os.fsdecode(b'policy-\xff.conf')
+        expected_source.write_text(content)
+        env['RANO_CONFIG' if kind=='kv' else 'RANO_CONFIG_TOML']=str(expected_source)
+    elif mode=='native-xdg':
+        native=directory/os.fsdecode(b'xdg-\xff');(native/'rano').mkdir(parents=True)
+        env['XDG_CONFIG_HOME']=str(native)
+        expected_source=native/'rano'/'config.conf';expected_source.write_text(content)
+    else:
+        source.write_text(content)
+    if mode in ['layered','bad-earlier-valid-later']:
+        later=directory/'later.toml';later.write_text(later_text)
+        options+=['--config-toml',str(later)];provider='google'
+        origins=[source,later]
+    if mode=='explicit-replaces-bad-default':
+        expected_source=directory/'explicit.conf';expected_source.write_text(content)
+        options+=['--config',str(expected_source)]
+    if mode=='no-config':
+        (config_dir/'rano.toml').symlink_to(directory/'missing-providers')
+        options+=['--no-config','--redact-cmdline','all'];expected_source=None
+    if mode in ['no-config-valid-preset','no-config-preset']:
+        options+=['--no-config']
+    outcome='refused' if bad else 'loaded'
+    if variant=='baseline':
+        if mode=='fifo':outcome='timed_out'
+        elif bad and mode!='directory':
+            outcome='fallback'
+            expected_source=None
+            if kind=='kv':redaction='off'
+            elif kind=='preset':redaction='secrets';summary_only=True
+            elif mode=='bad-earlier-valid-later':origins=[later]
+            else:provider='anthropic'
+        elif mode in ['native-env','native-xdg']:
+            outcome='fallback';expected_source=None
+            if kind=='kv':redaction='off'
+            else:provider='anthropic'
+    database=directory/'history.sqlite';log=directory/'events.jsonl'
+    monitor=[*options,'--pid',str(ready['pid']),'--no-descendants','--once','--json','--no-dns','--no-banner','--sqlite',str(database),'--log-file',str(log),'--log-format','json']
+    commands=[('check',['config','check',*options]),('show',['config','show','--json','--',*options]),('monitor',monitor)]
+    record={'variant':variant,'case':name,'outcome':outcome}
+    try:
+        calls={label:invoke(binary,args,env,directory,label,1 if outcome=='timed_out' else 5) for label,args in commands}
+        record['exit_codes']={label:value[0] for label,value in calls.items()}
+        if outcome in ['refused','timed_out']:
+            for label,(code,out,err) in calls.items():
+                if outcome=='timed_out':assert code is None,f'{variant}/{name}/{label}: baseline FIFO did not block'
+                else:
+                    assert code is not None and code!=0,f'{variant}/{name}/{label}: invalid selected source accepted or hung'
+                    diagnostic_path=source.parent if mode in ['dangling-parent','not-directory'] else source
+                    assert 'error' in err.lower() and display_path(diagnostic_path) in err,f'{variant}/{name}/{label}: source diagnostic missing: {err}'
+                assert secret not in out+err,f'{variant}/{name}/{label}: diagnostic leaked fixture credential'
+            assert not database.exists() and not log.exists(),f'{variant}/{name}: source failure started persistence'
+            if variant=='candidate' and kind in ['kv','provider']:
+                code,out,err=invoke(binary,['config','paths'],env,directory,'paths')
+                assert code is not None and code!=0 and '[error]' in out,f'{name}: config paths silently hid invalid source'
+        else:
+            assert all(code==0 for code,_,_ in calls.values()),f'{variant}/{name}: valid configuration failed: {calls}'
+            shown=json.loads(calls['show'][1])
+            assert shown['effective']['redact_cmdline']==redaction and shown['effective']['summary_only']==summary_only,f'{variant}/{name}: effective policy mismatch'
+            if expected_source is not None:
+                assert any(item['kind']==source_kind and item['origin']==display_path(expected_source) for item in shown['sources']),f'{variant}/{name}: actual loaded source missing'
+            if kind=='preset' and expected_source is None:
+                assert any(item['kind']=='builtin_preset' and item['origin']=='builtin:audit' for item in shown['sources']),f'{variant}/{name}: builtin provenance missing'
+            if origins:
+                assert [item['origin'] for item in shown['sources'] if item['kind']=='providers']==list(map(display_path,origins)),f'{variant}/{name}: provider layering changed'
+            stdout_records=[json.loads(line) for line in calls['monitor'][1].splitlines()]
+            summaries=[row['summary'] for row in stdout_records if 'summary' in row]
+            assert len(summaries)==1,f'{variant}/{name}: missing or duplicate summary'
+            summary=summaries[0];health=summary['sqlite']
+            assert summary['connects']==2 and health['observed']==health['persisted']==2 and not health['failed'] and health['queue_lost']==health['write_lost']==health['metadata_lost']==0,f'{variant}/{name}: incomplete durable socket observation'
+            with sqlite3.connect(database) as conn:
+                rows=conn.execute("SELECT pid,proto,local_ip,local_port,remote_ip,remote_port,provider,cmdline FROM events WHERE event='connect'").fetchall()
+                assert len(rows)==2 and {row[:6] for row in rows}==expected_endpoints,f'{variant}/{name}: unexpected durable endpoints'
+                assert all(row[6]==provider for row in rows),f'{variant}/{name}: provider policy not applied'
+                assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]==2,f'{variant}/{name}: extra durable events'
+                assert conn.execute('SELECT COUNT(*) FROM sessions WHERE end_ts IS NOT NULL').fetchone()[0]==1,f'{variant}/{name}: session not finalized'
+            logged=[json.loads(line) for line in log.read_text().splitlines()]
+            live=[row for row in stdout_records if row.get('event')=='connect']
+            file_events=[row for row in logged if row.get('event')=='connect']
+            assert len(live)==len(file_events)==(0 if summary_only else 2),f'{variant}/{name}: output policy mismatch'
+            assert all(secret in row['cmdline'] for row in live),f'{variant}/{name}: live display no longer preserves original argv'
+            if redaction=='all':
+                assert all(row[7].startswith('<redacted:') for row in rows) and secret not in log.read_text(),f'{variant}/{name}: selected full redaction lost'
+            credential_rows=sum(secret in row[7] for row in rows)
+            if redaction=='off':
+                assert credential_rows==2 and secret in log.read_text(),f'{variant}/{name}: negative privacy control no longer discriminates'
+            record.update(redaction=redaction,summary_only=summary_only,provider=provider,persisted=2,credential_rows=credential_rows,file_connects=len(file_events))
+        results.append(record)
+    finally:
+        if protected is not None:protected.chmod(0o700)
+        (root/'results.json').write_text(json.dumps({'holder':ready,'results':results},indent=2)+'\n')
+
+try:
+    assert select.select([holder.stdout],[],[],5)[0],'socket fixture did not become ready'
+    ready=json.loads(holder.stdout.readline())
+    expected_endpoints={(ready['pid'],'tcp',*endpoint) for endpoint in ready['endpoints']}
+    assert len(expected_endpoints)==2,'socket fixture does not hold two distinct endpoints'
+    binaries=[('candidate',candidate)]+([('baseline',baseline)] if baseline else [])
+    for variant,binary in binaries:
+        print(f'{variant}: {binary} sha256={hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()}',flush=True)
+        for kind in ['kv','preset','provider']:
+            for mode in ['regular','symlink','absent','permission','dangling','directory','fifo']:
+                exercise(binary,variant,kind,mode)
+        for kind,mode in [('preset','dangling-parent'),('preset','not-directory'),('kv','native-env'),('provider','native-env'),('kv','native-xdg'),('provider','layered'),('provider','bad-earlier-valid-later'),('kv','explicit-replaces-bad-default'),('kv','no-config'),('preset','no-config-valid-preset'),('preset','no-config-preset')]:
+            exercise(binary,variant,kind,mode)
+        rows=[row for row in results if row['variant']==variant]
+        counts={label:sum(row['outcome']==label for row in rows) for label in ['loaded','refused','fallback','timed_out']}
+        counts['unproven_permissions']=sum(row['outcome'].startswith('UNPROVEN') for row in rows)
+        print(f'PASS {variant}: {len(rows)} discovery cases; {json.dumps(counts,sort_keys=True)}; actual durable rows={sum(row.get("persisted",0) for row in rows)}',flush=True)
+finally:
+    if holder.poll() is None:
+        holder.stdin.write('x');holder.stdin.flush();holder.wait(timeout=5)
+    print(f'Retained configuration discovery evidence: {root}',flush=True)
+PY
+# END CONFIG_DISCOVERY_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E config validation tests passed"
