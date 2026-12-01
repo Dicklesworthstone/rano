@@ -30,7 +30,7 @@ print(f'  retained fixtures={root}')
 holder_code = '''import json,socket,sys
 s=socket.socket();s.bind(('127.0.0.1',0));s.listen()
 c=socket.socket();c.connect(s.getsockname());a,_=s.accept()
-print(json.dumps({'port':s.getsockname()[1]}),flush=True)
+print(json.dumps({'port':s.getsockname()[1]}),flush=1)
 sys.stdin.read(1);c.close();a.close();s.close();sys.stdin.read(1)
 '''
 fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
@@ -40,8 +40,10 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'quiet apricot', 'small plum', 'mild pear', 'pale fig', 'soft peach',
         'amber mango', 'sweet cherry', 'mellow melon',
         'quiet cedar', 'small maple', 'gentle-birch', 'plain willow',
-        'light oak', 'mellow pine', 'soft elm']
-holder_argv = [sys.executable, '-u', '-c', holder_code, 'claude', '--password', fake[0],
+        'light oak', 'mellow pine', 'soft elm',
+        'quiet-azalea', 'mild-wisteria', 'soft-linden', 'pale-juniper', 'calm-cypress',
+        'muted-holly']
+holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
                '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
                f'-HX-API-Key: {fake[7]}', f'--proxy-header=Proxy-Authorization: Basic {fake[8]}',
@@ -51,7 +53,15 @@ holder_argv = [sys.executable, '-u', '-c', holder_code, 'claude', '--password', 
                '-c', f'http.https://example.test/.extraHeader=Authorization: Basic {fake[16]}',
                f'-chttp.extraHeader=Cookie: sid={fake[17]}',
                '--http-password', fake[18], f'--user=guest:{fake[19]}',
+               f'--url=https://example.test/?page=one&access_token={fake[20]}&view=full',
+               f'endpoint=https://example.test/?page=one&%61pi%5fkey={fake[21]}',
+               f'https://example.test/#/callback?view=full&client_secret={fake[22]}',
+               f'https://example.test/?page=one&x-amz-signature={fake[23]}',
+               f'https://example.test/?page=one&code={fake[24]}',
+               f"curl 'https://example.test/?page=one&access_token={fake[25]}'",
                '--url=https://example.test/path@version',
+               '--url=https://example.test/?page=one&view=full#chapter',
+               '--url=https://example.test/?q=why?code=example',
                '--header=Accept: text/plain']
 
 def read_records(path):
@@ -79,7 +89,8 @@ def await_event(path, event, monitor, database=False):
 for mode in ['secrets', 'off', 'all', 'audit']:
     case = root / mode
     case.mkdir()
-    holder = subprocess.Popen(holder_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    holder = subprocess.Popen(holder_argv, executable=sys.executable,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     json.loads(holder.stdout.readline())
     monitor = None
     try:
@@ -135,6 +146,8 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert all('--model two words' in value for value in durable), 'benign argument changed'
             assert all('--header=Accept: text/plain' in value for value in durable), 'benign header changed'
             assert all('--url=https://example.test/path@version' in value for value in durable), 'benign URL changed'
+            assert all('--url=https://example.test/?page=one&view=full#chapter' in value for value in durable), 'benign query changed'
+            assert all('--url=https://example.test/?q=why?code=example' in value for value in durable), 'query value treated as a new field'
             assert all('-u -c import json,socket,sys' in value for value in durable), 'Python option mistaken for basic auth'
             assert all('http.https://example.test/.extraHeader=Authorization: <redacted>' in value for value in durable), 'Git header mask missing'
             assert all('-u <redacted> -U<redacted> --url=<redacted>' in value for value in durable), 'HTTP credential masks missing'
@@ -142,6 +155,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert all('<redacted>' in value for value in durable), 'mask missing'
         if mode != 'audit':
             assert any(fake[0] in row.get('cmdline', '') for row in live), 'live display policy changed'
+            assert any(fake[20] in row.get('cmdline', '') for row in live), 'live URL display policy changed'
         else:
             assert not any(row.get('event') for row in live), 'audit summary-only policy changed'
         print(f'  PASS {mode}: connects/closes, attribution, SQLite, file, CSV, JSONL, session metadata')

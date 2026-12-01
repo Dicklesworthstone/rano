@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Keep credentials in URL queries and fragments out of protected command-line
+  artifacts, including parameters after an ordinary query field, percent-encoded
+  credential names, OAuth codes and signed-URL signatures. Mask the complete URL
+  while preserving its option or assignment prefix and ordinary URLs.
 - Restrict explicit-PID descendant scans to the selected trees' and ancestors'
   command lines while retaining compact host topology. Provider inheritance,
   exclusions, PID reuse checks and out-of-scope reparenting remain observable;

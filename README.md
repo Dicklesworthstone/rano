@@ -784,7 +784,7 @@ Masking preserves `/proc` argument boundaries, including empty arguments and val
 | Mode | Behavior |
 |------|----------|
 | `off` *(default)* | Store cmdlines verbatim |
-| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, named credential flags, HTTP authentication options and headers, URLs containing userinfo, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
+| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, named credential flags, HTTP authentication options and headers, URLs containing userinfo or named credential parameters, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
 | `all` | Replace the whole cmdline with `<redacted:N args>` |
 
 For HTTP headers, `secrets` recognizes `Authorization`, `Proxy-Authorization`,
@@ -810,6 +810,15 @@ are replaced in full, preserving any option or assignment prefix. An `@` in
 the URL's path, query or fragment alone does not trigger this rule.
 Git authorization and cookie headers supplied through `-c http.extraHeader=…`
 or `-chttp.extraHeader=…`, including URL-scoped keys, are also masked.
+
+Named credentials in URL queries and fragments also mask the complete URL,
+including when ordinary parameters precede them. This covers credential names
+containing key/token/secret/password/credential, authentication fields, OAuth
+`code`, and signed-URL `sig`, `signature`, `x-amz-signature` and
+`x-goog-signature` fields. Parameter names are percent-decoded once; values are
+not decoded or treated as extra parameters. For example,
+`--url=https://example.test/?page=one&access_token=…` becomes
+`--url=<redacted>`. URLs containing only ordinary parameters remain unchanged.
 
 ```bash
 # Audit preset enables this by default; equivalently:

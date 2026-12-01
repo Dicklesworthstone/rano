@@ -1990,9 +1990,43 @@ fn credential_header_prefix(token: &str) -> Option<&str> {
     .then_some(&token[..header_start + prefix.len()])
 }
 
-/// Recognize a URI authority containing userinfo, including option and
-/// environment assignments. Mask the whole URI: retaining a partial URL can
-/// otherwise expose a second credential in its path, query or fragment.
+/// Recognize named credentials in URI parameters, including percent-encoded
+/// names. Decode names only: a value mentioning a credential key is not itself
+/// an authentication parameter, and encoded separators must not create fields.
+fn is_credential_url_parameter(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    let name = String::from_utf8_lossy(&decoded);
+    looks_like_secret_key(&name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "auth"
+                | "authorization"
+                | "code"
+                | "signature"
+                | "sig"
+                | "x-amz-signature"
+                | "x-goog-signature"
+        )
+}
+
+/// Recognize URI userinfo or named query/fragment credentials, including option
+/// and environment assignments. Mask the whole URI: retaining a partial URL can
+/// otherwise expose another credential in its path, query or fragment.
 fn credential_url_prefix(token: &str) -> Option<&str> {
     let scheme_end = token.find("://")?;
     let scheme_start = token[..scheme_end].find('=').map_or(0, |index| index + 1);
@@ -2007,8 +2041,31 @@ fn credential_url_prefix(token: &str) -> Option<&str> {
     {
         return None;
     }
-    let authority = token[scheme_end + 3..].split(['/', '?', '#']).next()?;
-    authority.contains('@').then_some(&token[..scheme_start])
+    let uri = &token[scheme_end + 3..];
+    let authority = uri.split(['/', '?', '#']).next()?;
+    let has_credential = |parameters: &str| {
+        parameters.split(['&', ';']).any(|parameter| {
+            parameter
+                .split_once('=')
+                .is_some_and(|(name, _)| is_credential_url_parameter(name))
+        })
+    };
+    let (before_fragment, fragment) = uri
+        .split_once('#')
+        .map_or((uri, None), |(before, fragment)| (before, Some(fragment)));
+    let credential_parameter = before_fragment
+        .split_once('?')
+        .is_some_and(|(_, query)| has_credential(query))
+        || fragment.is_some_and(|fragment| {
+            // Fragments can carry OAuth fields directly, or a route followed
+            // by its own query. A later '?' within a value remains value data.
+            let parameters = fragment
+                .split_once('?')
+                .filter(|(route, _)| !route.contains('='))
+                .map_or(fragment, |(_, parameters)| parameters);
+            has_credential(parameters)
+        });
+    (authority.contains('@') || credential_parameter).then_some(&token[..scheme_start])
 }
 
 // A match pattern, session label or shell-command argument may contain several
@@ -2025,7 +2082,7 @@ fn contains_credential_marker(value: &str) -> bool {
                 .split_once('=')
                 .map_or((word, false), |(name, _)| (name, true));
             credential_header_prefix(word).is_some()
-                || credential_url_prefix(word).is_some()
+                || credential_url_prefix(word.trim_matches(['\'', '"'])).is_some()
                 || word
                     .strip_prefix("-u")
                     .or_else(|| word.strip_prefix("-U"))
@@ -26060,6 +26117,83 @@ mod tests {
             redact_config_text("curl -u guest:quiet snow"),
             REDACTED_PLACEHOLDER
         );
+    }
+
+    #[test]
+    fn credential_url_parameters_mask_every_position_and_encoded_names() {
+        for url in [
+            "https://example.test/?access_token=quiet",
+            "https://example.test/?page=one&access_token=quiet&view=full",
+            "https://example.test/?page=one;api_key=quiet",
+            "https://example.test/?page=one&%61ccess%5ftoken=quiet",
+            "https://example.test/?page=one&%41UTHORIZATION=quiet",
+            "https://example.test/?page=one&X-Amz-Signature=quiet",
+            "https://example.test/?page=one&X-Goog-Signature=quiet",
+            "https://example.test/?page=one&sig=quiet",
+            "https://example.test/?page=one&code=quiet",
+            "https://example.test/?page=one&password=",
+            "https://example.test/#token=quiet&view=full",
+            "https://example.test/#/callback?view=full&client_secret=quiet",
+            "https://example.test/?page=one#view=full&auth=quiet",
+            "https://example.test/?bad%=value&token=quiet",
+        ] {
+            for prefix in ["", "--url=", "ENDPOINT="] {
+                let token = format!("{prefix}{url}");
+                assert_eq!(mask_token(&token), format!("{prefix}<redacted>"));
+                assert_eq!(redact_argv(&[&token], RedactMode::Off), token);
+                assert_eq!(redact_argv(&[&token], RedactMode::All), "<redacted:1 args>");
+                assert_eq!(redact_config_text(&token), REDACTED_PLACEHOLDER);
+            }
+        }
+    }
+
+    #[test]
+    fn credential_url_parameter_detection_keeps_benign_urls_and_value_boundaries() {
+        for token in [
+            "https://example.test/?page=one&view=full#chapter",
+            "--url=https://example.test/?q=access_token%3dquiet",
+            "https://example.test/?next=callback%3ftoken%3dquiet",
+            "https://example.test/?q=word%26token%3dquiet",
+            "https://example.test/?q=why?code=example",
+            "https://example.test/#q=why?code=example",
+            "https://example.test/#/route?q=why?code=example",
+            "https://example.test/?codebook=quiet",
+            "https://example.test/?%=quiet&%a=quiet&%gg=quiet",
+            "https://example.test/?雪=quiet",
+            "/tmp/archive://host/?page=one&auth=quiet",
+        ] {
+            assert_eq!(mask_token(token), token);
+        }
+        for name in ["token", "%74oken", "api%5fkey", "auth", "sig", "code"] {
+            assert!(is_credential_url_parameter(name));
+        }
+        for name in ["", "%", "%a", "%gg", "page", "codebook", "%2574oken"] {
+            assert!(!is_credential_url_parameter(name));
+        }
+        // Paths are outside this URL rule. The existing assignment heuristic
+        // can independently mask a token-shaped path before an equals sign.
+        assert!(credential_url_prefix("https://example.test/path/token=quiet").is_none());
+        assert_eq!(
+            mask_token("https://example.test/path/token=quiet"),
+            "https://example.test/path/token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn credential_urls_in_quoted_shell_arguments_mask_the_whole_command() {
+        for command in [
+            "curl 'https://example.test/?page=one&access_token=quiet-azalea'",
+            "curl \"https://example.test/?page=one&access_token=quiet-azalea\"",
+            "curl '--url=https://example.test/?page=one&access_token=quiet-azalea'",
+            "curl 'https://example.test/#/callback?view=full&client_secret=quiet-azalea'",
+        ] {
+            assert_eq!(
+                redact_argv(&["sh", "-c", command], RedactMode::Secrets),
+                "sh -c <redacted>"
+            );
+            assert_eq!(redact_config_text(command), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_argv(&[command], RedactMode::Off), command);
+        }
     }
 
     #[test]
