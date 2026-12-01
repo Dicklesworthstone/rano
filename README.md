@@ -316,6 +316,11 @@ SNI messages, known inode changes and retired tuples cannot supply an old associ
 A hostname already observed on the same held inode remains historical evidence
 after cache expiry. Sockets that disappear entirely between polls remain outside
 the observer's coverage.
+Each held observation also remembers the time of its latest TLS evidence or
+conflict, independently of DNS/PTR fallback timestamps. Cache eviction cannot let
+an older ClientHello replace a newer observed name, or make a same-time conflict
+disappear. An eligible, strictly newer TLS capture can resolve a dated conflict;
+a conflict with unknown timing remains ambiguous.
 Report domain/provider groups containing multiple provenance kinds are labeled
 `mixed`; a single SNI row does not promote other DNS/PTR/unresolved observations
 in that group to SNI evidence.

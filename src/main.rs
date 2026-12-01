@@ -8803,10 +8803,81 @@ fn socket_close_is_observable(
     }
 }
 
+fn copy_domain_primary(
+    evidence: &mut pcap_capture::DomainEvidence,
+    previous: &pcap_capture::DomainEvidence,
+) {
+    evidence.hostname.clone_from(&previous.hostname);
+    evidence.source = previous.source;
+    evidence.scope = previous.scope;
+    evidence.captured_at = previous.captured_at;
+    evidence.offline = previous.offline;
+}
+
+/// The bounded cache is only a recent view of a socket's evidence. Retain the
+/// observation's newer SNI and conflict timestamp independently of the primary
+/// DNS/PTR fallback, so cache eviction cannot reorder or resolve that history.
+fn merge_sni_evidence(
+    previous: Option<&pcap_capture::DomainEvidence>,
+    mut evidence: pcap_capture::DomainEvidence,
+    dns_fallback: impl FnOnce() -> pcap_capture::DomainEvidence,
+) -> pcap_capture::DomainEvidence {
+    let candidate_sni = evidence.source == Some(pcap_capture::DomainSource::Sni);
+    let candidate_at = evidence
+        .sni_captured_at
+        .or(evidence.captured_at.filter(|_| candidate_sni));
+    evidence.sni_captured_at = candidate_at;
+    let Some(previous) = previous else {
+        return evidence;
+    };
+    let previous_sni = previous.source == Some(pcap_capture::DomainSource::Sni);
+    let previous_at = previous
+        .sni_captured_at
+        .or(previous.captured_at.filter(|_| previous_sni));
+    if previous_sni
+        && !previous.sni_ambiguous
+        && matches!((candidate_at, previous_at), (Some(candidate), Some(known)) if candidate < known)
+    {
+        copy_domain_primary(&mut evidence, previous);
+        evidence.sni_captured_at = previous_at;
+        evidence.sni_ambiguous = false;
+        return evidence;
+    }
+    let strictly_newer =
+        matches!((candidate_at, previous_at), (Some(candidate), Some(known)) if candidate > known);
+    let equal_time_conflict = previous_sni
+        && candidate_sni
+        && previous_at.is_some()
+        && previous_at == candidate_at
+        && previous.hostname != evidence.hostname;
+    let conflict_time_unknown = (previous.sni_ambiguous && previous_at.is_none())
+        || (evidence.sni_ambiguous && candidate_at.is_none());
+    if evidence.sni_ambiguous || (previous.sni_ambiguous && !strictly_newer) || equal_time_conflict
+    {
+        if candidate_sni {
+            evidence = dns_fallback();
+        }
+        evidence.sni_ambiguous = true;
+        evidence.sni_captured_at = if conflict_time_unknown {
+            None
+        } else {
+            previous_at.max(candidate_at)
+        };
+    } else if previous_sni && !candidate_sni {
+        // Preserve the earlier proven name but keep current DNS candidates and
+        // cache-pressure uncertainty from the new observation.
+        copy_domain_primary(&mut evidence, previous);
+        evidence.sni_captured_at = previous_at;
+    } else {
+        evidence.sni_captured_at = candidate_at.or(previous_at);
+    }
+    evidence
+}
+
 fn resolve_observed_domain(
     key: &ConnKey,
     previous: Option<&pcap_capture::DomainEvidence>,
-    cache: Option<&mut pcap_capture::DomainCache>,
+    mut cache: Option<&mut pcap_capture::DomainCache>,
     dns: &mut Option<PtrResolver>,
     ptr_enabled: bool,
     not_before: SystemTime,
@@ -8815,24 +8886,19 @@ fn resolve_observed_domain(
         return pcap_capture::DomainEvidence::default();
     }
     let mut evidence = cache
+        .as_mut()
         .map(|cache| match key.proto {
             Proto::Tcp => cache.lookup(socket_flow(key), key.inode, not_before),
             Proto::Udp => cache.lookup_dns(key.remote_ip),
         })
         .unwrap_or_default();
-    if let Some(previous) = previous.filter(|previous| {
-        previous.source == Some(pcap_capture::DomainSource::Sni)
-            && evidence.source != Some(pcap_capture::DomainSource::Sni)
-            && !evidence.sni_ambiguous
-    }) {
-        // A held socket retains its actual earlier SNI after cache expiry.
-        // Carry only that provenance forward: current DNS candidates and any
-        // cache-pressure uncertainty must not be replaced by the old snapshot.
-        evidence.hostname.clone_from(&previous.hostname);
-        evidence.source = previous.source;
-        evidence.scope = previous.scope;
-        evidence.captured_at = previous.captured_at;
-        evidence.offline = previous.offline;
+    if key.proto == Proto::Tcp {
+        evidence = merge_sni_evidence(previous, evidence, || {
+            cache
+                .as_mut()
+                .map(|cache| cache.lookup_dns(key.remote_ip))
+                .unwrap_or_default()
+        });
     }
     if evidence.hostname.is_none() && ptr_enabled {
         evidence.hostname = dns
@@ -8940,41 +9006,13 @@ fn reconcile_captured_observation(
         Proto::Udp => cache.lookup_dns_observed(key.remote_ip, info.last_seen),
     };
     let previous = &info.domain_evidence;
-    if previous.sni_ambiguous && evidence.source == Some(pcap_capture::DomainSource::Sni) {
-        // A historical lookup cannot prove that an evicted conflict ended.
-        // Only another live observation may establish a fresh SNI association.
-        evidence = cache.lookup_dns_observed(key.remote_ip, info.last_seen);
-        evidence.sni_ambiguous = true;
+    if key.proto == Proto::Tcp {
+        evidence = merge_sni_evidence(Some(previous), evidence, || {
+            cache.lookup_dns_observed(key.remote_ip, info.last_seen)
+        });
     }
-    if previous.source == Some(pcap_capture::DomainSource::Sni)
-        && evidence.source == Some(pcap_capture::DomainSource::Sni)
-    {
-        if let (Some(previous_at), Some(captured_at)) = (previous.captured_at, evidence.captured_at)
-        {
-            if captured_at < previous_at
-                || (captured_at == previous_at && evidence.hostname != previous.hostname)
-            {
-                // The bounded flow cache may have forgotten a newer mapping or
-                // a same-time conflict that this observation still remembers.
-                evidence = cache.lookup_dns_observed(key.remote_ip, info.last_seen);
-                evidence.sni_ambiguous = captured_at == previous_at;
-            }
-        }
-    }
-    if evidence.source != Some(pcap_capture::DomainSource::Sni) {
-        // Eviction cannot establish that an earlier conflict disappeared.
-        evidence.sni_ambiguous |= previous.sni_ambiguous;
-        let retain_sni =
-            previous.source == Some(pcap_capture::DomainSource::Sni) && !evidence.sni_ambiguous;
-        let retain_ptr =
-            previous.source == Some(pcap_capture::DomainSource::Ptr) && evidence.hostname.is_none();
-        if retain_sni || retain_ptr {
-            evidence.hostname.clone_from(&previous.hostname);
-            evidence.source = previous.source;
-            evidence.scope = previous.scope;
-            evidence.captured_at = previous.captured_at;
-            evidence.offline = previous.offline;
-        }
+    if previous.source == Some(pcap_capture::DomainSource::Ptr) && evidence.hostname.is_none() {
+        copy_domain_primary(&mut evidence, previous);
     }
     apply_domain_evidence(key, info, evidence, stats)
 }
@@ -14642,6 +14680,271 @@ mod tests {
         assert!(conflicted.dns_incomplete);
         assert!(conflicted.hostname.is_none());
         assert!(conflicted.source.is_none());
+    }
+
+    #[test]
+    fn held_sni_history_survives_eviction_and_requires_newer_evidence_to_clear_conflict() {
+        let key = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
+        let now = SystemTime::now();
+        let observed_at = now - Duration::from_secs(30);
+        let older_at = now - Duration::from_secs(35);
+        let fresh_at = now - Duration::from_secs(20);
+        for fallback in ["dns", "ptr", "unknown"] {
+            let mut cache = pcap_capture::DomainCache::with_max_entries(3);
+            let mut resolver = (fallback == "ptr").then(|| {
+                let mut resolver = PtrResolver::with_lookup(|_| panic!("cached PTR must suffice"));
+                resolver.cache.insert(
+                    key.remote_ip,
+                    DnsCacheEntry {
+                        value: Some("reverse.test".to_string()),
+                        stored_at: Instant::now(),
+                    },
+                );
+                resolver
+            });
+            let ptr_enabled = fallback == "ptr";
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&key),
+                hostname: "observed.test".to_string(),
+                captured_at: observed_at,
+                offline: true,
+            });
+            let observed = resolve_observed_domain(
+                &key,
+                None,
+                Some(&mut cache),
+                &mut resolver,
+                ptr_enabled,
+                UNIX_EPOCH,
+            );
+            assert_eq!(observed.source, Some(pcap_capture::DomainSource::Sni));
+            assert_eq!(observed.sni_captured_at, Some(observed_at));
+            // Evict the actual bound record rather than merely manufacturing a
+            // new previous snapshot. The observation retains its provenance.
+            for local_port in 45001..=45004 {
+                cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                    flow: pcap_capture::FlowKey {
+                        local_port,
+                        ..socket_flow(&key)
+                    },
+                    hostname: "unrelated.test".to_string(),
+                    captured_at: SystemTime::now(),
+                    offline: false,
+                });
+            }
+            assert!(
+                cache
+                    .lookup_observed(socket_flow(&key), key.inode, UNIX_EPOCH, SystemTime::now())
+                    .sni_captured_at
+                    .is_none()
+            );
+            if fallback == "dns" {
+                cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                    ip: key.remote_ip,
+                    hostname: "dns.test".to_string(),
+                    // This primary fallback timestamp is newer than fresh_at;
+                    // it must never be mistaken for the SNI conflict time.
+                    captured_at: SystemTime::now(),
+                    ttl_seconds: 300,
+                    offline: false,
+                });
+            }
+            let mut retained = observed;
+            for hostname in ["older-one.test", "older-two.test"] {
+                cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                    flow: socket_flow(&key),
+                    hostname: hostname.to_string(),
+                    captured_at: older_at,
+                    offline: false,
+                });
+                retained = resolve_observed_domain(
+                    &key,
+                    Some(&retained),
+                    Some(&mut cache),
+                    &mut resolver,
+                    ptr_enabled,
+                    UNIX_EPOCH,
+                );
+                assert_eq!(retained.hostname.as_deref(), Some("observed.test"));
+                assert_eq!(retained.source, Some(pcap_capture::DomainSource::Sni));
+                assert_eq!(retained.captured_at, Some(observed_at));
+                assert_eq!(retained.sni_captured_at, Some(observed_at));
+                assert!(retained.offline);
+                assert!(
+                    !retained.sni_ambiguous,
+                    "older conflict revoked newer observed SNI"
+                );
+            }
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&key),
+                hostname: "conflicting.test".to_string(),
+                captured_at: observed_at,
+                offline: false,
+            });
+            for _ in 0..2 {
+                retained = resolve_observed_domain(
+                    &key,
+                    Some(&retained),
+                    Some(&mut cache),
+                    &mut resolver,
+                    ptr_enabled,
+                    UNIX_EPOCH,
+                );
+                assert!(retained.sni_ambiguous);
+                assert_eq!(retained.sni_captured_at, Some(observed_at));
+                let (hostname, source, scope) = match fallback {
+                    "dns" => (
+                        Some("dns.test"),
+                        Some(pcap_capture::DomainSource::Dns),
+                        "host-ip",
+                    ),
+                    "ptr" => (
+                        Some("reverse.test"),
+                        Some(pcap_capture::DomainSource::Ptr),
+                        "reverse-ip",
+                    ),
+                    _ => (None, None, "unresolved"),
+                };
+                assert_eq!(retained.hostname.as_deref(), hostname);
+                assert_eq!(retained.source, source);
+                assert_eq!(retained.scope, scope);
+                if fallback == "dns" {
+                    assert!(retained.captured_at.unwrap() > fresh_at);
+                    assert_eq!(retained.dns_candidates, ["dns.test"]);
+                } else {
+                    assert!(retained.captured_at.is_none());
+                }
+            }
+            retained = resolve_observed_domain(
+                &key,
+                Some(&retained),
+                None,
+                &mut resolver,
+                ptr_enabled,
+                UNIX_EPOCH,
+            );
+            assert!(retained.sni_ambiguous);
+            assert_eq!(retained.sni_captured_at, Some(observed_at));
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&key),
+                hostname: "fresh.test".to_string(),
+                captured_at: fresh_at,
+                offline: false,
+            });
+            let recovered = resolve_observed_domain(
+                &key,
+                Some(&retained),
+                Some(&mut cache),
+                &mut resolver,
+                ptr_enabled,
+                UNIX_EPOCH,
+            );
+            assert_eq!(recovered.hostname.as_deref(), Some("fresh.test"));
+            assert_eq!(recovered.source, Some(pcap_capture::DomainSource::Sni));
+            assert_eq!(recovered.captured_at, Some(fresh_at));
+            assert_eq!(recovered.sni_captured_at, Some(fresh_at));
+            assert_eq!(recovered.scope, "socket-tuple");
+            assert!(!recovered.sni_ambiguous && !recovered.offline);
+            if let Some(resolver) = resolver {
+                assert_eq!(resolver.health.requested, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn held_sni_conflict_without_timestamp_stays_unknown_across_repeated_captures() {
+        let key = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
+        let mut previous = pcap_capture::DomainEvidence {
+            hostname: Some("reverse.test".to_string()),
+            source: Some(pcap_capture::DomainSource::Ptr),
+            scope: "reverse-ip",
+            sni_ambiguous: true,
+            ..pcap_capture::DomainEvidence::default()
+        };
+        let now = SystemTime::now();
+        let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+        for age in [3, 2, 1] {
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&key),
+                hostname: "unproven.test".to_string(),
+                captured_at: now - Duration::from_secs(age),
+                offline: false,
+            });
+            previous = resolve_observed_domain(
+                &key,
+                Some(&previous),
+                Some(&mut cache),
+                &mut None,
+                true,
+                UNIX_EPOCH,
+            );
+            assert_eq!(previous.hostname.as_deref(), Some("reverse.test"));
+            assert_eq!(previous.source, Some(pcap_capture::DomainSource::Ptr));
+            assert!(previous.sni_ambiguous);
+            assert!(
+                previous.sni_captured_at.is_none(),
+                "unknown conflict acquired an invented timestamp"
+            );
+            assert!(previous.captured_at.is_none());
+        }
+    }
+
+    #[test]
+    fn captured_reconciliation_accepts_proven_newer_sni_within_the_observed_interval() {
+        let (opening, mut info) = alert_test_connection();
+        let now = SystemTime::now();
+        let conflict_at = now - Duration::from_secs(15);
+        let fresh_at = now - Duration::from_secs(10);
+        info.opened_at = now - Duration::from_secs(20);
+        info.last_seen = now - Duration::from_secs(5);
+        let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+        for hostname in ["one.test", "two.test"] {
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&opening.key),
+                hostname: hostname.to_string(),
+                captured_at: conflict_at,
+                offline: false,
+            });
+        }
+        let mut stats = Stats::default();
+        stats.observed_open(info.provider, opening.key.socket_kind);
+        let conflicted = resolve_observed_domain(
+            &opening.key,
+            None,
+            Some(&mut cache),
+            &mut None,
+            false,
+            info.capture_floor,
+        );
+        assert!(conflicted.sni_ambiguous && conflicted.hostname.is_none());
+        assert_eq!(conflicted.sni_captured_at, Some(conflict_at));
+        apply_domain_evidence(&opening.key, &mut info, conflicted, &mut stats);
+        cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+            flow: socket_flow(&opening.key),
+            hostname: "fresh.test".to_string(),
+            captured_at: fresh_at,
+            offline: false,
+        });
+        assert!(reconcile_captured_observation(
+            &opening.key,
+            &mut info,
+            Some(&cache),
+            &mut stats
+        ));
+        assert_eq!(info.domain.as_deref(), Some("fresh.test"));
+        assert_eq!(info.domain_source.as_deref(), Some("sni"));
+        assert!(!info.domain_evidence.sni_ambiguous);
+        assert_eq!(info.domain_evidence.captured_at, Some(fresh_at));
+        assert_eq!(info.domain_evidence.sni_captured_at, Some(fresh_at));
+        assert_eq!(info.last_seen, now - Duration::from_secs(5));
+        assert_eq!(stats.per_domain.get("fresh.test"), Some(&1));
+        assert_eq!((stats.connects, stats.closes, stats.active), (1, 0, 1));
+        assert!(!reconcile_captured_observation(
+            &opening.key,
+            &mut info,
+            Some(&cache),
+            &mut stats
+        ));
     }
 
     #[test]

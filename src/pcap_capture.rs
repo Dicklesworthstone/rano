@@ -175,6 +175,9 @@ pub struct DomainEvidence {
     pub dns_candidate_count: usize,
     pub dns_incomplete: bool,
     pub sni_ambiguous: bool,
+    // Ordering evidence for eligible SNI, including conflicts whose selected
+    // hostname instead comes from DNS/PTR. Keep it independent of captured_at.
+    pub sni_captured_at: Option<SystemTime>,
 }
 
 impl Default for DomainEvidence {
@@ -189,6 +192,7 @@ impl Default for DomainEvidence {
             dns_candidate_count: 0,
             dns_incomplete: false,
             sni_ambiguous: false,
+            sni_captured_at: None,
         }
     }
 }
@@ -292,18 +296,21 @@ impl DomainCache {
             }
             record.inode = Some(inode);
             record.last_seen = now;
-            evidence.sni_ambiguous = record.ambiguous;
             if let Some(mapping) = &record.mapping {
                 let floor = record
                     .not_before
                     .map_or(not_before, |floor| floor.max(not_before));
-                if !record.ambiguous && mapping.captured_at >= floor && !is_expired(mapping, now) {
-                    evidence.hostname = Some(mapping.hostname.clone());
-                    evidence.source = Some(mapping.source);
-                    evidence.scope = "socket-tuple";
-                    evidence.captured_at = Some(mapping.captured_at);
-                    evidence.offline = mapping.offline;
-                    return evidence;
+                if mapping.captured_at >= floor && !is_expired(mapping, now) {
+                    evidence.sni_captured_at = Some(mapping.captured_at);
+                    evidence.sni_ambiguous = record.ambiguous;
+                    if !record.ambiguous {
+                        evidence.hostname = Some(mapping.hostname.clone());
+                        evidence.source = Some(mapping.source);
+                        evidence.scope = "socket-tuple";
+                        evidence.captured_at = Some(mapping.captured_at);
+                        evidence.offline = mapping.offline;
+                        return evidence;
+                    }
                 }
             }
         }
@@ -346,6 +353,7 @@ impl DomainCache {
                 .map_or(not_before, |floor| floor.max(not_before));
             if let Some(mapping) = &record.mapping {
                 if mapping.captured_at >= floor && !is_expired(mapping, observed_through) {
+                    evidence.sni_captured_at = Some(mapping.captured_at);
                     evidence.sni_ambiguous = record.ambiguous;
                     if !record.ambiguous {
                         evidence.hostname = Some(mapping.hostname.clone());
@@ -3648,6 +3656,144 @@ mod tests {
         assert_eq!(dns.dns_candidate_count, 1);
         assert!(dns.dns_incomplete && dns.hostname.is_none());
         assert!(cache.dns_entries + cache.by_flow.len() <= 2);
+    }
+
+    #[test]
+    fn sni_provenance_retains_conflict_time_independently_of_dns_and_mapped_addresses() {
+        let now = SystemTime::now();
+        let dns_at = now - Duration::from_secs(20);
+        let sni_at = now - Duration::from_secs(10);
+        let first_seen = now - Duration::from_secs(15);
+        let last_seen = now - Duration::from_secs(5);
+        let native = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mapped = FlowKey {
+            local_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            remote_ip: "::ffff:192.0.2.10".parse().unwrap(),
+            ..native
+        };
+        let mut cache = DomainCache::with_max_entries(100);
+        cache.insert_dns(
+            native.remote_ip,
+            "fallback.test".to_string(),
+            dns_at,
+            300,
+            false,
+        );
+        for hostname in ["first.test", "second.test"] {
+            cache.insert_sni(native, hostname.to_string(), sni_at, true);
+        }
+        for tuple in [native, mapped] {
+            let historical = cache.lookup_observed(tuple, 11, first_seen, last_seen);
+            let live = cache.lookup(tuple, 11, first_seen);
+            for evidence in [historical, live] {
+                assert_eq!(evidence.hostname.as_deref(), Some("fallback.test"));
+                assert_eq!(evidence.source, Some(DomainSource::Dns));
+                assert_eq!(evidence.scope, "host-ip");
+                assert_eq!(evidence.captured_at, Some(dns_at));
+                assert!(!evidence.offline);
+                assert!(evidence.sni_ambiguous);
+                assert_eq!(evidence.sni_captured_at, Some(sni_at));
+            }
+        }
+        for evidence in [
+            cache.lookup_dns(mapped.remote_ip),
+            cache.lookup_dns_observed(native.remote_ip, last_seen),
+        ] {
+            assert!(!evidence.sni_ambiguous);
+            assert!(evidence.sni_captured_at.is_none());
+        }
+
+        let fresh_at = now - Duration::from_secs(2);
+        cache.insert_sni(mapped, "fresh.test".to_string(), fresh_at, false);
+        let fresh = cache.lookup(native, 11, first_seen);
+        assert_eq!(fresh.hostname.as_deref(), Some("fresh.test"));
+        assert_eq!(fresh.source, Some(DomainSource::Sni));
+        assert_eq!(fresh.captured_at, Some(fresh_at));
+        assert_eq!(fresh.sni_captured_at, Some(fresh_at));
+        assert!(!fresh.sni_ambiguous);
+        let earlier = cache.lookup_observed(mapped, 11, first_seen, last_seen);
+        assert_eq!(earlier.source, Some(DomainSource::Dns));
+        assert!(earlier.sni_captured_at.is_none() && !earlier.sni_ambiguous);
+        let current = cache.lookup_observed(mapped, 11, first_seen, fresh_at);
+        assert_eq!(current.source, Some(DomainSource::Sni));
+        assert_eq!(current.sni_captured_at, Some(fresh_at));
+    }
+
+    #[test]
+    fn sni_provenance_omits_conflicts_outside_capture_floor_clock_and_ttl_bounds() {
+        let now = SystemTime::now();
+        let dns_at = now - Duration::from_secs(20);
+        let sni_at = now - Duration::from_secs(10);
+        let tuple = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        for invalid in ["caller-floor", "record-floor", "expired", "future"] {
+            let mut cache = DomainCache::with_max_entries(100);
+            cache.insert_dns(
+                tuple.remote_ip,
+                "fallback.test".to_string(),
+                dns_at,
+                300,
+                false,
+            );
+            for hostname in ["first.test", "second.test"] {
+                cache.insert_sni(tuple, hostname.to_string(), sni_at, false);
+            }
+            let mut floor = UNIX_EPOCH;
+            let record = cache.by_flow.get_mut(&tuple).unwrap();
+            match invalid {
+                "caller-floor" => floor = sni_at + Duration::from_nanos(1),
+                "record-floor" => record.not_before = Some(sni_at + Duration::from_nanos(1)),
+                "expired" => record.mapping.as_mut().unwrap().ttl = Duration::from_secs(1),
+                "future" => {
+                    // Simulate a backwards clock after the capture was accepted.
+                    record.mapping.as_mut().unwrap().captured_at = now + Duration::from_secs(60);
+                }
+                _ => unreachable!(),
+            }
+            if invalid == "expired" {
+                let earlier =
+                    cache.lookup_observed(tuple, 11, floor, sni_at + Duration::from_millis(500));
+                assert!(earlier.sni_ambiguous);
+                assert_eq!(earlier.sni_captured_at, Some(sni_at));
+            }
+            let historical = cache.lookup_observed(tuple, 11, floor, now - Duration::from_secs(1));
+            let live = cache.lookup(tuple, 11, floor);
+            for evidence in [historical, live] {
+                assert_eq!(evidence.hostname.as_deref(), Some("fallback.test"));
+                assert_eq!(evidence.source, Some(DomainSource::Dns));
+                assert_eq!(evidence.captured_at, Some(dns_at));
+                assert!(!evidence.sni_ambiguous, "invalid={invalid}");
+                assert!(evidence.sni_captured_at.is_none(), "invalid={invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn sni_provenance_never_carries_a_different_inodes_conflict() {
+        let now = SystemTime::now();
+        let captured_at = now - Duration::from_secs(10);
+        let native = flow("192.0.2.10".parse().unwrap(), 443, 40001);
+        let mapped = FlowKey {
+            local_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            remote_ip: "::ffff:192.0.2.10".parse().unwrap(),
+            ..native
+        };
+        let mut cache = DomainCache::with_max_entries(100);
+        for hostname in ["first.test", "second.test"] {
+            cache.insert_sni(native, hostname.to_string(), captured_at, false);
+        }
+        let bound = cache.lookup(native, 11, UNIX_EPOCH);
+        assert!(bound.sni_ambiguous);
+        assert_eq!(bound.sni_captured_at, Some(captured_at));
+        let other = cache.lookup_observed(mapped, 22, UNIX_EPOCH, now);
+        assert!(other.sni_captured_at.is_none() && !other.sni_ambiguous);
+        assert_eq!(cache.by_flow[&native].inode, Some(11));
+        assert!(cache.by_flow[&native].ambiguous);
+
+        let replacement = cache.lookup(mapped, 22, UNIX_EPOCH);
+        assert!(replacement.sni_captured_at.is_none() && !replacement.sni_ambiguous);
+        let old = cache.lookup_observed(native, 11, UNIX_EPOCH, now);
+        assert!(old.sni_captured_at.is_none() && !old.sni_ambiguous);
+        assert_eq!(cache.by_flow[&native].inode, Some(22));
     }
 
     #[test]
