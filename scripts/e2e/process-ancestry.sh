@@ -1017,6 +1017,329 @@ else
     e2e_info "SKIP closed-socket PTR fixture: requires Linux /proc socket inode identities"
 fi
 
+# BEGIN THREAD_SOCKET_OWNERSHIP_REGRESSION
+e2e_section "Linux thread-private socket ownership and task churn"
+if [[ "$(uname -s)" == "Linux" ]]; then
+python3 - "$RANO" "$E2E_OUTPUT_DIR" <<'PY' || e2e_fail "thread socket ownership regression failed; inspect retained evidence"
+import hashlib
+import json
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+root = Path(tempfile.mkdtemp(prefix='thread-sockets-', dir=sys.argv[2]))
+print(f'  retained thread socket fixtures={root}', flush=True)
+holder_code = r'''
+import ctypes,json,os,queue,socket,sys,threading
+libc=ctypes.CDLL(None,use_errno=True)
+libc.close_range.argtypes=[ctypes.c_uint,ctypes.c_uint,ctypes.c_int]
+libc.close_range.restype=ctypes.c_int
+replies=queue.Queue()
+def unshare():
+    if libc.close_range(1000000,1000000,2):
+        raise OSError(ctypes.get_errno(),'close_range(CLOSE_RANGE_UNSHARE)')
+def serve(commands,ready,sockets=None):
+    retired=False
+    if sockets is None:
+        server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+        client=socket.create_connection(server.getsockname());accepted,_=server.accept()
+        server.close();sockets=[client,accepted]
+    tid=threading.get_native_id()
+    def state():
+        return {'pid':os.getpid(),'tid':tid,'fds':[s.fileno() for s in sockets],
+            'endpoints':[[*s.getsockname(),*s.getpeername()] for s in sockets],
+            'inodes':[os.readlink('/proc/self/task/%d/fd/%d'%(tid,s.fileno()))[8:-1] for s in sockets]}
+    ready.put(state())
+    while True:
+        command=commands.get()
+        try:
+            if command=='private':
+                unshare();replies.put(state())
+            elif command=='transfer':
+                next_commands=queue.Queue();next_ready=queue.Queue()
+                next_thread=threading.Thread(target=serve,args=(next_commands,next_ready,sockets))
+                next_thread.start();new_state=next_ready.get(timeout=5)
+                unshare()
+                for sock in sockets:os.close(sock.fileno())
+                retired=True
+                replies.put((new_state,next_commands,next_thread))
+            elif command=='proof':
+                sockets[0].sendall(b'proof')
+                assert sockets[1].recv(5)==b'proof'
+                replies.put(state())
+            elif command=='rename':
+                assert libc.prctl(15,b'renamed-worker',0,0,0)==0
+                replies.put(state())
+            elif command=='close':
+                for sock in sockets:sock.close()
+                replies.put({'closed':True})
+            elif command=='quit':
+                if not retired:
+                    for sock in sockets:sock.close()
+                replies.put({'stopped':True});return
+        except BaseException as error:
+            replies.put({'error':str(error)})
+commands=queue.Queue();ready=queue.Queue();retired=[]
+active=threading.Thread(target=serve,args=(commands,ready));active.start()
+print(json.dumps({'kind':'ready',**ready.get(timeout=5)}),flush=True)
+def request(command):
+    commands.put(command);result=replies.get(timeout=5)
+    if isinstance(result,dict) and 'error' in result:raise RuntimeError(result['error'])
+    return result
+try:
+    for line in sys.stdin:
+        command=line.strip()
+        if command=='private':
+            result=request(command)
+            for fd in result['fds']:os.close(fd)
+        elif command=='transfer':
+            result,next_commands,next_thread=request(command)
+            retired.append((commands,active));commands=next_commands;active=next_thread
+        elif command=='retire':
+            for old_commands,old_thread in retired:
+                old_commands.put('quit');replies.get(timeout=5);old_thread.join(timeout=5)
+                assert not old_thread.is_alive()
+            retired=[];result={'retired':True}
+        elif command=='quit':
+            break
+        else:result=request(command)
+        print(json.dumps({'kind':command,**result}),flush=True)
+finally:
+    commands.put('quit');replies.get(timeout=5);active.join(timeout=5)
+    for old_commands,old_thread in retired:
+        old_commands.put('quit');replies.get(timeout=5);old_thread.join(timeout=5)
+'''
+
+# Pause one actual task-directory traversal after the initial task enumeration.
+# The fixture then transfers the held descriptors to a newly created task.
+shim_source = root / 'task_pause.c'
+shim_source.write_text(r'''
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static DIR *(*next_opendir)(const char *);
+__attribute__((constructor)) static void initialize(void) {
+    next_opendir=dlsym(RTLD_NEXT,"opendir");
+}
+DIR *opendir(const char *path) {
+    const char *target=getenv("RANO_TEST_TASK_PATH");
+    const char *armed=getenv("RANO_TEST_TASK_ARMED");
+    const char *probe=getenv("RANO_TEST_TASK_PROBE");
+    const char *release=getenv("RANO_TEST_TASK_RELEASE");
+    if (target && armed && probe && release && !strcmp(path,target) && !access(armed,F_OK)) {
+        int fd=syscall(SYS_openat,AT_FDCWD,probe,O_WRONLY|O_CREAT|O_APPEND,0600);
+        if (fd>=0) { syscall(SYS_write,fd,"x",1); syscall(SYS_close,fd); }
+        while (access(release,F_OK)) usleep(1000);
+    }
+    return next_opendir(path);
+}
+''')
+shim = root / 'task_pause.so'
+subprocess.run([os.environ.get('CC','cc'),'-shared','-fPIC','-O2','-Wall','-Wextra',
+    str(shim_source),'-ldl','-o',str(shim)],check=True)
+
+def exercise(executable, label, repaired, churn=False):
+    executable = str(Path(executable).resolve(strict=True))
+    case = root / label; case.mkdir()
+    # Keep the interpreter installation path out of argv: a path containing a
+    # provider name would make the controlled final marker ambiguous.
+    holder = subprocess.Popen(['python3','-u','-c',holder_code,'claude'],executable=sys.executable,
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+    monitor = None
+    release = case / 'scan-release'
+    result = {'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
+              'repaired':repaired,'churn':churn}
+    def receive():
+        assert select.select([holder.stdout],[],[],10)[0], f'{label}: fixture did not respond'
+        value = json.loads(holder.stdout.readline())
+        assert 'error' not in value, value
+        return value
+    def command(value):
+        holder.stdin.write(value+'\n');holder.stdin.flush()
+        return receive()
+    def records(path):
+        if not path.exists(): return []
+        return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')]
+    def events(kind):
+        return [row for row in records(case/'stdout.jsonl') if row.get('event')==kind]
+    database = case / 'events.sqlite'
+    def poll():
+        with sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=1) as conn:
+            return conn.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+    def wait_until(predicate, description):
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            assert monitor.poll() is None, f'{label}: observer exited before {description}'
+            try:
+                if predicate(): return
+            except sqlite3.OperationalError: pass
+            time.sleep(.01)
+        raise AssertionError(f'{label}: timed out waiting for {description}; '+(case/'stderr').read_text())
+    try:
+        ready=receive()
+        assert ready['kind']=='ready' and ready['pid']==holder.pid and ready['tid']!=holder.pid, ready
+        result['ready']=ready
+        expected_inodes=set(ready['inodes'])
+        assert len(expected_inodes)==2 and len(ready['endpoints'])==2
+        expected={(holder.pid,'tcp',*endpoint) for endpoint in ready['endpoints']}
+        armed=case/'scan-armed';probe=case/'scan-probe'
+        environment=dict(os.environ)
+        if churn:
+            environment.update(LD_PRELOAD=str(shim),RANO_TEST_TASK_PATH=f'/proc/{holder.pid}/task/{holder.pid}/fd',
+                RANO_TEST_TASK_ARMED=str(armed),RANO_TEST_TASK_PROBE=str(probe),RANO_TEST_TASK_RELEASE=str(release))
+        argv=[executable,'--no-config','--pid',str(holder.pid),'--no-descendants','--no-dns',
+            '--no-banner','--json','--interval-ms','100','--stats-interval-ms','0',
+            '--sqlite',str(database),'--log-file',str(case/'file.jsonl'),'--log-format','json',
+            '--alert-max-connections','3','--alert-max-per-provider','3',
+            '--alert-duration-ms','1','--alert-cooldown-ms','0']
+        result['command']=argv
+        with (case/'stdout.jsonl').open('w') as output,(case/'stderr').open('w') as errors:
+            monitor=subprocess.Popen(argv,stdout=output,stderr=errors,env=environment)
+            wait_until(lambda:len(events('connect'))==2 and poll()[1:]==(2,1),'two shared-table endpoints')
+            private=command('private');result['private']=private
+            assert set(private['inodes'])==expected_inodes and private['endpoints']==ready['endpoints'], 'unsharing changed the sockets'
+            leader_inodes={os.readlink(path)[8:-1] for path in Path(f'/proc/{holder.pid}/fd').iterdir()
+                if os.readlink(path).startswith('socket:[')}
+            assert not expected_inodes.intersection(leader_inodes), 'leader still owns the private descriptors'
+            old_poll=poll()[0]
+            if repaired:
+                wait_until(lambda:poll()[0]!=old_poll and poll()[1:]==(2,1),'a complete private-table poll')
+                assert len(events('connect'))==2 and not events('close'), 'private-table handoff invented an episode'
+                assert not [row for row in records(case/'stdout.jsonl') if row.get('type')=='alert'], 'handoff fabricated an alert'
+            else:
+                wait_until(lambda:len(events('close'))==2 and poll()[1:]==(0,1),'baseline false closes')
+            proof=command('proof');result['proof_after_handoff']=proof
+            assert proof['endpoints']==ready['endpoints'] and set(proof['inodes'])==expected_inodes, 'held sockets no longer exchange data'
+
+            # Start another observer only after the sockets became private.
+            private_probe=subprocess.run([executable,'--no-config','--pid',str(holder.pid),
+                '--no-descendants','--once','--no-sqlite','--json','--no-dns','--no-banner',
+                '--stats-interval-ms','0'],capture_output=True,text=True,timeout=10)
+            (case/'initially-private.jsonl').write_text(private_probe.stdout)
+            (case/'initially-private.stderr').write_text(private_probe.stderr)
+            initial=[row for row in map(json.loads,private_probe.stdout.splitlines()) if row.get('event')=='connect']
+            assert private_probe.returncode==0 and len(initial)==(2 if repaired else 0), 'initial private socket coverage differs'
+            if initial: assert {json.loads(row['ownership_json'])['inode'] for row in initial}==expected_inodes
+            task_probe=subprocess.run([executable,'--no-config','--pid',str(private['tid']),
+                '--no-descendants','--once','--no-sqlite','--json','--no-dns','--no-banner',
+                '--stats-interval-ms','0'],capture_output=True,text=True,timeout=10)
+            (case/'explicit-task.jsonl').write_text(task_probe.stdout)
+            (case/'explicit-task.stderr').write_text(task_probe.stderr)
+            task_rows=[row for row in map(json.loads,task_probe.stdout.splitlines()) if row.get('event')=='connect']
+            assert task_probe.returncode==0 and len(task_rows)==2, 'explicit private worker TID lost its sockets'
+            assert {json.loads(row['ownership_json'])['inode'] for row in task_rows}==expected_inodes
+            assert {(row['local'],row['remote']) for row in task_rows}=={
+                (f'{endpoint[0]}:{endpoint[1]}',f'{endpoint[2]}:{endpoint[3]}') for endpoint in ready['endpoints']}
+            for row in task_rows:
+                owner=json.loads(row['ownership_json'])
+                assert row['pid']==owner['pid']==owner['root_pid']==private['tid']
+                assert row['provider']=='anthropic' and owner['provider_origin']['pid']==private['tid']
+            renamed=command('rename')
+            assert renamed['tid']==proof['tid'] and set(renamed['inodes'])==expected_inodes
+
+            if churn:
+                armed.write_text('pause after the task list is sampled')
+                wait_until(lambda:probe.exists() and probe.stat().st_size>0,'the actual task scan barrier')
+                transferred=command('transfer');result['transfer']=transferred
+                assert transferred['tid']!=private['tid'] and set(transferred['inodes'])==expected_inodes
+                assert Path(f"/proc/{holder.pid}/task/{private['tid']}").exists(), 'old empty task must remain alive through the scan'
+                armed.rename(case/'scan-armed-used');release.write_text('resume the sampled task scan')
+                wait_until(lambda:poll()[1:]==(2,0),'an incomplete task-churn poll retaining both endpoints')
+                assert not events('close') and len(events('connect'))==2, 'new task transfer fabricated lifecycle events'
+                assert not [row for row in records(case/'stdout.jsonl') if row.get('type')=='alert'], 'partial task scan fabricated alerts'
+                wait_until(lambda:poll()[1:]==(2,1),'stable task-scan recovery')
+                assert 'tasks changed during fd scan' in (case/'stderr').read_text(), 'task-set change was not diagnosed'
+                result['proof_after_churn']=command('proof')
+                assert set(result['proof_after_churn']['inodes'])==expected_inodes
+                # Retire the now-empty old task between polls, leaving the new
+                # task's descriptors untouched and its process identity stable.
+                monitor.send_signal(signal.SIGSTOP)
+                command('retire')
+                assert not Path(f"/proc/{holder.pid}/task/{private['tid']}").exists()
+                old_poll=poll()[0];monitor.send_signal(signal.SIGCONT)
+                wait_until(lambda:poll()[0]!=old_poll and poll()[1:]==(2,1),'stable task retirement')
+                assert not events('close') and len(events('connect'))==2
+            result['before_real_close']={'connects':len(events('connect')),'closes':len(events('close')),
+                'alerts':[row for row in records(case/'stdout.jsonl') if row.get('type')=='alert']}
+            command('close')
+            wait_until(lambda:len(events('close'))==2 and poll()[1:]==(0,1),'actual socket closure')
+            monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+
+        live=records(case/'stdout.jsonl')
+        summary=[row['summary'] for row in live if 'summary' in row]
+        assert len(summary)==1
+        summary=summary[0];result['summary']=summary;result['exit_code']=monitor.returncode
+        assert (summary['connects'],summary['closes'],summary['active'],summary['peak_active'])==(2,2,0,2), summary
+        assert (summary['observation_errors']>0)==churn and monitor.returncode==(1 if churn else 0), summary
+        assert not summary['log_failed'] and not summary['stdout_failed'], summary
+        durable=summary['sqlite']
+        assert (durable['observed'],durable['persisted'],durable['queue_lost'],durable['write_lost'],durable['metadata_lost'])==(4,4,0,0,0) and not durable['failed'], durable
+        alerts=[row for row in live if row.get('type')=='alert']
+        assert len(alerts)==summary['alerts']==2 and all(row['kind']=='long_duration' for row in alerts), 'missing duration proof or fabricated concurrency threshold'
+        assert len(result['before_real_close']['alerts'])==(0 if repaired else 2), 'duration alerts did not distinguish the real close from the handoff'
+        event_rows=[row for row in live if 'event' in row]
+        assert [row for row in records(case/'file.jsonl') if 'event' in row]==event_rows
+        identities={}
+        for row in event_rows:
+            owner=json.loads(row['ownership_json'])
+            assert row['pid']==holder.pid and row['provider']=='anthropic'
+            assert owner['pid']==owner['root_pid']==owner['provider_origin']['pid']==holder.pid
+            assert [item['pid'] for item in owner['owners']]==[holder.pid], 'shared task tables became duplicate process owners'
+            assert owner['inode'] in expected_inodes
+            identities.setdefault(owner['observation_id'],[]).append(row['event'])
+        assert len(identities)==2 and all(events==['connect','close'] for events in identities.values())
+        with sqlite3.connect(database) as conn:
+            stored=conn.execute('SELECT pid,proto,local_ip,local_port,remote_ip,remote_port FROM events WHERE event="connect"').fetchall()
+            assert len(stored)==2 and set(stored)==expected
+            assert conn.execute('SELECT count(*) FROM events').fetchone()[0]==4
+            assert conn.execute('SELECT count(*) FROM events WHERE alert=1 AND event="close"').fetchone()[0]==2
+            session=conn.execute('SELECT end_ts,connects,closes,active_at_poll,poll_valid FROM sessions').fetchone()
+            assert session[0] and session[1:]==(2,2,0,1)
+            assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(4,4,0,0,0,0)
+            assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+        result['passed']=True
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        proof = ('same two socket identities, process attribution, true-close alerts and durable lifecycle'
+            if repaired else 'two false closes and premature duration alerts while the same sockets remain usable')
+        print(f'  PASS {label}: {proof}',flush=True)
+    except BaseException as error:
+        result['failure']=str(error)
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        raise
+    finally:
+        release.write_text('release any stalled fixture traversal')
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGCONT);monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        if holder.poll() is None:
+            holder.stdin.write('quit\n');holder.stdin.flush()
+            try:holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        (case/'holder.stderr').write_text(holder.stderr.read())
+        holder.stdin.close();holder.stdout.close();holder.stderr.close()
+
+baseline=os.environ.get('RANO_THREAD_SOCKET_BASELINE')
+if baseline: exercise(baseline,'baseline-private-tables',False)
+exercise(sys.argv[1],'candidate-private-tables',True)
+exercise(sys.argv[1],'candidate-task-churn',True,True)
+PY
+else
+    e2e_info "SKIP thread-private socket fixture: requires Linux task descriptors"
+fi
+# END THREAD_SOCKET_OWNERSHIP_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E process ancestry tests passed"

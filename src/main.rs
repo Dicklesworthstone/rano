@@ -8627,82 +8627,16 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
             }
             continue;
         }
-        match (
-            own_namespace.as_ref(),
-            fs::read_link(format!("/proc/{}/ns/net", pid)),
-        ) {
-            (Ok(ours), Ok(theirs))
-                if ours.as_os_str().is_empty() || theirs.as_os_str().is_empty() =>
-            {
-                errors.push((
-                    *pid,
-                    format!(
-                        "cannot inspect network namespace for PID {}: inaccessible namespace link",
-                        pid
-                    ),
-                ));
-                continue;
-            }
-            (Ok(ours), Ok(theirs)) if *ours == theirs => {}
-            (_, Err(error)) if error.kind() == io::ErrorKind::NotFound && !process_exists(*pid) => {
-                continue;
-            }
-            (Ok(_), Ok(_)) => {
-                errors.push((*pid, format!("PID {} is in another network namespace; this /proc backend cannot observe its endpoints", pid)));
-                continue;
-            }
-            (ours, theirs) => {
-                errors.push((
-                    *pid,
-                    format!(
-                        "cannot inspect network namespace for PID {}: {:?}, {:?}",
-                        pid,
-                        ours.err(),
-                        theirs.err()
-                    ),
-                ));
-                continue;
-            }
-        }
-        let fd_dir = format!("/proc/{}/fd", pid);
-        let entries = match fs::read_dir(&fd_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !process_exists(*pid) => {
-                continue;
-            }
-            Err(error) => {
-                errors.push((*pid, format!("cannot inspect {}: {}", fd_dir, error)));
-                continue;
-            }
-        };
-        let mut process_inodes = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    errors.push((*pid, format!("cannot enumerate {}: {}", fd_dir, error)));
-                    continue;
-                }
-            };
-            match fs::read_link(entry.path()) {
-                Ok(link) => {
-                    if let Some(inode) = parse_socket_inode(&link.to_string_lossy()) {
-                        process_inodes.push(inode);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => errors.push((
-                    *pid,
-                    format!("cannot inspect {}: {}", entry.path().display(), error),
-                )),
-            }
-        }
+        let process_dir = PathBuf::from(format!("/proc/{pid}"));
+        let (process_inodes, task_errors) =
+            scan_process_task_inodes(&process_dir, *pid, &own_namespace);
         if read_proc_stat(*pid).as_ref() != Some(stat) {
             if process_exists(*pid) {
                 errors.push((*pid, format!("PID {} identity/topology changed or became unreadable during fd scan; socket ownership rejected", pid)));
             }
             continue;
         }
+        errors.extend(task_errors.into_iter().map(|error| (*pid, error)));
         for inode in process_inodes {
             map.entry(inode).or_default().push(stat.identity);
         }
@@ -8712,6 +8646,166 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
         owners: map,
         errors,
     }
+}
+
+/// A selected process owns the union of its tasks' descriptor tables. Threads
+/// normally share files, but close_range(CLOSE_RANGE_UNSHARE) can separate them
+/// without creating a descendant process. Explicit nonleader TIDs retain their
+/// narrower task scope instead of inheriting another thread's descriptors.
+#[cfg(not(target_os = "macos"))]
+fn process_task_ids(process_dir: &Path, pid: u32) -> Result<Vec<u32>, String> {
+    let status_path = process_dir.join("status");
+    let status = fs::read_to_string(&status_path)
+        .map_err(|error| format!("cannot inspect {}: {}", status_path.display(), error))?;
+    let tgid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:"))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|tgid| *tgid > 0)
+        .ok_or_else(|| format!("invalid thread group identity in {}", status_path.display()))?;
+    if tgid != pid {
+        return Ok(vec![pid]);
+    }
+    let task_dir = process_dir.join("task");
+    let entries = fs::read_dir(&task_dir)
+        .map_err(|error| format!("cannot inspect {}: {}", task_dir.display(), error))?;
+    let mut tasks = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("cannot enumerate {}: {}", task_dir.display(), error))?;
+        if let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .filter(|tid| *tid > 0)
+        {
+            tasks.push(tid);
+        }
+    }
+    tasks.sort_unstable();
+    if !tasks.contains(&pid) {
+        return Err(format!(
+            "PID {pid} task enumeration omitted its selected identity; socket observations incomplete"
+        ));
+    }
+    Ok(tasks)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_task_stat(task_dir: &Path, tid: u32) -> Option<ProcStat> {
+    let content = fs::read(task_dir.join("stat")).ok()?;
+    let stat = parse_proc_stat(&String::from_utf8_lossy(&content))?;
+    (stat.identity.pid == tid).then_some(stat)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn scan_process_task_inodes(
+    process_dir: &Path,
+    pid: u32,
+    own_namespace: &io::Result<PathBuf>,
+) -> (HashSet<u64>, Vec<String>) {
+    let mut inodes = HashSet::new();
+    let mut errors = Vec::new();
+    let tasks = match process_task_ids(process_dir, pid) {
+        Ok(tasks) => tasks,
+        Err(error) => return (inodes, vec![error]),
+    };
+    let mut observed_tasks = Vec::new();
+    for tid in &tasks {
+        let task_dir = process_dir.join("task").join(tid.to_string());
+        let Some(before) = read_task_stat(&task_dir, *tid) else {
+            errors.push(format!(
+                "PID {pid} task {tid} changed or became unreadable before fd scan; socket observations incomplete"
+            ));
+            continue;
+        };
+        observed_tasks.push((task_dir.clone(), before.identity));
+        match (
+            own_namespace.as_ref(),
+            fs::read_link(task_dir.join("ns/net")),
+        ) {
+            (Ok(ours), Ok(theirs))
+                if ours.as_os_str().is_empty() || theirs.as_os_str().is_empty() =>
+            {
+                errors.push(format!(
+                    "cannot inspect network namespace for PID {pid} task {tid}: inaccessible namespace link"
+                ));
+                continue;
+            }
+            (Ok(ours), Ok(theirs)) if *ours == theirs => {}
+            (Ok(_), Ok(_)) => {
+                errors.push(format!(
+                    "PID {pid} task {tid} is in another network namespace; this /proc backend cannot observe its endpoints"
+                ));
+                continue;
+            }
+            (ours, theirs) => {
+                errors.push(format!(
+                    "cannot inspect network namespace for PID {pid} task {tid}: {:?}, {:?}",
+                    ours.err(),
+                    theirs.err()
+                ));
+                continue;
+            }
+        }
+        let fd_dir = task_dir.join("fd");
+        let entries = match fs::read_dir(&fd_dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                errors.push(format!("cannot inspect {}: {}", fd_dir.display(), error));
+                continue;
+            }
+        };
+        let mut task_inodes = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    errors.push(format!("cannot enumerate {}: {}", fd_dir.display(), error));
+                    continue;
+                }
+            };
+            match fs::read_link(entry.path()) {
+                Ok(link) => {
+                    if let Some(inode) = parse_socket_inode(&link.to_string_lossy()) {
+                        task_inodes.push(inode);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => errors.push(format!(
+                    "cannot inspect {}: {}",
+                    entry.path().display(),
+                    error
+                )),
+            }
+        }
+        if read_task_stat(&task_dir, *tid).map(|stat| stat.identity) != Some(before.identity) {
+            errors.push(format!(
+                "PID {pid} task {tid} identity changed or became unreadable during fd scan; socket ownership rejected"
+            ));
+            continue;
+        }
+        inodes.extend(task_inodes);
+    }
+    // A vanished or newly created task may have transferred descriptors to a
+    // private table that this traversal did not see. Let the next stable poll
+    // establish a closure rather than treating task churn as an empty owner.
+    match process_task_ids(process_dir, pid) {
+        Ok(after) if after == tasks => {}
+        Ok(_) => errors.push(format!(
+            "PID {pid} tasks changed during fd scan; socket observations incomplete"
+        )),
+        Err(error) => errors.push(error),
+    }
+    for (task_dir, before) in observed_tasks {
+        if read_task_stat(&task_dir, before.pid).map(|stat| stat.identity) != Some(before) {
+            errors.push(format!(
+                "PID {pid} task {} changed before fd scan completed; socket observations incomplete",
+                before.pid
+            ));
+        }
+    }
+    (inodes, errors)
 }
 
 fn canonicalize_inode_owners(map: &mut HashMap<u64, Vec<ProcessIdentity>>) {
@@ -16773,7 +16867,11 @@ mod tests {
                 .to_string_lossy(),
         )
         .unwrap();
-        let pid = std::process::id();
+        // Other Rust tests create and retire threads concurrently. Select this
+        // stable task so this process-identity test does not depend on their
+        // churn; the separate CLI fixture verifies full thread-group coverage.
+        // SAFETY: gettid has no arguments and returns the calling Linux task.
+        let pid = unsafe { libc::gettid() as u32 };
         let actual = read_proc_stat(pid).unwrap();
         let mut snapshot = ProcessSnapshot::default();
         snapshot.stat.insert(pid, actual.clone());
@@ -16793,6 +16891,99 @@ mod tests {
             assert!(!rejected.owners.contains_key(&inode));
             assert!(!rejected.errors.is_empty());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn task_socket_fixture(process_dir: &Path, tid: u32, namespace: &str, inodes: Option<&[u64]>) {
+        use std::os::unix::fs::symlink;
+
+        let task = process_dir.join("task").join(tid.to_string());
+        fs::create_dir_all(task.join("ns")).unwrap();
+        let mut fields = vec!["0"; 20];
+        fields[0] = "S";
+        fields[1] = "1";
+        fields[19] = "100";
+        fs::write(
+            task.join("stat"),
+            format!("{tid} (worker name) {}\n", fields.join(" ")),
+        )
+        .unwrap();
+        symlink(namespace, task.join("ns/net")).unwrap();
+        if let Some(inodes) = inodes {
+            fs::create_dir(task.join("fd")).unwrap();
+            for (fd, inode) in inodes.iter().enumerate() {
+                symlink(
+                    format!("socket:[{inode}]"),
+                    task.join("fd").join(fd.to_string()),
+                )
+                .unwrap();
+            }
+        } else {
+            fs::write(task.join("fd"), "not a descriptor directory").unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn task_socket_scan_unions_private_tables_without_duplicate_owners() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Name:\tworker\nTgid:\t42\n").unwrap();
+        task_socket_fixture(&process, 42, "net:[same]", Some(&[100, 101]));
+        task_socket_fixture(&process, 43, "net:[same]", Some(&[100, 101, 102]));
+        task_socket_fixture(&process, 44, "net:[same]", Some(&[101, 103]));
+        let namespace = Ok(PathBuf::from("net:[same]"));
+        assert_eq!(process_task_ids(&process, 42).unwrap(), [42, 43, 44]);
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        assert_eq!(inodes, HashSet::from([100, 101, 102, 103]));
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // An explicitly selected TID must not acquire sockets belonging only
+        // to its leader or siblings merely because /proc/TID/task lists them.
+        assert_eq!(process_task_ids(&process, 43).unwrap(), [43]);
+        let (inodes, errors) = scan_process_task_inodes(&process, 43, &namespace);
+        assert_eq!(inodes, HashSet::from([100, 101, 102]));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn task_socket_scan_reports_incomplete_task_evidence() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        task_socket_fixture(&process, 42, "net:[same]", Some(&[100]));
+        task_socket_fixture(&process, 43, "net:[other]", Some(&[101]));
+        task_socket_fixture(&process, 44, "net:[same]", Some(&[102]));
+        task_socket_fixture(&process, 45, "net:[same]", None);
+        fs::write(process.join("task/44/stat"), "unreadable task identity").unwrap();
+        let namespace = Ok(PathBuf::from("net:[same]"));
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        assert_eq!(inodes, HashSet::from([100]));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("task 43")
+                    && error.contains("another network namespace"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("task 44") && error.contains("before fd scan"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("task/45/fd") && error.contains("cannot inspect"))
+        );
+        fs::write(process.join("status"), "Tgid:\t0\n").unwrap();
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        assert!(inodes.is_empty());
+        assert!(errors[0].contains("invalid thread group identity"));
+        fs::write(process.join("status"), "Tgid:\t99\n").unwrap();
+        assert!(
+            process_task_ids(&process, 99)
+                .unwrap_err()
+                .contains("omitted its selected identity")
+        );
     }
 
     #[test]

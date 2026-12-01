@@ -136,7 +136,7 @@ old or new executable throughout activation.
 
 Native monitoring has two backends with the same events and output:
 
-- **Linux** reads `/proc`: process records, `/proc/<pid>/fd` socket links and the `/proc/net/{tcp,tcp6,udp,udp6}` tables.
+- **Linux** reads `/proc`: process records, each target thread's `/proc/<pid>/task/<tid>/fd` socket links and the `/proc/net/{tcp,tcp6,udp,udp6}` tables.
 - **macOS** (since 0.2.1) reads the whole process table with `sysctl(KERN_PROC_ALL)` and arguments with `KERN_PROCARGS2`. For each target it lists socket descriptors with `proc_pidinfo(PROC_PIDLISTFDS)` and reads each socket's TCP/UDP endpoints and state with `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`.
 
 The monitor checks its backend before starting capture or creating SQLite/file output, and refuses with an actionable error (`backend_unavailable` in JSON diagnostics) if the check fails:
@@ -145,6 +145,14 @@ The monitor checks its backend before starting capture or creating SQLite/file o
 - **macOS:** its own process record, plus a loopback UDP probe socket (connected, never sent on) that must decode with the expected addresses, ports and protocol. A future kernel with a different socket record layout therefore fails closed instead of reporting zero sockets.
 
 Target-specific visibility failures during monitoring remain explicit observation errors and may coexist with valid observations of other targets. On macOS, an unprivileged observer cannot list the descriptors of other users' processes (root daemons, for example). Each such target is reported as an observation error, like an unreadable `/proc/<pid>/fd` on Linux.
+
+Selecting a Linux process includes sockets in all its worker threads, including
+threads with independent descriptor tables. A socket shared by several threads
+is counted once for that process, and provider attribution stays with the process.
+An explicit nonleader thread ID keeps its narrower, single-thread descriptor
+scope. Detected task changes or inaccessible tables make the poll incomplete;
+earlier socket episodes remain open until a later complete observation can
+establish their closure.
 
 The running observer always excludes its own PID from monitored targets, including explicit PID selection and descendant expansion. Its `--pattern` arguments and PTR lookup sockets therefore cannot create apparent AI traffic. Monitored parents, siblings and other descendants remain observable.
 
