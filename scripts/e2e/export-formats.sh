@@ -264,6 +264,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 binary = str(Path(sys.argv[1]).resolve())
 artifacts = Path(tempfile.mkdtemp(prefix='export-cancellation-', dir=sys.argv[2]))
@@ -290,11 +291,20 @@ for format_name in ('csv', 'jsonl'):
         name = f'{format_name}-{signum.name}'
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         try:
+            prefix = b''
+            # Direct CSV output may expose its header before any data row.
+            # This fixture has no embedded newlines: wait for an actual row,
+            # preserving the same deadline and every partial-record assertion.
+            required_newlines = 2 if format_name == 'csv' else 1
+            deadline = time.monotonic() + 15
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                assert selector.select(timeout=15), f'{name}: no records reached the output pipe'
-            prefix = os.read(process.stdout.fileno(), 4096)
-            assert b'\n' in prefix, f'{name}: cancellation requires a real completed output record'
+                while prefix.count(b'\n') < required_newlines:
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0 and selector.select(timeout=remaining), f'{name}: no data row reached the output pipe'
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    assert chunk, f'{name}: output ended before a completed data row'
+                    prefix += chunk
             assert process.poll() is None, f'{name}: export finished before interruption'
             process.send_signal(signum)
             remainder, errors = process.communicate(timeout=15)
@@ -348,6 +358,134 @@ assert hashlib.sha256(database.read_bytes()).hexdigest() == original_hash
 print(f'PASS cancellation/complete/broken-pipe matrix; evidence retained at {artifacts}')
 PY
 
+# Unlike Test 13's consumer, this reader does not drain after signalling. The
+# process must release its SQLite snapshot while the full pipe remains open.
+e2e_section "Test 14: Stalled export pipes cancel and release SQLite snapshots"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "stalled export matrix failed; inspect retained captures"
+import csv
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+if sys.platform != 'linux':
+    print('SKIP Linux full-pipe/WAL probe; portable cancellation controls ran in Test 13')
+    sys.exit(0)
+
+binary = str(Path(sys.argv[1]).resolve())
+artifacts = Path(tempfile.mkdtemp(prefix='export-stalled-', dir=sys.argv[2]))
+database = artifacts / 'history.sqlite'
+connection = sqlite3.connect(database, timeout=0.1)
+connection.execute('PRAGMA journal_mode=WAL')
+connection.execute('PRAGMA wal_autocheckpoint=0')
+connection.execute('CREATE TABLE events(id INTEGER PRIMARY KEY, ts TEXT, event TEXT, cmdline TEXT)')
+connection.executemany('INSERT INTO events VALUES(?,?,?,?)',
+                      ((index + 1, '2026-01-01T00:00:00Z', 'connect', 'x' * 16384)
+                       for index in range(128)))
+connection.commit()
+
+def checkpoint():
+    return connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+
+def wait_for_blocked_output(process, name):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        assert process.poll() is None, (name, 'export exited before its pipe filled', process.returncode)
+        state = Path(f'/proc/{process.pid}/wchan').read_text().strip()
+        if 'pipe_write' in state or 'poll' in state:
+            return
+        time.sleep(0.01)
+    raise AssertionError((name, 'export never waited for its full pipe', state))
+
+for format_name in ('csv', 'jsonl'):
+    command = [binary, 'export', '--format', format_name, '--sqlite', str(database),
+               '--fields', 'ts,cmdline']
+    for destination in ('stdout', 'fifo', 'merged'):
+        name = f'{format_name}-{destination}'
+        assert checkpoint() == (0, 0, 0)
+        if destination == 'fifo':
+            fifo = artifacts / f'{name}.fifo'
+            os.mkfifo(fifo)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            fcntl.fcntl(reader, fcntl.F_SETPIPE_SZ, 4096)
+            process = subprocess.Popen(command + ['--output', str(fifo)],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        else:
+            reader, writer = os.pipe()
+            fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+            process = subprocess.Popen(command, stdout=writer,
+                                       stderr=writer if destination == 'merged' else subprocess.PIPE)
+            os.close(writer)
+        try:
+            wait_for_blocked_output(process, name)
+            time.sleep(0.075)
+            assert process.poll() is None, (name, 'ordinary backpressure was discarded')
+            connection.execute("UPDATE events SET event=CASE event WHEN 'connect' THEN 'close' ELSE 'connect' END WHERE id=128")
+            connection.commit()
+            held = checkpoint()
+            assert held[0] == 1 and held[1] > held[2], (name, 'no held snapshot before signal', held)
+            signum = signal.SIGINT if format_name == 'csv' else signal.SIGTERM
+            process.send_signal(signum)
+            # Do not read or close either pipe until the child has exited.
+            process.wait(timeout=3)
+            assert process.returncode > 0, (name, 'cancelled export reported success', process.returncode)
+            assert checkpoint() == (0, 0, 0), (name, 'snapshot survived cancellation')
+            errors = process.stderr.read() if process.stderr is not None else b''
+            data = bytearray()
+            while True:
+                chunk = os.read(reader, 65536)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            (artifacts / f'{name}.out').write_bytes(data)
+            (artifacts / f'{name}.err').write_bytes(errors)
+            assert data, (name, 'no actual export bytes reached the pipe')
+            if destination != 'merged':
+                assert b'Export interrupted' in errors and b'partial' in errors, (name, errors)
+                assert not data.endswith(b'\n'), (name, 'large-record partial-tail control did not trigger')
+                # A tail is permitted only for a large interrupted stream
+                # record. Any complete preceding records must remain valid.
+                complete = bytes(data[:data.rfind(b'\n') + 1]).decode()
+                if format_name == 'jsonl':
+                    assert all(json.loads(line)['cmdline'] == 'x' * 16384 for line in complete.splitlines())
+                else:
+                    assert all(row['cmdline'] == 'x' * 16384 for row in csv.DictReader(io.StringIO(complete)))
+            print(f'PASS {name}: {signum.name}, exit={process.returncode}, retained={len(data)} bytes, WAL released')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            if process.stderr is not None:
+                process.stderr.close()
+            os.close(reader)
+
+fifo = artifacts / 'no-reader.fifo'
+os.mkfifo(fifo)
+no_reader = subprocess.Popen(command + ['--output', str(fifo)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    output, errors = no_reader.communicate(timeout=3)
+    (artifacts / 'no-reader.err').write_bytes(errors)
+    assert no_reader.returncode > 0 and not output, (no_reader.returncode, output, errors)
+    assert b'FIFO has no reader' in errors and b'start a reader' in errors, errors
+    print('PASS FIFO without reader: prompt actionable failure')
+finally:
+    if no_reader.poll() is None:
+        no_reader.kill()
+        no_reader.wait(timeout=5)
+    no_reader.stdout.close()
+    no_reader.stderr.close()
+connection.close()
+print(f'PASS full-pipe/FIFO/merged-stderr/WAL matrix; evidence retained at {artifacts}')
+PY
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E export format tests passed"
@@ -365,3 +503,5 @@ e2e_info "  - Special characters escaped"
 e2e_info "  - Combined filters"
 e2e_info "  - SIGINT/SIGTERM cancellation with nonzero exit and intact partial records"
 e2e_info "  - Complete file/pipe outputs and explicit broken-pipe failures"
+e2e_info "  - Full open stdout/FIFO pipes cancel without consumer progress and release SQLite snapshots"
+e2e_info "  - Merged blocked diagnostics cannot prevent cancellation; no-reader FIFOs fail promptly"

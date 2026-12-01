@@ -1063,6 +1063,20 @@ rollback-journal files, including symbolic-link and hard-link aliases. Choose a
 separate destination for shell redirection too: the shell opens `>` targets before
 rano starts.
 
+SIGINT or SIGTERM interrupts an export with a nonzero exit and an
+`Export interrupted; output may be partial` diagnostic. This includes stdout
+and named-pipe destinations whose readers remain open but stop consuming data.
+Cancellation releases the SQLite read snapshot so a stalled consumer cannot
+keep it pinned after shutdown. Diagnostics are best effort if stderr is also
+blocked. Ordinary backpressure remains in effect while the export is running.
+
+On Unix, a named-pipe output must already have a reader; otherwise opening it
+fails promptly with an actionable error. Already formatted records are flushed
+when the destination remains writable. A cancelled stream can end partway
+through a large record that exceeds the pipe's atomic-write size. Treat every
+interrupted export as an incomplete archive, even when its retained records
+parse successfully.
+
 ### Output Fields
 
 Both CSV and JSONL include these fields (in order for CSV):

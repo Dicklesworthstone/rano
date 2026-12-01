@@ -81,11 +81,29 @@ Consistent with `rano report`:
 ### Interrupted Exports
 
 SIGINT or SIGTERM stops an export with a nonzero exit and an explicit
-`Export interrupted; output may be partial` diagnostic. Already formatted
-records are flushed when the destination remains writable; retained output is
-not a complete archive. Cancellation is checked during SQLite query work,
-including scans that match no rows, as well as while writing records and after
-the final flush. Ordinary output write failures also produce a nonzero exit.
+`Export interrupted; output may be partial` diagnostic when stderr remains
+writable. Already formatted records are flushed when the destination remains
+writable; retained output is not a complete archive. Cancellation is checked
+during SQLite query work, including scans that match no rows, while writing
+records and after the final flush. A pipe whose reader stays open without
+consuming data no longer prevents cancellation or keeps the export's SQLite
+snapshot open. Blocked stderr diagnostics are also cancelled during shutdown.
+Ordinary output write failures produce a nonzero exit.
+
+On Unix, stdout and FIFO destinations receive individual formatted rows without
+an additional output buffer. Pipe records up to the destination's `PIPE_BUF`
+limit remain intact; a larger record can have an incomplete final tail when
+cancelled during a blocked write. Consumers must reject an interrupted export
+as a complete archive even if every retained row parses. Regular file outputs
+remain buffered, replace an existing destination and keep formatted records on
+cancellation when writable. They are not an atomic replacement of an earlier
+archive. An operating-system filesystem operation already in progress is
+outside the pipe cancellation guarantee.
+
+An explicit FIFO output requires a reader to be open before export starts.
+Without one, opening fails promptly with an actionable error. With a reader,
+ordinary backpressure is retained until the reader progresses or cancellation
+is requested; output is not accumulated in an unbounded queue.
 
 ## Field Order and Names
 
