@@ -8843,14 +8843,24 @@ fn collect_process_snapshot_for_scope(
     args: &MonitorArgs,
 ) -> ProcessSnapshot {
     if !args.patterns.is_empty() || args.pids.is_empty() {
-        return collect_process_snapshot(matcher);
+        let mut snapshot = collect_process_snapshot(matcher);
+        populate_explicit_processes(&mut snapshot, &args.pids, |pid, snapshot| {
+            snapshot_process(pid, matcher, snapshot)
+        });
+        return snapshot;
     }
     if !args.no_descendants {
         // Descendant discovery needs every process's compact identity/topology,
         // but not every unrelated process's argv. Retain that topology so a
         // previously tracked child that reparents out of scope is distinguishable
         // from one whose identity has become unreadable.
-        let topology = collect_process_topology();
+        let mut topology = collect_process_topology();
+        populate_explicit_processes(&mut topology, &args.pids, |pid, snapshot| {
+            let stat = read_proc_stat(pid)?;
+            let parent = stat.ppid;
+            snapshot.stat.insert(pid, stat);
+            Some(parent)
+        });
         #[cfg(target_os = "macos")]
         return darwin_backend::collect_process_scope(topology, &args.pids, matcher);
         #[cfg(not(target_os = "macos"))]
@@ -8870,16 +8880,39 @@ fn collect_process_snapshot_for_scope(
     // ancestor chains used by exclusions/ancestry. Scanning every unrelated
     // process can delay a poll past the existing status freshness boundary.
     let mut snapshot = ProcessSnapshot::default();
-    let mut pending = args.pids.clone();
+    populate_explicit_processes(&mut snapshot, &args.pids, |pid, snapshot| {
+        snapshot_process(pid, matcher, snapshot)
+    });
+    snapshot
+}
+
+/// Linux exposes /proc/<tid> for explicitly addressed nonleader tasks without
+/// listing those IDs in /proc. Sample missing requested identities and their
+/// ancestors before selecting roots; do not replace already sampled records or
+/// read unrelated arguments. Descendant mode first adds only stat records, so
+/// its later argv phase still rejects identity/topology changes.
+fn populate_explicit_processes(
+    snapshot: &mut ProcessSnapshot,
+    roots: &[u32],
+    mut read_process: impl FnMut(u32, &mut ProcessSnapshot) -> Option<u32>,
+) {
+    if snapshot.enumeration_error.is_some() {
+        return;
+    }
+    let mut pending = roots.to_vec();
     let mut seen = HashSet::new();
     while let Some(pid) = pending.pop() {
         if pid != 0 && seen.insert(pid) {
-            if let Some(parent) = snapshot_process(pid, matcher, &mut snapshot) {
+            let parent = snapshot
+                .stat
+                .get(&pid)
+                .map(|stat| stat.ppid)
+                .or_else(|| read_process(pid, snapshot));
+            if let Some(parent) = parent {
                 pending.push(parent);
             }
         }
     }
-    snapshot
 }
 
 fn collect_process_topology() -> ProcessSnapshot {
@@ -23368,6 +23401,166 @@ mod tests {
         );
         let ancestor_excluded = excluded_processes(&["excluded-ancestor".to_string()], &snapshot);
         assert!(find_root_pids(&[], &ancestor_excluded, &[10, 12], &snapshot).is_empty());
+    }
+
+    #[test]
+    fn explicit_roots_missing_from_listing_keep_narrow_scope_and_ancestor_exclusions() {
+        let mut topology = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (40, 1, 40, "leader"),
+            (50, 1, 50, "unrelated"),
+        ]);
+        topology.meta.clear();
+        let unlisted = topology_fixture(&[(9, 1, 9, "launcher"), (42, 9, 42, "worker")]);
+        let mut stat_reads = HashSet::new();
+        populate_explicit_processes(&mut topology, &[42, 42, 0, 999], |pid, snapshot| {
+            assert!(stat_reads.insert(pid), "explicit identity sampled twice");
+            let stat = unlisted.stat.get(&pid)?.clone();
+            let parent = stat.ppid;
+            snapshot.stat.insert(pid, stat);
+            Some(parent)
+        });
+        assert_eq!(stat_reads, HashSet::from([9, 42, 999]));
+        assert!(!topology.stat.contains_key(&999));
+        let expected = topology.stat.clone();
+        let mut argument_reads = HashSet::new();
+        let snapshot = populate_process_scope(topology, &[42], |pid, snapshot| {
+            assert!(argument_reads.insert(pid));
+            let argv = match pid {
+                9 => vec!["launcher", "excluded-parent"],
+                42 => vec!["worker", "claude"],
+                _ => vec!["init"],
+            }
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            record_process(
+                expected[&pid].clone(),
+                argv,
+                &ProviderMatcher::default(),
+                snapshot,
+            );
+        });
+        assert_eq!(argument_reads, HashSet::from([1, 9, 42]));
+        assert_eq!(snapshot.stat, expected);
+        let roots = find_root_pids(&[], &HashSet::new(), &[42], &snapshot);
+        assert_eq!(roots, [42]);
+        let monitored = monitored_roots(&roots, false, &snapshot, &HashSet::new());
+        assert_eq!(monitored, HashMap::from([(42, expected[&42].identity)]));
+        let meta = resolve_provider_meta(&monitored, &snapshot);
+        assert_eq!(meta[&42].provider, Provider::Anthropic);
+        assert_eq!(meta[&42].provider_origin, Some(expected[&42].identity));
+        assert_eq!(
+            ancestry_identities(42, &snapshot),
+            [1, 9, 42].map(|pid| expected[&pid].identity)
+        );
+        let excluded = excluded_processes(&["excluded-parent".to_string()], &snapshot);
+        assert!(find_root_pids(&[], &excluded, &[42], &snapshot).is_empty());
+
+        let mut failed = ProcessSnapshot {
+            enumeration_error: Some("process table unavailable".to_string()),
+            ..ProcessSnapshot::default()
+        };
+        populate_explicit_processes(&mut failed, &[42], |_, _| {
+            panic!("explicit roots must not hide failed process enumeration")
+        });
+        assert_eq!(
+            failed.enumeration_error.as_deref(),
+            Some("process table unavailable")
+        );
+        assert!(failed.stat.is_empty());
+    }
+
+    #[test]
+    fn explicit_unlisted_roots_still_require_coherent_argument_phase_identity() {
+        for change in ["identity", "parent", "unreadable"] {
+            let mut topology = topology_fixture(&[(1, 0, 1, "init"), (20, 1, 2, "other-parent")]);
+            topology.meta.clear();
+            let unlisted = topology_fixture(&[(42, 1, 42, "worker")]);
+            populate_explicit_processes(&mut topology, &[42], |pid, snapshot| {
+                let stat = unlisted.stat.get(&pid)?.clone();
+                let parent = stat.ppid;
+                snapshot.stat.insert(pid, stat);
+                Some(parent)
+            });
+            let original = topology.stat.clone();
+            let snapshot = populate_process_scope(topology, &[42], |pid, snapshot| {
+                let mut stat = original[&pid].clone();
+                if pid == 42 {
+                    match change {
+                        "identity" => stat.identity.start_time += 1,
+                        "parent" => stat.ppid = 20,
+                        _ => return,
+                    }
+                }
+                record_process(
+                    stat,
+                    vec!["worker".to_string()],
+                    &ProviderMatcher::default(),
+                    snapshot,
+                );
+            });
+            assert!(!snapshot.stat.contains_key(&42), "{change}");
+            assert!(!snapshot.meta.contains_key(&42), "{change}");
+            assert!(find_root_pids(&[], &HashSet::new(), &[42], &snapshot).is_empty());
+            let mut key =
+                create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
+            key.process = original[&42].identity;
+            key.root = key.process;
+            key.provider_origin = None;
+            let errors = unobservable_processes(
+                [(key.process, key.root, None)].into_iter(),
+                &snapshot,
+                &HashSet::new(),
+                None,
+                |_| true,
+            );
+            assert_eq!(errors.len(), 1, "{change}: missing visibility failure");
+            let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
+            assert!(
+                preserve_unobservable_keys([key.clone()].iter(), &unobservable, &snapshot)
+                    .contains(&key)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn explicit_nonleader_task_is_selected_in_every_process_snapshot_mode() {
+        // The Rust test runs on its own stable nonleader task. It is directly
+        // addressable in /proc but absent from directory enumeration.
+        // SAFETY: gettid takes no arguments and has no side effects.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        assert_ne!(tid, std::process::id());
+        assert!(!list_pids(Path::new("/proc")).unwrap().contains(&tid));
+        let expected = read_proc_stat(tid).unwrap();
+        let unrelated = format!("rano-unmatched-{tid}-{}", expected.identity.start_time);
+        for no_descendants in [false, true] {
+            for patterns in [Vec::new(), vec![unrelated.clone()]] {
+                let args = MonitorArgs {
+                    pids: vec![tid],
+                    patterns,
+                    no_descendants,
+                    ..MonitorArgs::default()
+                };
+                let snapshot =
+                    collect_process_snapshot_for_scope(&ProviderMatcher::default(), &args);
+                assert_eq!(snapshot.stat.get(&tid), Some(&expected));
+                assert!(snapshot.meta.contains_key(&tid));
+                let roots = find_root_pids(&args.patterns, &HashSet::new(), &args.pids, &snapshot);
+                assert_eq!(roots, [tid]);
+                assert_eq!(
+                    monitored_roots(&roots, no_descendants, &snapshot, &HashSet::new()),
+                    HashMap::from([(tid, expected.identity)])
+                );
+                if args.patterns.is_empty() {
+                    assert!(
+                        !snapshot.meta.contains_key(&std::process::id()),
+                        "read unselected thread-group leader arguments"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

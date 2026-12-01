@@ -1085,7 +1085,7 @@ def serve(commands,ready,sockets=None):
                 replies.put({'stopped':True});return
         except BaseException as error:
             replies.put({'error':str(error)})
-commands=queue.Queue();ready=queue.Queue();retired=[]
+commands=queue.Queue();ready=queue.Queue();retired=[];leader_sockets=[]
 active=threading.Thread(target=serve,args=(commands,ready));active.start()
 print(json.dumps({'kind':'ready',**ready.get(timeout=5)}),flush=True)
 def request(command):
@@ -1098,6 +1098,13 @@ try:
         if command=='private':
             result=request(command)
             for fd in result['fds']:os.close(fd)
+        elif command=='leader-open':
+            assert not leader_sockets
+            server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+            client=socket.create_connection(server.getsockname());accepted,_=server.accept()
+            server.close();leader_sockets=[client,accepted]
+            result={'inodes':[os.readlink('/proc/self/fd/%d'%s.fileno())[8:-1] for s in leader_sockets],
+                'endpoints':[[*s.getsockname(),*s.getpeername()] for s in leader_sockets]}
         elif command=='transfer':
             result,next_commands,next_thread=request(command)
             retired.append((commands,active));commands=next_commands;active=next_thread
@@ -1111,6 +1118,7 @@ try:
         else:result=request(command)
         print(json.dumps({'kind':command,**result}),flush=True)
 finally:
+    for sock in leader_sockets:sock.close()
     commands.put('quit');replies.get(timeout=5);active.join(timeout=5)
     for old_commands,old_thread in retired:
         old_commands.put('quit');replies.get(timeout=5);old_thread.join(timeout=5)
@@ -1330,10 +1338,116 @@ def exercise(executable, label, repaired, churn=False):
         (case/'holder.stderr').write_text(holder.stderr.read())
         holder.stdin.close();holder.stdout.close();holder.stderr.close()
 
+def exercise_explicit_task_selection(executable, label, repaired=True):
+    executable = str(Path(executable).resolve(strict=True))
+    case = root / label; case.mkdir()
+    holder = subprocess.Popen(['python3','-u','-c',holder_code,'claude'],executable=sys.executable,
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+    result = {'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
+        'repaired':repaired,'cases':[]}
+    def receive():
+        assert select.select([holder.stdout],[],[],10)[0], f'{label}: fixture did not respond'
+        value=json.loads(holder.stdout.readline())
+        assert 'error' not in value, value
+        return value
+    def command(value):
+        holder.stdin.write(value+'\n');holder.stdin.flush()
+        return receive()
+    def socket_inodes(directory):
+        links=[os.readlink(path) for path in Path(directory).iterdir()]
+        return {link[8:-1] for link in links if link.startswith('socket:[')}
+    try:
+        ready=receive()
+        assert ready['pid']==holder.pid and ready['tid']!=holder.pid, ready
+        private=command('private')
+        controls=command('leader-open')
+        selected=set(private['inodes']);unselected=set(controls['inodes'])
+        result.update(private=private,leader_controls=controls)
+        assert len(selected)==len(unselected)==2 and selected.isdisjoint(unselected)
+        assert socket_inodes(f'/proc/{holder.pid}/fd')==unselected
+        assert socket_inodes(f'/proc/{holder.pid}/task/{private["tid"]}/fd')==selected
+        # getdents on /proc omits nonleader TIDs even though /proc/TID exists.
+        assert str(private['tid']) not in os.listdir('/proc')
+        assert Path(f'/proc/{private["tid"]}/stat').exists()
+        unrelated=f'rano-unrelated-task-{holder.pid}-{private["tid"]}'
+        selections=[
+            ('no-descendants',['--no-descendants'],True),
+            ('descendants',[],repaired),
+            ('no-descendants-with-pattern',['--no-descendants','--pattern',unrelated],repaired),
+            ('descendants-with-pattern',['--pattern',unrelated],repaired),
+        ]
+        for name,selection,expected_visible in selections:
+            run=case/name;run.mkdir()
+            database=run/'events.sqlite'
+            argv=[executable,'--no-config','--pid',str(private['tid']),*selection,
+                '--once','--json','--no-dns','--no-banner','--show-ancestry','--stats-interval-ms','0',
+                '--sqlite',str(database),'--log-file',str(run/'file.jsonl'),'--log-format','json']
+            probe=subprocess.run(argv,capture_output=True,text=True,timeout=10)
+            (run/'stdout.jsonl').write_text(probe.stdout)
+            (run/'stderr').write_text(probe.stderr)
+            observed={'case':name,'command':argv,'exit_code':probe.returncode,
+                'expected_visible':expected_visible}
+            result['cases'].append(observed)
+            records=[json.loads(line) for line in probe.stdout.splitlines()]
+            summaries=[row['summary'] for row in records if 'summary' in row]
+            assert len(summaries)==1, f'{name}: no final summary'
+            summary=summaries[0];observed['summary']=summary
+            events=[row for row in records if 'event' in row]
+            expected_count=2 if expected_visible else 0
+            assert probe.returncode==(0 if expected_visible else 1), f'{name}: unexpected exit {probe.returncode}: {probe.stderr}'
+            assert (summary['connects'],summary['closes'],summary['active'])==(expected_count,0,expected_count), f'{name}: {summary}'
+            assert bool(summary['observation_errors'])!=expected_visible, f'{name}: {summary}'
+            assert not summary['log_failed'] and not summary['stdout_failed'], f'{name}: {summary}'
+            assert len(events)==expected_count and all(row['event']=='connect' for row in events), f'{name}: {events}'
+            if expected_visible:
+                assert {json.loads(row['ownership_json'])['inode'] for row in events}==selected, f'{name}: selected unrelated thread descriptors'
+                assert {(row['local'],row['remote']) for row in events}=={
+                    (f'{endpoint[0]}:{endpoint[1]}',f'{endpoint[2]}:{endpoint[3]}') for endpoint in private['endpoints']}
+                for row in events:
+                    owner=json.loads(row['ownership_json'])
+                    assert row['pid']==owner['pid']==owner['root_pid']==private['tid'], f'{name}: {owner}'
+                    assert [item['pid'] for item in owner['owners']]==[private['tid']], f'{name}: {owner}'
+                    assert row['provider']=='anthropic' and owner['provider_origin']['pid']==private['tid']
+            else:
+                assert f'cannot observe requested PID {private["tid"]}' in probe.stderr, f'{name}: missing baseline failure'
+            logged=[json.loads(line) for line in (run/'file.jsonl').read_text().splitlines()]
+            assert [row for row in logged if 'event' in row]==events
+            with sqlite3.connect(database) as conn:
+                stored=conn.execute('SELECT pid,provider,ownership_json FROM events').fetchall()
+                assert len(stored)==expected_count, f'{name}: durable event count mismatch'
+                if expected_visible:
+                    assert {json.loads(row[2])['inode'] for row in stored}==selected
+                    assert all(row[:2]==(private['tid'],'anthropic') for row in stored)
+                session=conn.execute('SELECT end_ts,connects,closes,active_at_poll,poll_valid FROM sessions').fetchone()
+                assert session[0] and session[1:]==(expected_count,0,expected_count,int(expected_visible)), f'{name}: {session}'
+                assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(expected_count,expected_count,0,0,0,0)
+                assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+            proof=command('proof')
+            assert set(proof['inodes'])==selected and proof['endpoints']==private['endpoints'], 'selection probe changed held sockets'
+        result['passed']=True
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        detail=('all four selection modes retain only the requested worker sockets'
+            if repaired else 'no-descendants succeeds; default and pattern selections lose the live worker')
+        print(f'  PASS {label}: {detail}',flush=True)
+    except BaseException as error:
+        result['failure']=str(error)
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        raise
+    finally:
+        if holder.poll() is None:
+            holder.stdin.write('quit\n');holder.stdin.flush()
+            try:holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        (case/'holder.stderr').write_text(holder.stderr.read())
+        holder.stdin.close();holder.stdout.close();holder.stderr.close()
+
 baseline=os.environ.get('RANO_THREAD_SOCKET_BASELINE')
 if baseline: exercise(baseline,'baseline-private-tables',False)
 exercise(sys.argv[1],'candidate-private-tables',True)
 exercise(sys.argv[1],'candidate-task-churn',True,True)
+tid_baseline=os.environ.get('RANO_EXPLICIT_TID_BASELINE')
+if tid_baseline: exercise_explicit_task_selection(tid_baseline,'baseline-explicit-tasks',False)
+exercise_explicit_task_selection(sys.argv[1],'candidate-explicit-tasks')
 PY
 else
     e2e_info "SKIP thread-private socket fixture: requires Linux task descriptors"
