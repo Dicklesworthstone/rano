@@ -523,6 +523,40 @@ try:
         assert len(connects)==2 and all(row['domain']=='unknown' and 'domain_source' not in row for row in connects),f'{label} supplied untrustworthy cached evidence'
     print('PASS actual captured DNS multi-name ambiguity, independently resolved PTR fallback, observed short/zero TTL and future-time refusal',flush=True)
 
+    # Capacity eviction must not turn a partially forgotten DNS candidate set
+    # into unique hostname proof. Reinsert once, then repeat the eviction cycle.
+    for count in [102,203]:
+        label=f'dns-pressure-{count}'
+        pressure=capture(f'{label}.pcap',[dns_packet(f'alias-{index}.fixture.test') for index in range(count)])
+        database=root/f'{label}.sqlite';file_log=root/f'{label}.file.jsonl'
+        _,records,summary=run(label,['--pcap-cache-max','100','--sqlite',str(database),'--log-file',str(file_log),'--log-format','json'],pressure)
+        health=summary['pcap']
+        assert health['mappings']==health['delivered']==health['drained']==count and not health['unhealthy'],f'{label}: incomplete capture cannot prove cache eviction behavior'
+        assert summary['connects']==2 and summary['closes']==0 and summary['sqlite']['persisted']==2,summary
+        live=[row for row in records if row.get('event')=='connect']
+        logged=[row for row in map(json.loads,file_log.read_text().splitlines()) if row.get('event')=='connect']
+        with sqlite3.connect(database) as connection:
+            connection.row_factory=sqlite3.Row
+            stored=[dict(row) for row in connection.execute("SELECT domain,domain_source,ownership_json FROM events WHERE event='connect'")]
+        exported=subprocess.run([binary,'export','--sqlite',str(database),'--format','jsonl'],capture_output=True,text=True,timeout=10)
+        (root/f'{label}.export.jsonl').write_text(exported.stdout)
+        (root/f'{label}.export.stderr').write_text(exported.stderr)
+        assert exported.returncode==0,exported.stderr
+        for sink,rows in [('live',live),('file',logged),('sqlite',stored),('export',list(map(json.loads,exported.stdout.splitlines())))]:
+            assert len(rows)==2,(label,sink,rows)
+            for row in rows:
+                assert row['domain']=='unknown' and not row.get('domain_source'),f'{label}/{sink}: forgotten DNS names became unique proof: {row}'
+                evidence=json.loads(row['ownership_json'])['domain_evidence']
+                assert evidence['dns_incomplete'] and evidence['dns_candidate_count']==1,evidence
+                assert evidence['dns_candidates']==[f'alias-{count-1}.fixture.test'],evidence
+        baseline=os.environ.get('RANO_DNS_CACHE_BASELINE')
+        if baseline:
+            _,old_records,old_summary=run(f'baseline-{label}',['--pcap-cache-max','100','--no-sqlite'],pressure,executable=baseline)
+            old_connects=[row for row in old_records if row.get('event')=='connect']
+            assert old_summary['pcap']['mappings']==count and not old_summary['pcap']['unhealthy'],old_summary
+            assert len(old_connects)==2 and all(row['domain']==f'alias-{count-1}.fixture.test' and row.get('domain_source')=='dns' for row in old_connects),'declared baseline did not reproduce false uniqueness after DNS eviction'
+    print('PASS cache pressure and repeated eviction preserve incomplete DNS evidence across live/file/SQLite/export without false hostname attribution',flush=True)
+
     large=capture('large-3001.pcap',[dns_packet(answer=f'10.0.{index//256}.{index%256}') for index in range(3000)]+[dns_packet()])
     _,records,summary=run('large-replay',['--no-sqlite'],large)
     health=summary['pcap'];assert health['mappings']==health['delivered']==health['drained']==3001 and health['mapping_lost']==0 and health['state']=='complete' and not health['unhealthy'],'large replay silently discarded mappings'

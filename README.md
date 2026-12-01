@@ -303,9 +303,14 @@ The source appears as `"domain_source"` in `--json` events, in SQLite
 Top Domains rows.
 Socket ownership metadata includes `domain_evidence`: observation scope, `capture_kind`
 (`live`, `offline`, or `none`), the original capture timestamp, ambiguity flags,
-the number of valid DNS candidates, and a sorted sample of up to eight names.
+the number of retained valid DNS candidates, and a sorted sample of up to eight names.
 Multiple DNS candidates remain ambiguous; PTR can still provide a separately labeled
-fallback. DNS records expire at their observed TTL, capped at five minutes; SNI
+fallback. If cache pressure discards valid DNS evidence, `dns_incomplete: true`
+marks candidate sets that may be missing names. A remaining single candidate then
+cannot establish DNS attribution. The cache retains a bounded expiry watermark,
+so newly seen IPs can also be conservative until the discarded evidence expires;
+complete groups already retained in the cache stay usable. Independently observed
+SNI and labeled PTR fallback remain available. DNS records expire at their observed TTL, capped at five minutes; SNI
 cache entries expire after ten minutes. Expired/future captures, older reordered
 SNI messages, known inode changes and retired tuples cannot supply an old association.
 A hostname already observed on the same held inode remains historical evidence

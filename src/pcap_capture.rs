@@ -173,6 +173,7 @@ pub struct DomainEvidence {
     pub offline: bool,
     pub dns_candidates: Vec<String>,
     pub dns_candidate_count: usize,
+    pub dns_incomplete: bool,
     pub sni_ambiguous: bool,
 }
 
@@ -186,6 +187,7 @@ impl Default for DomainEvidence {
             offline: false,
             dns_candidates: Vec::new(),
             dns_candidate_count: 0,
+            dns_incomplete: false,
             sni_ambiguous: false,
         }
     }
@@ -199,10 +201,51 @@ struct FlowMapping {
     ambiguous: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DnsExpiry {
+    captured_at: SystemTime,
+    ttl: Duration,
+}
+
+impl DnsExpiry {
+    fn active(self, now: SystemTime) -> bool {
+        // A backwards wall clock cannot prove forgotten evidence has expired.
+        now.duration_since(self.captured_at)
+            .map_or(true, |age| age < self.ttl)
+    }
+
+    fn latest(self, other: Self) -> Self {
+        let (older, newer) = if self.captured_at <= other.captured_at {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let elapsed = newer
+            .captured_at
+            .duration_since(older.captured_at)
+            .unwrap_or_default();
+        // Compare expiries without overflowing SystemTime by adding a TTL.
+        if older.ttl.saturating_sub(elapsed) > newer.ttl {
+            older
+        } else {
+            newer
+        }
+    }
+}
+
+struct DnsCandidates {
+    names: BTreeMap<String, DomainMapping>,
+    incomplete: Option<DnsExpiry>,
+}
+
 pub struct DomainCache {
     by_flow: HashMap<FlowKey, FlowMapping>,
-    by_ip: HashMap<IpAddr, BTreeMap<String, DomainMapping>>,
+    by_ip: HashMap<IpAddr, DnsCandidates>,
     dns_entries: usize,
+    // One shared expiry watermark replaces unbounded per-IP tombstones. Only
+    // groups created after an eviction inherit its uncertainty; groups retained
+    // continuously still contain every observed, unexpired candidate for that IP.
+    dns_evicted: Option<DnsExpiry>,
     last_cleanup: SystemTime,
     max_entries: usize,
 }
@@ -216,6 +259,7 @@ impl DomainCache {
             by_flow: HashMap::new(),
             by_ip: HashMap::new(),
             dns_entries: 0,
+            dns_evicted: None,
             last_cleanup: SystemTime::now(),
             max_entries,
         }
@@ -270,14 +314,24 @@ impl DomainCache {
     }
 
     fn dns_evidence(&self, ip: IpAddr, now: SystemTime) -> DomainEvidence {
-        let mut evidence = DomainEvidence::default();
+        let mut evidence = DomainEvidence {
+            // An absent group may itself have been evicted. With bounded
+            // history, even a zero-candidate result cannot establish completeness
+            // until the shared horizon expires. Continuously retained groups
+            // override this conservative default with their own history below.
+            dns_incomplete: self.dns_evicted.is_some_and(|expiry| expiry.active(now)),
+            ..DomainEvidence::default()
+        };
         let dns = self.by_ip.get(&ip.to_canonical());
-        if let Some(names) = dns {
-            evidence.dns_candidate_count = names
+        if let Some(group) = dns {
+            evidence.dns_incomplete = group.incomplete.is_some_and(|expiry| expiry.active(now));
+            evidence.dns_candidate_count = group
+                .names
                 .values()
                 .filter(|mapping| !is_expired(mapping, now))
                 .count();
-            evidence.dns_candidates = names
+            evidence.dns_candidates = group
+                .names
                 .iter()
                 .filter(|(_, mapping)| !is_expired(mapping, now))
                 .map(|(name, _)| name.clone())
@@ -287,10 +341,10 @@ impl DomainCache {
         if !evidence.dns_candidates.is_empty() {
             evidence.scope = "host-ip";
             if let [name] = evidence.dns_candidates.as_slice() {
-                if evidence.dns_candidate_count != 1 {
+                if evidence.dns_candidate_count != 1 || evidence.dns_incomplete {
                     return evidence;
                 }
-                if let Some(mapping) = dns.and_then(|names| names.get(name)) {
+                if let Some(mapping) = dns.and_then(|group| group.names.get(name)) {
                     evidence.hostname = Some(name.clone());
                     evidence.source = Some(mapping.source);
                     evidence.captured_at = Some(mapping.captured_at);
@@ -354,15 +408,16 @@ impl DomainCache {
         };
         let ttl = Duration::from_secs(u64::from(ttl_seconds).min(DNS_TTL_SECS));
         if age >= ttl {
-            if let Some(names) = self.by_ip.get_mut(&ip) {
-                if names
+            if let Some(group) = self.by_ip.get_mut(&ip) {
+                if group
+                    .names
                     .get(&hostname)
                     .is_some_and(|old| old.captured_at <= captured_at)
                 {
-                    names.remove(&hostname);
+                    group.names.remove(&hostname);
                     self.dns_entries -= 1;
                 }
-                if names.is_empty() {
+                if group.names.is_empty() {
                     self.by_ip.remove(&ip);
                 }
             }
@@ -375,14 +430,19 @@ impl DomainCache {
             ttl,
             offline,
         };
-        let names = self.by_ip.entry(ip).or_default();
-        if names
+        let incomplete = self.dns_evicted.filter(|expiry| expiry.active(now));
+        let group = self.by_ip.entry(ip).or_insert_with(|| DnsCandidates {
+            names: BTreeMap::new(),
+            incomplete,
+        });
+        if group
+            .names
             .get(&hostname)
             .is_some_and(|old| old.captured_at > captured_at)
         {
             return;
         }
-        if names.insert(hostname, mapping).is_none() {
+        if group.names.insert(hostname, mapping).is_none() {
             self.dns_entries += 1;
         }
         self.prune_if_needed();
@@ -447,11 +507,11 @@ impl DomainCache {
             .map(|d| d.as_secs() >= CLEANUP_INTERVAL_SECS)
             .unwrap_or(true)
         {
-            self.by_ip.retain(|_, names| {
-                names.retain(|_, mapping| !is_expired(mapping, now));
-                !names.is_empty()
+            self.by_ip.retain(|_, group| {
+                group.names.retain(|_, mapping| !is_expired(mapping, now));
+                !group.names.is_empty()
             });
-            self.dns_entries = self.by_ip.values().map(BTreeMap::len).sum();
+            self.dns_entries = self.by_ip.values().map(|group| group.names.len()).sum();
             self.by_flow.retain(|_, record| {
                 now.duration_since(record.last_seen)
                     .is_ok_and(|elapsed| elapsed.as_secs() < SNI_TTL_SECS)
@@ -474,8 +534,8 @@ impl DomainCache {
         }
         let mut oldest_key: Option<OldestKey> = None;
 
-        for (ip, names) in &self.by_ip {
-            for value in names.values() {
+        for (ip, group) in &self.by_ip {
+            for value in group.names.values() {
                 if oldest_time.map(|t| value.captured_at < t).unwrap_or(true) {
                     oldest_time = Some(value.captured_at);
                     oldest_key = Some(OldestKey::Dns(*ip));
@@ -494,8 +554,22 @@ impl DomainCache {
                 OldestKey::Dns(ip) => {
                     // Evict the whole candidate group so removing one alias
                     // cannot turn known ambiguity into false single-name proof.
-                    if let Some(names) = self.by_ip.remove(&ip) {
-                        self.dns_entries -= names.len();
+                    if let Some(group) = self.by_ip.remove(&ip) {
+                        self.dns_entries -= group.names.len();
+                        // Reinsertion must not forget names that are still
+                        // within TTL. Carry inherited uncertainty through repeat
+                        // eviction as well as the retained mappings' lifetimes.
+                        for expiry in group.incomplete.into_iter().chain(group.names.values().map(
+                            |mapping| DnsExpiry {
+                                captured_at: mapping.captured_at,
+                                ttl: mapping.ttl,
+                            },
+                        )) {
+                            self.dns_evicted = Some(
+                                self.dns_evicted
+                                    .map_or(expiry, |previous| previous.latest(expiry)),
+                            );
+                        }
                     }
                 }
                 OldestKey::Flow(flow) => {
@@ -3308,12 +3382,163 @@ mod tests {
     }
 
     #[test]
+    fn dns_candidate_pressure_cannot_promote_a_later_alias_to_unique_evidence() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(100);
+        // Use the smallest supported production cap, then feed another alias
+        // after the first overfull group has been evicted. All names are still
+        // within TTL, regardless of how few fit in the retained sample.
+        for index in 0..102 {
+            cache.apply_msg(PcapMsg::DnsMapping {
+                ip,
+                hostname: format!("alias-{index}.test"),
+                captured_at: now - Duration::from_secs(1),
+                ttl_seconds: 300,
+                offline: false,
+            });
+            if index == 100 {
+                let evicted = cache.lookup_dns(ip);
+                assert_eq!(evicted.dns_candidate_count, 0);
+                assert!(evicted.dns_candidates.is_empty());
+                assert!(evicted.hostname.is_none() && evicted.dns_incomplete);
+            }
+        }
+        let evidence = cache.lookup_dns(ip);
+        assert_eq!(evidence.dns_candidate_count, 1);
+        assert_eq!(evidence.dns_candidates, ["alias-101.test"]);
+        assert!(evidence.dns_incomplete);
+        assert!(
+            evidence.hostname.is_none() && evidence.source.is_none(),
+            "an evicted, still-valid DNS candidate group was reported as one proven name"
+        );
+        assert!(cache.dns_entries + cache.by_flow.len() <= 100);
+    }
+
+    #[test]
+    fn dns_eviction_uncertainty_survives_reinsertion_and_keeps_retained_groups_usable() {
+        let now = SystemTime::now();
+        let shared = "192.0.2.10".parse().unwrap();
+        let retained = "192.0.2.20".parse().unwrap();
+        let other = "192.0.2.30".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(2);
+        let mapping = |ip, hostname: &str, age, ttl_seconds| PcapMsg::DnsMapping {
+            ip,
+            hostname: hostname.to_string(),
+            captured_at: now - Duration::from_secs(age),
+            ttl_seconds,
+            offline: false,
+        };
+        for name in ["original.test", "alternate.test"] {
+            cache.apply_msg(mapping(shared, name, 20, 60));
+        }
+        cache.apply_msg(mapping(retained, "retained.test", 1, 300));
+        let retained_evidence = cache.lookup_dns(retained);
+        assert_eq!(retained_evidence.hostname.as_deref(), Some("retained.test"));
+        assert!(!retained_evidence.dns_incomplete);
+        cache.apply_msg(mapping(shared, "replacement.test", 5, 10));
+        assert!(cache.lookup_dns(shared).hostname.is_none());
+
+        // Evict the incomplete group again. Its short-lived replacement must
+        // not erase the uncertainty from the original, longer-lived aliases.
+        cache.apply_msg(mapping(other, "other.test", 0, 300));
+        assert!(!cache.by_ip.contains_key(&shared));
+        cache.apply_msg(mapping(shared, "last.test", 0, 300));
+        let evidence = cache.lookup_dns(shared);
+        assert_eq!(evidence.dns_candidates, ["last.test"]);
+        assert!(evidence.dns_incomplete);
+        assert!(evidence.hostname.is_none() && evidence.source.is_none());
+        assert!(cache.dns_entries + cache.by_flow.len() <= 2);
+    }
+
+    #[test]
+    fn dns_eviction_recovers_at_expiry_without_refresh_or_zero_ttl_erasing_omissions() {
+        let now = SystemTime::now();
+        let shared = "192.0.2.10".parse().unwrap();
+        let retained = "192.0.2.20".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(2);
+        let mapping = |ip, hostname: &str, age, ttl_seconds| PcapMsg::DnsMapping {
+            ip,
+            hostname: hostname.to_string(),
+            captured_at: now - Duration::from_secs(age),
+            ttl_seconds,
+            offline: false,
+        };
+        // The older capture has a later expiry: the horizon must compare TTLs,
+        // not simply keep the most recently captured discarded record.
+        cache.apply_msg(mapping(shared, "long-lived.test", 20, 40));
+        cache.apply_msg(mapping(shared, "short-lived.test", 10, 15));
+        cache.apply_msg(mapping(retained, "retained.test", 1, 300));
+        cache.apply_msg(mapping(shared, "replacement.test", 0, 300));
+        assert!(cache.lookup_dns(shared).dns_incomplete);
+
+        // Removing the sole retained alias does not prove the discarded names
+        // disappeared. Nor do a refresh or an expired incoming answer.
+        cache.apply_msg(mapping(shared, "replacement.test", 0, 0));
+        assert!(!cache.by_ip.contains_key(&shared));
+        cache.apply_msg(mapping(shared, "replacement.test", 0, 300));
+        cache.apply_msg(mapping(shared, "replacement.test", 600, 300));
+        let before_expiry = cache.dns_evidence(shared, now + Duration::from_secs(19));
+        assert!(before_expiry.dns_incomplete && before_expiry.hostname.is_none());
+        assert_eq!(before_expiry.dns_candidates, ["replacement.test"]);
+
+        // All omitted names have expired exactly at this boundary. A valid
+        // retained name can now supply host-IP evidence again without recapture.
+        let at_expiry = cache.dns_evidence(shared, now + Duration::from_secs(20));
+        assert!(!at_expiry.dns_incomplete);
+        assert_eq!(at_expiry.hostname.as_deref(), Some("replacement.test"));
+        assert_eq!(at_expiry.source, Some(DomainSource::Dns));
+        assert_eq!(at_expiry.scope, "host-ip");
+
+        // Moving the wall clock backwards cannot establish the expiry of
+        // omitted candidates, even though future retained captures are unusable.
+        let backwards = cache.dns_evidence(shared, now - Duration::from_secs(30));
+        assert!(backwards.dns_incomplete && backwards.hostname.is_none());
+        assert!(backwards.dns_candidates.is_empty());
+    }
+
+    #[test]
+    fn dns_eviction_keeps_exact_sni_with_incomplete_mapped_ip_candidates() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let tuple = flow(ip, 443, 40001);
+        let mut cache = DomainCache::with_max_entries(2);
+        for hostname in ["first.test", "second.test", "third.test", "retained.test"] {
+            cache.apply_msg(PcapMsg::DnsMapping {
+                ip,
+                hostname: hostname.to_string(),
+                captured_at: now - Duration::from_secs(1),
+                ttl_seconds: 300,
+                offline: false,
+            });
+        }
+        cache.apply_msg(PcapMsg::SniMapping {
+            flow: tuple,
+            hostname: "actual.test".to_string(),
+            captured_at: now,
+            offline: false,
+        });
+        let evidence = cache.lookup(tuple, 1, UNIX_EPOCH);
+        assert_eq!(evidence.hostname.as_deref(), Some("actual.test"));
+        assert_eq!(evidence.source, Some(DomainSource::Sni));
+        assert_eq!(evidence.scope, "socket-tuple");
+        assert_eq!(evidence.dns_candidates, ["retained.test"]);
+        assert!(evidence.dns_incomplete);
+        let dns = cache.lookup_dns(mapped);
+        assert_eq!(dns.dns_candidate_count, 1);
+        assert!(dns.dns_incomplete && dns.hostname.is_none());
+        assert!(cache.dns_entries + cache.by_flow.len() <= 2);
+    }
+
+    #[test]
     fn domain_cache_eviction_when_full() {
         // Create cache with small max_entries for testing
         let mut cache = DomainCache {
             by_flow: HashMap::new(),
             by_ip: HashMap::new(),
             dns_entries: 0,
+            dns_evicted: None,
             last_cleanup: SystemTime::now(),
             max_entries: 3,
         };

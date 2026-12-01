@@ -3106,26 +3106,14 @@ fn main() {
                 {
                     info.domain_evidence.clone()
                 }
-                Some(info) => {
-                    let evidence = resolve_observed_domain(
-                        &key,
-                        Some(&info.domain_evidence),
-                        domain_cache.as_mut(),
-                        &mut dns_cache,
-                        ptr_enabled,
-                        info.capture_floor,
-                    );
-                    if info.domain_evidence.source == Some(pcap_capture::DomainSource::Sni)
-                        && evidence.source != Some(pcap_capture::DomainSource::Sni)
-                        && !evidence.sni_ambiguous
-                    {
-                        // The same held inode retains its actual earlier SNI even
-                        // after that mapping's cache TTL expires.
-                        info.domain_evidence.clone()
-                    } else {
-                        evidence
-                    }
-                }
+                Some(info) => resolve_observed_domain(
+                    &key,
+                    Some(&info.domain_evidence),
+                    domain_cache.as_mut(),
+                    &mut dns_cache,
+                    ptr_enabled,
+                    info.capture_floor,
+                ),
                 None => resolve_observed_domain(
                     &key,
                     None,
@@ -3296,6 +3284,7 @@ fn main() {
                     || info.domain_evidence.dns_candidates != domain_evidence.dns_candidates
                     || info.domain_evidence.dns_candidate_count
                         != domain_evidence.dns_candidate_count
+                    || info.domain_evidence.dns_incomplete != domain_evidence.dns_incomplete
                     || info.domain_evidence.sni_ambiguous != domain_evidence.sni_ambiguous;
                 if association_changed {
                     if let Some(previous) = &info.domain {
@@ -8737,6 +8726,20 @@ fn resolve_observed_domain(
             Proto::Udp => cache.lookup_dns(key.remote_ip),
         })
         .unwrap_or_default();
+    if let Some(previous) = previous.filter(|previous| {
+        previous.source == Some(pcap_capture::DomainSource::Sni)
+            && evidence.source != Some(pcap_capture::DomainSource::Sni)
+            && !evidence.sni_ambiguous
+    }) {
+        // A held socket retains its actual earlier SNI after cache expiry.
+        // Carry only that provenance forward: current DNS candidates and any
+        // cache-pressure uncertainty must not be replaced by the old snapshot.
+        evidence.hostname.clone_from(&previous.hostname);
+        evidence.source = previous.source;
+        evidence.scope = previous.scope;
+        evidence.captured_at = previous.captured_at;
+        evidence.offline = previous.offline;
+    }
     if evidence.hostname.is_none() && ptr_enabled {
         evidence.hostname = dns
             .as_mut()
@@ -8786,8 +8789,9 @@ fn format_domain_evidence_json(evidence: &pcap_capture::DomainEvidence) -> Strin
         }
     }
     json.push_str(&format!(
-        ",\"dns_ambiguous\":{},\"sni_ambiguous\":{},\"dns_candidate_count\":{},\"dns_candidates\":[{}]}}",
+        ",\"dns_ambiguous\":{},\"dns_incomplete\":{},\"sni_ambiguous\":{},\"dns_candidate_count\":{},\"dns_candidates\":[{}]}}",
         evidence.dns_candidate_count > 1,
+        evidence.dns_incomplete,
         evidence.sni_ambiguous,
         evidence.dns_candidate_count,
         evidence
@@ -13899,6 +13903,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn held_sni_preserves_current_dns_uncertainty_after_cache_eviction() {
+        let key = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Unknown).key;
+        let captured_at = SystemTime::now();
+        let previous = pcap_capture::DomainEvidence {
+            hostname: Some("held.example.test".to_string()),
+            source: Some(pcap_capture::DomainSource::Sni),
+            scope: "socket-tuple",
+            captured_at: Some(captured_at),
+            offline: true,
+            ..pcap_capture::DomainEvidence::default()
+        };
+        let mut cache = pcap_capture::DomainCache::with_max_entries(100);
+        for index in 0..102 {
+            cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                ip: key.remote_ip,
+                hostname: format!("alias-{index}.example.test"),
+                captured_at,
+                ttl_seconds: 300,
+                offline: true,
+            });
+        }
+        let mut resolver = None;
+        let retained = resolve_observed_domain(
+            &key,
+            Some(&previous),
+            Some(&mut cache),
+            &mut resolver,
+            false,
+            UNIX_EPOCH,
+        );
+        assert_eq!(retained.hostname, previous.hostname);
+        assert_eq!(retained.source, Some(pcap_capture::DomainSource::Sni));
+        assert_eq!(retained.scope, "socket-tuple");
+        assert_eq!(retained.captured_at, Some(captured_at));
+        assert!(retained.offline);
+        assert!(retained.dns_incomplete);
+        assert_eq!(retained.dns_candidate_count, 1);
+        assert_eq!(retained.dns_candidates, ["alias-101.example.test"]);
+        let json = format_domain_evidence_json(&retained);
+        assert!(json.contains("\"dns_incomplete\":true"));
+        assert!(json.contains("\"dns_ambiguous\":false"));
+
+        // Explicit conflicting captures still withdraw the earlier SNI proof.
+        for hostname in ["first.example.test", "second.example.test"] {
+            cache.apply_msg(pcap_capture::PcapMsg::SniMapping {
+                flow: socket_flow(&key),
+                hostname: hostname.to_string(),
+                captured_at,
+                offline: true,
+            });
+        }
+        let conflicted = resolve_observed_domain(
+            &key,
+            Some(&previous),
+            Some(&mut cache),
+            &mut resolver,
+            false,
+            UNIX_EPOCH,
+        );
+        assert!(conflicted.sni_ambiguous);
+        assert!(conflicted.dns_incomplete);
+        assert!(conflicted.hostname.is_none());
+        assert!(conflicted.source.is_none());
     }
 
     #[test]

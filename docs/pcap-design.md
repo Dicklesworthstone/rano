@@ -11,6 +11,15 @@
 > unbounded stream reassembly, encrypted DNS and ECH inner names remain outside
 > the implemented scope. The implementation graph's independent proofs stay open.
 
+> **Cache-pressure uncertainty:** Evicting a DNS candidate group preserves its
+> latest possible expiry in one global watermark. A new group created before
+> that watermark expires is marked `dns_incomplete`; its retained count and
+> sample are lower bounds on the candidate set and cannot establish a unique
+> DNS hostname. Repeated eviction carries this uncertainty forward. Groups
+> retained throughout remain complete, and SNI/PTR evidence keeps its own scope.
+> One watermark and one timestamp per budgeted group bound this bookkeeping
+> without accumulating a separate tombstone for every previously observed IP.
+
 > **Attribution refinement (2026-11-28):** DNS address answers must belong to the
 > queried name or its unambiguous CNAME chain. Alias evidence expires at the
 > shortest TTL anywhere in that chain, including the address record. Unrelated
