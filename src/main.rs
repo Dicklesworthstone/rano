@@ -8842,8 +8842,29 @@ fn collect_process_snapshot_for_scope(
     matcher: &ProviderMatcher,
     args: &MonitorArgs,
 ) -> ProcessSnapshot {
-    if !args.no_descendants || !args.patterns.is_empty() || args.pids.is_empty() {
+    if !args.patterns.is_empty() || args.pids.is_empty() {
         return collect_process_snapshot(matcher);
+    }
+    if !args.no_descendants {
+        // Descendant discovery needs every process's compact identity/topology,
+        // but not every unrelated process's argv. Retain that topology so a
+        // previously tracked child that reparents out of scope is distinguishable
+        // from one whose identity has become unreadable.
+        let topology = collect_process_topology();
+        #[cfg(target_os = "macos")]
+        return darwin_backend::collect_process_scope(topology, &args.pids, matcher);
+        #[cfg(not(target_os = "macos"))]
+        return populate_process_scope(topology, &args.pids, |pid, snapshot| {
+            // The topology pass supplies the before-argv identity; the scoped
+            // merger compares this after-argv record against that exact value.
+            let argv = read_argv(pid);
+            if let Some(stat) = read_proc_stat(pid) {
+                if argv.is_none() {
+                    snapshot.unreadable_arguments.insert(pid);
+                }
+                record_process(stat, argv.unwrap_or_default(), matcher, snapshot);
+            }
+        });
     }
     // An explicit PID without descendants needs only its own identity and the
     // ancestor chains used by exclusions/ancestry. Scanning every unrelated
@@ -8859,6 +8880,77 @@ fn collect_process_snapshot_for_scope(
         }
     }
     snapshot
+}
+
+fn collect_process_topology() -> ProcessSnapshot {
+    let mut snapshot = ProcessSnapshot::default();
+    #[cfg(not(target_os = "macos"))]
+    match list_pids(Path::new("/proc")) {
+        Ok(pids) => {
+            for pid in pids {
+                if let Some(stat) = read_proc_stat(pid) {
+                    snapshot.stat.insert(pid, stat);
+                }
+            }
+        }
+        Err(error) => snapshot.enumeration_error = Some(error),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        snapshot.stat = darwin_backend::process_table();
+        if snapshot.stat.is_empty() {
+            snapshot.enumeration_error = Some(
+                "cannot enumerate macOS process table; process snapshot unavailable".to_string(),
+            );
+        }
+    }
+    snapshot
+}
+
+fn process_scope_ids(topology: &ProcessSnapshot, roots: &[u32]) -> HashSet<u32> {
+    let mut scope = collect_descendants(roots, topology);
+    let mut pending: Vec<_> = scope.iter().copied().collect();
+    while let Some(pid) = pending.pop() {
+        if let Some(stat) = topology.stat.get(&pid) {
+            // Exclusions and requested ancestry also inspect unselected
+            // ancestors. Follow each numeric parent once, including inconsistent
+            // links, so the existing visibility checks can diagnose them.
+            if stat.ppid != 0 && scope.insert(stat.ppid) {
+                pending.push(stat.ppid);
+            }
+        }
+    }
+    scope
+}
+
+fn populate_process_scope(
+    mut topology: ProcessSnapshot,
+    roots: &[u32],
+    mut read_process: impl FnMut(u32, &mut ProcessSnapshot),
+) -> ProcessSnapshot {
+    if topology.enumeration_error.is_some() {
+        return topology;
+    }
+    let scope = process_scope_ids(&topology, roots);
+    let mut observed = ProcessSnapshot::default();
+    for pid in scope {
+        let Some(expected) = topology.stat.get(&pid) else {
+            continue;
+        };
+        read_process(pid, &mut observed);
+        if observed.stat.get(&pid) != Some(expected) {
+            // A new identity or parent cannot borrow the first phase's scope.
+            // Missing records cause the normal incomplete-poll path to retain
+            // prior observations until a coherent later poll resolves them.
+            topology.stat.remove(&pid);
+            observed.stat.remove(&pid);
+            observed.meta.remove(&pid);
+            observed.unreadable_arguments.remove(&pid);
+        }
+    }
+    topology.meta = observed.meta;
+    topology.unreadable_arguments = observed.unreadable_arguments;
+    topology
 }
 
 fn snapshot_process(
@@ -9779,7 +9871,8 @@ use darwin_backend::{
 mod darwin_backend {
     use super::{
         NetEntry, ProcStat, ProcessIdentity, ProcessSnapshot, Proto, ProviderMatcher, SocketScan,
-        canonicalize_inode_owners, decode_argv, record_process,
+        canonicalize_inode_owners, decode_argv, populate_process_scope, process_scope_ids,
+        record_process,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_int;
@@ -9938,6 +10031,43 @@ mod darwin_backend {
             }
         }
         snapshot
+    }
+
+    pub(super) fn collect_process_scope(
+        mut topology: ProcessSnapshot,
+        roots: &[u32],
+        matcher: &ProviderMatcher,
+    ) -> ProcessSnapshot {
+        if topology.enumeration_error.is_some() {
+            return topology;
+        }
+        let mut reader = ArgumentReader::new();
+        let mut arguments: HashMap<_, _> = process_scope_ids(&topology, roots)
+            .into_iter()
+            .filter(|pid| topology.stat.contains_key(pid))
+            .map(|pid| (pid, reader.read(pid)))
+            .collect();
+        // Preserve the native backend's bulk identity validation. Per-PID
+        // sysctl lookups here would repeatedly walk the entire process table.
+        let after = process_table();
+        if after.is_empty() {
+            topology.enumeration_error = Some(
+                "cannot enumerate macOS process table; process snapshot unavailable".to_string(),
+            );
+            return topology;
+        }
+        topology
+            .stat
+            .retain(|pid, stat| after.get(pid) == Some(stat));
+        populate_process_scope(topology, roots, |pid, snapshot| {
+            if let Some(stat) = after.get(&pid) {
+                let argv = arguments.remove(&pid).flatten();
+                if argv.is_none() {
+                    snapshot.unreadable_arguments.insert(pid);
+                }
+                record_process(stat.clone(), argv.unwrap_or_default(), matcher, snapshot);
+            }
+        })
     }
 
     pub(super) fn process_exists(pid: u32) -> bool {
@@ -23172,6 +23302,280 @@ mod tests {
         }
         assert_eq!(args.interval_ms, u64::MAX);
         assert_eq!(args.pids, [u32::MAX]);
+    }
+
+    #[test]
+    fn descendant_scope_reads_selected_argv_and_ancestor_exclusions_only() {
+        let mut topology = topology_fixture(&[
+            (1, 0, 1, "launcher"),
+            (10, 1, 10, "agent"),
+            (11, 10, 11, "helper"),
+            (12, 10, 12, "nested"),
+            (13, 12, 13, "worker"),
+            (14, 10, 14, "skip-worker"),
+            (15, 14, 15, "excluded-child"),
+            (20, 1, 20, "unrelated"),
+            (21, 20, 21, "unrelated-child"),
+        ]);
+        topology.meta.clear();
+        let expected = topology.stat.clone();
+        let matcher = ProviderMatcher::default();
+        let mut reads = HashSet::new();
+        let snapshot = populate_process_scope(topology, &[10, 12], |pid, snapshot| {
+            assert!(reads.insert(pid), "process arguments read twice");
+            assert!(pid != 20 && pid != 21, "read unrelated process arguments");
+            let argv = match pid {
+                1 => vec!["launcher", "--group", "excluded-ancestor"],
+                10 => vec!["agent", "claude", "--password", "FAKE MULTIWORD SECRET"],
+                12 => vec!["nested", "codex"],
+                14 => vec!["helper", "--group", "excluded-subtree"],
+                _ => vec!["helper"],
+            }
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            record_process(expected[&pid].clone(), argv, &matcher, snapshot);
+        });
+        assert_eq!(reads, HashSet::from([1, 10, 11, 12, 13, 14, 15]));
+        assert_eq!(snapshot.meta.len(), reads.len());
+        assert_eq!(snapshot.stat, expected, "compact topology was discarded");
+        assert_eq!(
+            snapshot.meta[&10].argv,
+            ["agent", "claude", "--password", "FAKE MULTIWORD SECRET"]
+        );
+        assert_eq!(
+            redact_argv(&snapshot.meta[&10].argv, RedactMode::Secrets),
+            "agent claude --password <redacted>"
+        );
+        let excluded = excluded_processes(&["excluded-subtree".to_string()], &snapshot);
+        assert_eq!(excluded, HashSet::from([14, 15]));
+        let roots = find_root_pids(&[], &excluded, &[10, 12], &snapshot);
+        let monitored = monitored_roots(&roots, false, &snapshot, &excluded);
+        assert_eq!(
+            monitored.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([10, 11, 12, 13])
+        );
+        assert_eq!(monitored[&11], expected[&10].identity);
+        assert_eq!(monitored[&13], expected[&12].identity);
+        let resolved = resolve_provider_meta(&monitored, &snapshot);
+        assert_eq!(resolved[&11].provider, Provider::Anthropic);
+        assert_eq!(resolved[&11].provider_origin, Some(expected[&10].identity));
+        assert_eq!(resolved[&13].provider, Provider::OpenAI);
+        assert_eq!(resolved[&13].provider_origin, Some(expected[&12].identity));
+        assert_eq!(
+            ancestry_identities(13, &snapshot),
+            [1, 10, 12, 13].map(|pid| expected[&pid].identity)
+        );
+        let ancestor_excluded = excluded_processes(&["excluded-ancestor".to_string()], &snapshot);
+        assert!(find_root_pids(&[], &ancestor_excluded, &[10, 12], &snapshot).is_empty());
+    }
+
+    #[test]
+    fn descendant_scope_rejects_changed_or_unreadable_processes_without_false_closes() {
+        for change in ["identity", "parent", "unreadable"] {
+            let mut topology = topology_fixture(&[
+                (1, 0, 1, "init"),
+                (10, 1, 10, "claude"),
+                (11, 10, 11, "helper"),
+                (20, 1, 2, "other-parent"),
+            ]);
+            topology.meta.clear();
+            let original = topology.stat.clone();
+            let snapshot = populate_process_scope(topology, &[10], |pid, snapshot| {
+                let mut stat = original[&pid].clone();
+                if pid == 11 {
+                    match change {
+                        "identity" => stat.identity.start_time += 1,
+                        "parent" => stat.ppid = 20,
+                        _ => return,
+                    }
+                }
+                record_process(
+                    stat,
+                    vec![original[&pid].comm.clone()],
+                    &ProviderMatcher::default(),
+                    snapshot,
+                );
+            });
+            assert!(!snapshot.stat.contains_key(&11));
+            assert!(!snapshot.meta.contains_key(&11));
+            let mut key =
+                create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Anthropic).key;
+            key.process = original[&11].identity;
+            key.root = original[&10].identity;
+            key.provider_origin = Some(key.root);
+            let monitored = monitored_roots(&[10], false, &snapshot, &HashSet::new());
+            let targets = monitored.keys().copied().collect();
+            let errors = unobservable_processes(
+                [(key.process, key.root, key.provider_origin)].into_iter(),
+                &snapshot,
+                &targets,
+                None,
+                |_| true,
+            );
+            assert_eq!(errors.len(), 1, "{change}: missing visibility failure");
+            let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
+            assert!(
+                preserve_unobservable_keys([key.clone()].iter(), &unobservable, &snapshot)
+                    .contains(&key)
+            );
+        }
+    }
+
+    #[test]
+    fn descendant_scope_keeps_reparented_process_identity_without_reading_its_argv() {
+        let mut topology = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (10, 1, 10, "claude"),
+            (11, 20, 11, "helper"),
+            (20, 1, 2, "other-parent"),
+        ]);
+        topology.meta.clear();
+        let original = topology.stat.clone();
+        let mut reads = HashSet::new();
+        let snapshot = populate_process_scope(topology, &[10], |pid, snapshot| {
+            reads.insert(pid);
+            record_process(
+                original[&pid].clone(),
+                vec![original[&pid].comm.clone()],
+                &ProviderMatcher::default(),
+                snapshot,
+            );
+        });
+        assert_eq!(reads, HashSet::from([1, 10]));
+        assert_eq!(snapshot.stat[&11], original[&11]);
+        assert!(!snapshot.meta.contains_key(&11));
+        let process = original[&11].identity;
+        let root = original[&10].identity;
+        let targets = HashSet::from([10]);
+        assert!(
+            unobservable_processes(
+                [(process, root, Some(root))].into_iter(),
+                &snapshot,
+                &targets,
+                Some(&HashSet::new()),
+                |_| true,
+            )
+            .is_empty(),
+            "a readable out-of-scope process was mistaken for missing evidence"
+        );
+        assert!(!socket_close_is_observable(
+            process,
+            &targets,
+            &HashSet::new(),
+            &snapshot,
+            |_| true,
+        ));
+    }
+
+    #[test]
+    fn descendant_scope_preserves_argument_and_enumeration_failures() {
+        let mut topology = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (10, 1, 10, "claude"),
+            (11, 10, 11, "helper"),
+        ]);
+        topology.meta.clear();
+        let original = topology.stat.clone();
+        let snapshot = populate_process_scope(topology, &[10, 999], |pid, snapshot| {
+            let argv = if pid == 10 {
+                snapshot.unreadable_arguments.insert(pid);
+                Vec::new()
+            } else {
+                vec![original[&pid].comm.clone()]
+            };
+            record_process(
+                original[&pid].clone(),
+                argv,
+                &ProviderMatcher::default(),
+                snapshot,
+            );
+        });
+        assert!(!snapshot.stat.contains_key(&999));
+        assert_eq!(snapshot.unreadable_arguments, HashSet::from([10]));
+        let root = original[&10].identity;
+        let errors = unobservable_processes(
+            [(original[&11].identity, root, Some(root))].into_iter(),
+            &snapshot,
+            &HashSet::from([10, 11]),
+            Some(&HashSet::new()),
+            |_| true,
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]
+                .1
+                .contains("arguments of live PID 10 are unreadable")
+        );
+
+        let failed = ProcessSnapshot {
+            enumeration_error: Some("process table unavailable".to_string()),
+            ..ProcessSnapshot::default()
+        };
+        let failed = populate_process_scope(failed, &[10], |_, _| {
+            panic!("attempted argument reads after an enumeration failure")
+        });
+        assert_eq!(
+            failed.enumeration_error.as_deref(),
+            Some("process table unavailable")
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn explicit_pid_descendant_snapshot_omits_unrelated_argv_and_keeps_provider_tree() {
+        let mut root = ProcessCommand::new("sh")
+            .args([
+                "-c",
+                "sleep 60 & child=$!; trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null || :' EXIT; printf '%s\\n' \"$child\"; read -r stop || :",
+                "rano-scoped-claude",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut control = ProcessCommand::new("sleep").arg("60").spawn().unwrap();
+        let mut output = BufReader::new(root.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let child_pid: u32 = line.trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ready = loop {
+            if read_proc_stat(child_pid)
+                .is_some_and(|stat| stat.ppid == root.id() && stat.comm == "sleep")
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let args = MonitorArgs {
+            pids: vec![root.id()],
+            ..MonitorArgs::default()
+        };
+        let snapshot = collect_process_snapshot_for_scope(&ProviderMatcher::default(), &args);
+        drop(root.stdin.take());
+        let root_status = root.wait().unwrap();
+        control.kill().unwrap();
+        control.wait().unwrap();
+        assert!(ready, "child never reached its stable sleep identity");
+        assert!(root_status.success(), "provider fixture failed");
+        assert!(snapshot.stat.contains_key(&control.id()));
+        assert!(
+            !snapshot.meta.contains_key(&control.id()),
+            "explicit PID monitoring retained unrelated argv"
+        );
+        assert_eq!(snapshot.meta[&child_pid].argv, ["sleep", "60"]);
+        let root_identity = snapshot.stat[&root.id()].identity;
+        let monitored = monitored_roots(&[root.id()], false, &snapshot, &HashSet::new());
+        assert_eq!(monitored[&child_pid], root_identity);
+        let resolved = resolve_provider_meta(&monitored, &snapshot);
+        assert_eq!(resolved[&child_pid].provider, Provider::Anthropic);
+        assert_eq!(resolved[&child_pid].provider_origin, Some(root_identity));
+        let ancestry = ancestry_identities(child_pid, &snapshot);
+        assert!(ancestry.ends_with(&[root_identity, snapshot.stat[&child_pid].identity]));
     }
 
     #[test]

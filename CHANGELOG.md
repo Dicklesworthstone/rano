@@ -16,6 +16,15 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Restrict explicit-PID descendant scans to the selected trees' and ancestors'
+  command lines while retaining compact host topology. Provider inheritance,
+  exclusions, PID reuse checks and out-of-scope reparenting remain observable;
+  Linux and macOS preserve identity checks around the selected argument reads.
+- Let SIGINT/SIGTERM cancel stalled FIFO file logs and CSV/JSONL export output.
+  Readerless FIFO destinations fail promptly; a failed writer cannot replay or
+  append to a partial record. Monitoring can still finalize SQLite after a log
+  failure, and interrupted exports release their read snapshot with a nonzero
+  status even when stderr shares the blocked output pipe.
 - Prevent owner, root and provider changes on an observed socket from triggering
   false retry warnings. Retry history and TCP flow retirement now consult socket
   continuity in the current poll; attribution episodes remain recorded, and real
