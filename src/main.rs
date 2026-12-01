@@ -45,7 +45,7 @@ mod pcap_capture;
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static MONITOR_STDOUT: MonitorStdout = MonitorStdout::new();
 #[cfg(unix)]
-static MONITOR_OUTPUT_LOCK: Mutex<()> = Mutex::new(());
+static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 
 struct MonitorStdout {
     failed: AtomicBool,
@@ -84,20 +84,20 @@ impl MonitorStdout {
 }
 
 /// Retain normal output backpressure, but let shutdown cancel a stalled pipe.
-/// Writes use the borrowed descriptor under the shared monitor output lock and
-/// its ordinary stdout/stderr lock;
+/// Writes use the borrowed descriptor under its owner's lock. Standard streams
+/// additionally use the shared output lock and their ordinary stdout/stderr lock;
 /// there is no output queue or additional record buffer. O_NONBLOCK prevents a
 /// write after readiness notification from blocking in a race with another
 /// writer. It is restored before releasing the stream lock.
 #[cfg(unix)]
-struct MonitorFdWriter<'a> {
+struct CancellableFdWriter<'a> {
     fd: RawFd,
     running: &'a AtomicBool,
     added_nonblocking: bool,
 }
 
 #[cfg(unix)]
-impl<'a> MonitorFdWriter<'a> {
+impl<'a> CancellableFdWriter<'a> {
     fn new(output: &'a impl AsRawFd, running: &'a AtomicBool) -> io::Result<Self> {
         let fd = output.as_raw_fd();
         // SAFETY: the borrowed output keeps the descriptor open for this writer.
@@ -143,7 +143,7 @@ impl<'a> MonitorFdWriter<'a> {
     fn cancelled() -> io::Error {
         // Write::write_all retries Interrupted, which would turn cancellation
         // back into an unbounded shutdown wait.
-        io::Error::other("output blocked during shutdown; remaining display bytes were not written")
+        io::Error::other("output blocked during shutdown; remaining bytes were not written")
     }
 
     fn wait_writable(&self) -> io::Result<()> {
@@ -187,7 +187,7 @@ impl<'a> MonitorFdWriter<'a> {
 }
 
 #[cfg(unix)]
-impl Write for MonitorFdWriter<'_> {
+impl Write for CancellableFdWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
@@ -216,19 +216,19 @@ impl Write for MonitorFdWriter<'_> {
 }
 
 #[cfg(unix)]
-impl Drop for MonitorFdWriter<'_> {
+impl Drop for CancellableFdWriter<'_> {
     fn drop(&mut self) {
         let _ = self.restore_flags();
     }
 }
 
 #[cfg(unix)]
-fn with_monitor_fd_writer(
+fn with_cancellable_fd_writer<T>(
     output: &impl AsRawFd,
     running: &AtomicBool,
-    write: impl FnOnce(&mut MonitorFdWriter<'_>) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut writer = MonitorFdWriter::new(output, running)?;
+    write: impl FnOnce(&mut CancellableFdWriter<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut writer = CancellableFdWriter::new(output, running)?;
     let result = write(&mut writer);
     let restored = writer.restore_flags();
     match (result, restored) {
@@ -237,24 +237,53 @@ fn with_monitor_fd_writer(
             format!("{error}; cannot restore output flags: {restore}"),
         )),
         (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(io::Error::new(
+        (Ok(_), Err(error)) => Err(io::Error::new(
             error.kind(),
             format!("cannot restore output flags: {error}"),
         )),
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(value), Ok(())) => Ok(value),
     }
 }
 
 #[cfg(unix)]
-fn with_monitor_output_lock(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn with_output_lock<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     // `2>&1` gives the two streams a shared open-file description, including
     // status flags. Keep their entire guarded writes exclusive so one stream
     // cannot restore blocking mode while the other still relies on O_NONBLOCK.
     // Acquire this before either std stream lock; diagnostics run after release.
-    let _output = MONITOR_OUTPUT_LOCK
+    let _output = OUTPUT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     write()
+}
+
+/// Open owned outputs without waiting indefinitely for a FIFO reader. The
+/// descriptor stays nonblocking; CancellableFdWriter supplies normal write
+/// backpressure and lets shutdown stop a reader that no longer makes progress.
+fn open_output_file(options: &mut OpenOptions, path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+        options.custom_flags(libc::O_NONBLOCK);
+        options.open(path).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ENXIO)
+                && fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_fifo())
+            {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "output FIFO has no reader; start a reader before opening {}",
+                        path.display()
+                    ),
+                )
+            } else {
+                error
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    options.open(path)
 }
 
 // Diagnostic pipes can close together with stdout. Their failure must not
@@ -266,9 +295,9 @@ fn write_monitor_diagnostic(message: std::fmt::Arguments<'_>) {
 fn write_monitor_stderr(message: std::fmt::Arguments<'_>) {
     #[cfg(unix)]
     {
-        let _ = with_monitor_output_lock(|| {
+        let _ = with_output_lock(|| {
             let stderr = io::stderr().lock();
-            with_monitor_fd_writer(&stderr, &RUNNING, |writer| writer.write_fmt(message))
+            with_cancellable_fd_writer(&stderr, &RUNNING, |writer| writer.write_fmt(message))
         });
     }
     #[cfg(not(unix))]
@@ -280,9 +309,9 @@ fn write_monitor_stdout(message: std::fmt::Arguments<'_>) {
         return;
     }
     #[cfg(unix)]
-    let result = with_monitor_output_lock(|| {
+    let result = with_output_lock(|| {
         let stdout = io::stdout().lock();
-        with_monitor_fd_writer(&stdout, &RUNNING, |writer| {
+        with_cancellable_fd_writer(&stdout, &RUNNING, |writer| {
             MONITOR_STDOUT.write_line(writer, &RUNNING, message)
         })
     });
@@ -2948,7 +2977,7 @@ fn main() {
             }
             Command::Export(export_args) => {
                 if let Err(err) = run_export(export_args) {
-                    eprintln!("error: {}", display_text(&err));
+                    write_monitor_diagnostic(format_args!("error: {}", display_text(&err)));
                     std::process::exit(1);
                 }
                 return;
@@ -10937,6 +10966,12 @@ fn ensure_export_running(running: &AtomicBool) -> Result<(), String> {
     }
 }
 
+fn export_write_error(error: io::Error, running: &AtomicBool) -> String {
+    ensure_export_running(running)
+        .err()
+        .unwrap_or_else(|| format!("Write error: {error}"))
+}
+
 /// Check the SQLite VM as well as the row-writing loop: filtered-out rows and
 /// sorting can otherwise do substantial work before returning even one row.
 fn configure_export_cancellation(
@@ -10959,7 +10994,7 @@ fn write_export_rows(
         if format == ExportFormat::Csv && !no_header {
             writer
                 .write_all(format_csv_header(fields).as_bytes())
-                .map_err(|error| format!("Write error: {error}"))?;
+                .map_err(|error| export_write_error(error, running))?;
         }
 
         let mut row_count: usize = 0;
@@ -10982,13 +11017,13 @@ fn write_export_rows(
             };
             writer
                 .write_all(line.as_bytes())
-                .map_err(|error| format!("Write error: {error}"))?;
+                .map_err(|error| export_write_error(error, running))?;
             row_count += 1;
             #[allow(clippy::manual_is_multiple_of)]
             if row_count % 1000 == 0 {
                 writer
                     .flush()
-                    .map_err(|error| format!("Write error: {error}"))?;
+                    .map_err(|error| export_write_error(error, running))?;
             }
         }
         Ok(())
@@ -10998,7 +11033,7 @@ fn write_export_rows(
     // while still returning the failure to scripts consuming this archive.
     let flushed = writer
         .flush()
-        .map_err(|error| format!("Write error: {error}"));
+        .map_err(|error| export_write_error(error, running));
     result?;
     ensure_export_running(running)?;
     flushed
@@ -11276,12 +11311,59 @@ fn resolve_export_output_path(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+/// Own the destination while borrowing its descriptor only for each write.
+/// Pipes receive individual formatted records directly: combining small rows
+/// in a BufWriter would lose their PIPE_BUF atomicity during cancellation.
+struct ExportOutput<'a> {
+    file: Option<fs::File>,
+    running: &'a AtomicBool,
+}
+
+impl Write for ExportOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            match &self.file {
+                Some(file) => {
+                    with_cancellable_fd_writer(file, self.running, |writer| writer.write(bytes))
+                }
+                None => with_output_lock(|| {
+                    let stdout = io::stdout().lock();
+                    with_cancellable_fd_writer(&stdout, self.running, |writer| writer.write(bytes))
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        match &mut self.file {
+            Some(file) => file.write(bytes),
+            None => io::stdout().write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Unix writes above go directly to the descriptor, with no hidden
+        // stream buffer that could retry a cancelled write during Drop.
+        #[cfg(unix)]
+        {
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        match &mut self.file {
+            Some(file) => file.flush(),
+            None => io::stdout().flush(),
+        }
+    }
+}
+
 fn open_export_output(
     path: &Option<PathBuf>,
     sqlite_path: &Path,
 ) -> Result<Box<dyn Write>, String> {
     let Some(output_path) = path else {
-        return Ok(Box::new(BufWriter::new(std::io::stdout())));
+        return Ok(Box::new(ExportOutput {
+            file: None,
+            running: &RUNNING,
+        }));
     };
     let database = fs::canonicalize(sqlite_path)
         .map_err(|error| format!("Failed to identify SQLite input: {error}"))?;
@@ -11312,8 +11394,7 @@ fn open_export_output(
     options.create(true).truncate(false);
     #[cfg(not(unix))]
     options.create_new(true);
-    let file = options
-        .open(output_path)
+    let file = open_output_file(&mut options, output_path)
         .map_err(|error| format!("Failed to open output file: {error}"))?;
     let output = file
         .metadata()
@@ -11341,7 +11422,15 @@ fn open_export_output(
         file.set_len(0)
             .map_err(|error| format!("Failed to replace output file: {error}"))?;
     }
-    Ok(Box::new(BufWriter::new(file)))
+    let writer = ExportOutput {
+        file: Some(file),
+        running: &RUNNING,
+    };
+    if output.is_file() {
+        Ok(Box::new(BufWriter::new(writer)))
+    } else {
+        Ok(Box::new(writer))
+    }
 }
 
 // ============================================================================
@@ -17030,7 +17119,7 @@ mod tests {
                 (returned_before_shutdown, forced_close)
             });
             let stdout = MonitorStdout::new();
-            let result = with_monitor_fd_writer(&output, &running, |writer| {
+            let result = with_cancellable_fd_writer(&output, &running, |writer| {
                 ready_tx.send(()).unwrap();
                 if diagnostic {
                     writer.write_fmt(format_args!("diagnostic\n"))
@@ -17077,7 +17166,7 @@ mod tests {
             let original_flags = monitor_test_fd_flags(&output);
             let running = AtomicBool::new(false);
             let stdout = MonitorStdout::new();
-            with_monitor_fd_writer(&output, &running, |writer| {
+            with_cancellable_fd_writer(&output, &running, |writer| {
                 stdout.write_line(writer, &running, format_args!("final summary"))
             })
             .unwrap();
@@ -17109,7 +17198,7 @@ mod tests {
             let original_flags = monitor_test_fd_flags(&output);
             let running = AtomicBool::new(true);
             let stdout = MonitorStdout::new();
-            let error = with_monitor_fd_writer(&output, &running, |writer| {
+            let error = with_cancellable_fd_writer(&output, &running, |writer| {
                 stdout.write_line(writer, &running, format_args!("observed event"))
             })
             .unwrap_err();
@@ -17129,7 +17218,7 @@ mod tests {
         let (_reader, output) = monitor_test_pipe();
         let original_flags = monitor_test_fd_flags(&output);
         let running = AtomicBool::new(true);
-        with_monitor_fd_writer(&output, &running, |writer| {
+        with_cancellable_fd_writer(&output, &running, |writer| {
             let flags = monitor_test_fd_flags(&output);
             assert_ne!(flags & libc::O_NONBLOCK, 0);
             // SAFETY: add an independent flag to the private test descriptor.
@@ -17145,7 +17234,7 @@ mod tests {
             original_flags | libc::O_APPEND
         );
         {
-            let _writer = MonitorFdWriter::new(&output, &running).unwrap();
+            let _writer = CancellableFdWriter::new(&output, &running).unwrap();
             assert_ne!(monitor_test_fd_flags(&output) & libc::O_NONBLOCK, 0);
         }
         assert_eq!(
@@ -17168,8 +17257,8 @@ mod tests {
         let (first_ready_tx, first_ready_rx) = mpsc::channel();
         let (release_first_tx, release_first_rx) = mpsc::channel();
         let first_write = std::thread::spawn(move || {
-            with_monitor_output_lock(|| {
-                with_monitor_fd_writer(&first, &first_running, |writer| {
+            with_output_lock(|| {
+                with_cancellable_fd_writer(&first, &first_running, |writer| {
                     assert_ne!(monitor_test_fd_flags(&first) & libc::O_NONBLOCK, 0);
                     first_ready_tx.send(()).unwrap();
                     release_first_rx
@@ -17182,8 +17271,8 @@ mod tests {
         first_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let (second_ready_tx, second_ready_rx) = mpsc::channel();
         let second_write = std::thread::spawn(move || {
-            with_monitor_output_lock(|| {
-                with_monitor_fd_writer(&second, &running, |writer| {
+            with_output_lock(|| {
+                with_cancellable_fd_writer(&second, &running, |writer| {
                     assert_ne!(monitor_test_fd_flags(&second) & libc::O_NONBLOCK, 0);
                     second_ready_tx.send(()).unwrap();
                     writer.write_all(b"second\n")
@@ -18365,6 +18454,136 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output, b"event\r\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn export_stalled_pipe_cancels_without_reader_progress_and_keeps_small_rows_intact() {
+        use std::io::Read;
+
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "WITH RECURSIVE source(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM source WHERE n<10000) \
+             INSERT INTO events(ts,event,provider,cmdline) \
+             SELECT '2026-01-01T00:00:00Z','connect','anthropic','retained row' FROM source;",
+        )
+        .unwrap();
+        let fields = vec!["event".to_string(), "cmdline".to_string()];
+        for (format, record) in [
+            (ExportFormat::Csv, "connect,retained row\r\n"),
+            (
+                ExportFormat::Jsonl,
+                "{\"cmdline\":\"retained row\",\"event\":\"connect\"}\n",
+            ),
+        ] {
+            let (reader, output) = monitor_test_pipe();
+            let running = Arc::new(AtomicBool::new(true));
+            let shutdown = Arc::clone(&running);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (finished_tx, finished_rx) = mpsc::channel();
+            let release_reader = std::thread::spawn(move || {
+                ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let returned_before_shutdown =
+                    finished_rx.recv_timeout(Duration::from_millis(75)).is_ok();
+                shutdown.store(false, Ordering::SeqCst);
+                let forced_close = !returned_before_shutdown
+                    && finished_rx.recv_timeout(Duration::from_secs(2)).is_err();
+                // Only release a stalled regression. A passing export must
+                // terminate while its reader remains open and consumes nothing.
+                let reader = if forced_close { None } else { Some(reader) };
+                (returned_before_shutdown, forced_close, reader)
+            });
+            let mut writer = ExportOutput {
+                file: Some(output),
+                running: &running,
+            };
+            let mut statement = conn
+                .prepare("SELECT event,cmdline FROM events ORDER BY id")
+                .unwrap();
+            let mut rows = statement.query([]).unwrap();
+            ready_tx.send(()).unwrap();
+            let result = write_export_rows(&mut rows, &fields, format, true, &mut writer, &running);
+            let _ = finished_tx.send(());
+            let (returned_before_shutdown, forced_close, reader) = release_reader.join().unwrap();
+            assert!(
+                !returned_before_shutdown,
+                "normal backpressure was discarded"
+            );
+            assert!(!forced_close, "cancellation required reader progress");
+            assert_eq!(
+                result.unwrap_err(),
+                "Export interrupted; output may be partial"
+            );
+            drop(writer);
+            let mut bytes = Vec::new();
+            reader.unwrap().read_to_end(&mut bytes).unwrap();
+            assert!(!bytes.is_empty(), "the export must have written real rows");
+            assert!(bytes.len() < record.len() * 10000);
+            let mut records = bytes.chunks_exact(record.len());
+            assert!(records.all(|row| row == record.as_bytes()));
+            assert!(records.remainder().is_empty(), "a small row was truncated");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn export_regular_file_flushes_buffered_records_after_cancellation() {
+        let destination = NamedTempFile::new().unwrap();
+        let running = AtomicBool::new(true);
+        let mut writer = BufWriter::new(ExportOutput {
+            file: Some(destination.reopen().unwrap()),
+            running: &running,
+        });
+        writer.write_all(b"{\"event\":\"connect\"}\n").unwrap();
+        assert!(fs::read(destination.path()).unwrap().is_empty());
+        running.store(false, Ordering::SeqCst);
+        writer.flush().unwrap();
+        assert_eq!(
+            fs::read(destination.path()).unwrap(),
+            b"{\"event\":\"connect\"}\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn export_fifo_without_reader_fails_before_waiting_for_a_consumer() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("export.fifo");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo_name is a valid nul-terminated path in the private fixture.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        let output_path = fifo.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(false);
+            result_tx
+                .send(open_output_file(&mut options, &output_path).map(|_| ()))
+                .unwrap();
+        });
+        let result = result_rx.recv_timeout(Duration::from_secs(2));
+        let rescue_reader = if result.is_err() {
+            Some(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        opener.join().unwrap();
+        assert!(
+            rescue_reader.is_none(),
+            "opening the FIFO required a reader"
+        );
+        let error = result.unwrap().unwrap_err();
+        assert!(error.to_string().contains("FIFO has no reader"), "{error}");
+        assert!(error.to_string().contains("start a reader"), "{error}");
     }
 
     #[test]
