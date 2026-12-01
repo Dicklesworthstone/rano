@@ -263,7 +263,9 @@ e2e_info "PASS: Invalid TOML provider mode produces error"
 e2e_section "Effective settings, actual sources and real monitored sockets"
 python3 - "${RANO}" "${TEMP_CONFIG_DIR}" <<'PY' || e2e_fail "effective configuration CLI matrix failed"
 import json,os,pathlib,socket,sqlite3,subprocess,sys,time
-binary=sys.argv[1];root=pathlib.Path(sys.argv[2])/'effective';root.mkdir()
+# Each case changes cwd; retain the runner's actual executable location.
+binary=str(pathlib.Path(sys.argv[1]).resolve(strict=True))
+root=pathlib.Path(sys.argv[2])/'effective';root.mkdir()
 xdg=root/'xdg';settings=xdg/'rano';presets=settings/'presets';presets.mkdir(parents=True)
 env=os.environ.copy()
 for key in ['HOME','RANO_CONFIG','RANO_CONFIG_TOML']:env.pop(key,None)
@@ -420,6 +422,8 @@ python3 - "${RANO}" "${TEMP_CONFIG_DIR}" "${RANO_CONFIG_DISCOVERY_BASELINE:-}" <
 import hashlib,json,os,pathlib,select,sqlite3,subprocess,sys,tempfile
 
 candidate,evidence,baseline=sys.argv[1:]
+candidate=str(pathlib.Path(candidate).resolve(strict=True))
+if baseline:baseline=str(pathlib.Path(baseline).resolve(strict=True))
 root=pathlib.Path(tempfile.mkdtemp(prefix='config-discovery-',dir=evidence))
 secret='FAKE PRIVATE VALUE FOR CONFIG DISCOVERY'
 base_env=os.environ.copy()
@@ -587,6 +591,8 @@ def exercise(binary,variant,kind,mode):
             if redaction=='all':
                 assert all(row[7].startswith('<redacted:') for row in rows) and secret not in log.read_text(),f'{variant}/{name}: selected full redaction lost'
             credential_rows=sum(secret in row[7] for row in rows)
+            if redaction=='all':
+                assert credential_rows==0,f'{variant}/{name}: full redaction retained the fixture credential'
             if redaction=='off':
                 assert credential_rows==2 and secret in log.read_text(),f'{variant}/{name}: negative privacy control no longer discriminates'
             record.update(redaction=redaction,summary_only=summary_only,provider=provider,persisted=2,credential_rows=credential_rows,file_connects=len(file_events))
