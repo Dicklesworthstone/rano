@@ -2045,6 +2045,8 @@ fn parse_dns_response(packet: &[u8]) -> Option<DnsResponse> {
     }
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let nscount = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+    let arcount = u16::from_be_bytes([packet[10], packet[11]]) as usize;
     if qdcount != 1 || ancount == 0 {
         return None;
     }
@@ -2063,79 +2065,115 @@ fn parse_dns_response(packet: &[u8]) -> Option<DnsResponse> {
     }
     offset += 4;
 
-    // Preserve RR ownership before following the question's CNAME chain.
-    // Answer sections may contain unrelated names and may arrive in any order;
-    // neither is evidence that every address belongs to the queried hostname.
+    // Validate the complete message before publishing any answer. Authority
+    // and additional records cannot supply answer evidence, but malformed
+    // framing or an EDNS error after a plausible answer invalidates the message.
+    // Only answer-section owners participate in the question's CNAME chain.
     let mut addresses: HashMap<String, Vec<(u16, IpAddr, u32)>> = HashMap::new();
     let mut aliases: HashMap<String, (String, u32)> = HashMap::new();
-    for _ in 0..ancount {
-        let owner = parse_dns_name(packet, &mut offset, 0)?.to_ascii_lowercase();
-        if offset + 10 > packet.len() {
-            return None;
-        }
-        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
-        let class = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
-        let ttl = u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().ok()?);
-        let rdlen = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
-        offset += 10;
-        if offset + rdlen > packet.len() {
-            return None;
-        }
-        if class != 1 {
-            offset += rdlen;
-            continue;
-        }
-        match rtype {
-            1 => {
-                if rdlen != 4 || !valid_hostname(&owner) {
-                    return None;
-                }
-                let ip = Ipv4Addr::new(
-                    packet[offset],
-                    packet[offset + 1],
-                    packet[offset + 2],
-                    packet[offset + 3],
-                );
-                addresses
-                    .entry(owner)
-                    .or_default()
-                    .push((rtype, IpAddr::V4(ip), ttl));
+    let mut opt_seen = false;
+    for (section, count) in [ancount, nscount, arcount].into_iter().enumerate() {
+        for _ in 0..count {
+            let owner_start = offset;
+            let owner = parse_dns_name(packet, &mut offset, 0)?.to_ascii_lowercase();
+            let owner_end = offset;
+            if offset + 10 > packet.len() {
+                return None;
             }
-            28 => {
-                if rdlen != 16 || !valid_hostname(&owner) {
-                    return None;
-                }
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(&packet[offset..offset + 16]);
-                addresses.entry(owner).or_default().push((
-                    rtype,
-                    IpAddr::V6(Ipv6Addr::from(bytes)),
-                    ttl,
-                ));
+            let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+            let class = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+            let ttl = u32::from_be_bytes(packet[offset + 4..offset + 8].try_into().ok()?);
+            let rdlen = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+            offset += 10;
+            let record_end = offset + rdlen;
+            if record_end > packet.len() {
+                return None;
             }
-            5 => {
-                let mut name_end = offset;
-                let target = parse_dns_name(packet, &mut name_end, 0)?.to_ascii_lowercase();
-                if name_end != offset + rdlen || !valid_hostname(&owner) || !valid_hostname(&target)
+            if rtype == 41 {
+                // RFC 6891: one root-owned OPT in the additional section.
+                // Its CLASS is a payload size, not an RR class; its TTL carries
+                // the upper response-code bits and version, not an expiry.
+                // Low header RCODE=0 alone does not establish success (BADVERS
+                // is 16). VERSION advertises the responder's capabilities, not
+                // the encoding level of this response, so it is not an error.
+                if section != 2
+                    || opt_seen
+                    || !owner.is_empty()
+                    || owner_end != owner_start + 1
+                    || ttl >> 24 != 0
                 {
                     return None;
                 }
-                match aliases.get_mut(&owner) {
-                    Some((previous, previous_ttl)) => {
-                        if *previous != target {
-                            // Conflicting canonical names cannot prove an alias.
+                opt_seen = true;
+                let mut options = &packet[offset..record_end];
+                while !options.is_empty() {
+                    let header = options.get(..4)?;
+                    let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                    // Unknown options are opaque, with their declared extent
+                    // checked. Flags (including DO) never become address TTLs.
+                    options = options.get(4 + len..)?;
+                }
+            } else if section == 0 && class == 1 {
+                match rtype {
+                    1 => {
+                        if rdlen != 4 || !valid_hostname(&owner) {
                             return None;
                         }
-                        *previous_ttl = (*previous_ttl).min(ttl);
+                        let ip = Ipv4Addr::new(
+                            packet[offset],
+                            packet[offset + 1],
+                            packet[offset + 2],
+                            packet[offset + 3],
+                        );
+                        addresses
+                            .entry(owner)
+                            .or_default()
+                            .push((rtype, IpAddr::V4(ip), ttl));
                     }
-                    None => {
-                        aliases.insert(owner, (target, ttl));
+                    28 => {
+                        if rdlen != 16 || !valid_hostname(&owner) {
+                            return None;
+                        }
+                        let mut bytes = [0u8; 16];
+                        bytes.copy_from_slice(&packet[offset..record_end]);
+                        addresses.entry(owner).or_default().push((
+                            rtype,
+                            IpAddr::V6(Ipv6Addr::from(bytes)),
+                            ttl,
+                        ));
                     }
+                    5 => {
+                        let mut name_end = offset;
+                        let target = parse_dns_name(packet, &mut name_end, 0)?.to_ascii_lowercase();
+                        if name_end != record_end
+                            || !valid_hostname(&owner)
+                            || !valid_hostname(&target)
+                        {
+                            return None;
+                        }
+                        match aliases.get_mut(&owner) {
+                            Some((previous, previous_ttl)) => {
+                                if *previous != target {
+                                    // Conflicting names cannot prove an alias.
+                                    return None;
+                                }
+                                *previous_ttl = (*previous_ttl).min(ttl);
+                            }
+                            None => {
+                                aliases.insert(owner, (target, ttl));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+            offset = record_end;
         }
-        offset += rdlen;
+    }
+    if offset != packet.len() {
+        // DNS padding belongs in an EDNS option. Undeclared trailing bytes do
+        // not form another response, including inside a TCP length frame.
+        return None;
     }
 
     let mut canonical = hostname.as_str();
@@ -4713,6 +4751,210 @@ mod tests {
             packet.extend_from_slice(data);
         }
         packet
+    }
+
+    #[cfg(feature = "pcap")]
+    fn append_dns_section_record(
+        packet: &mut Vec<u8>,
+        count_offset: usize,
+        owner: &str,
+        rtype: u16,
+        class: u16,
+        ttl: u32,
+        data: &[u8],
+    ) {
+        let count = u16::from_be_bytes([packet[count_offset], packet[count_offset + 1]]);
+        packet[count_offset..count_offset + 2].copy_from_slice(&(count + 1).to_be_bytes());
+        if owner.is_empty() {
+            packet.push(0);
+        } else {
+            packet.extend_from_slice(&dns_wire_name(owner));
+        }
+        packet.extend_from_slice(&rtype.to_be_bytes());
+        packet.extend_from_slice(&class.to_be_bytes());
+        packet.extend_from_slice(&ttl.to_be_bytes());
+        packet.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        packet.extend_from_slice(data);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_accepts_complete_sections_and_edns_without_using_glue_as_answers() {
+        for opt_first in [false, true] {
+            let mut packet = dns_response_with_records(
+                "alias.test",
+                1,
+                &[
+                    ("alias.test", 5, 7, dns_wire_name("canonical.test")),
+                    ("canonical.test", 1, 300, vec![10, 0, 0, 1]),
+                ],
+            );
+            append_dns_section_record(&mut packet, 8, "test", 2, 1, 600, &dns_wire_name("ns.test"));
+            // EDNS options are opaque when unknown, but their framing must
+            // still be complete. DO and zero-length unknown options are valid.
+            let options = [
+                0xfd, 0xe9, 0, 2, 0xaa, 0xbb, 0, 12, 0, 2, 0, 0, 0xfd, 0xea, 0, 0,
+            ];
+            if opt_first {
+                append_dns_section_record(&mut packet, 10, "", 41, 1232, 0x8000, &options);
+            }
+            append_dns_section_record(&mut packet, 10, "ns.test", 1, 1, 600, &[10, 0, 0, 53]);
+            append_dns_section_record(
+                &mut packet,
+                10,
+                "canonical.test",
+                1,
+                1,
+                600,
+                &[10, 0, 0, 99],
+            );
+            if !opt_first {
+                append_dns_section_record(&mut packet, 10, "", 41, 1232, 0x8000, &options);
+            }
+            let response = parse_dns_response(&packet).unwrap();
+            assert_eq!(response.hostname, "alias.test");
+            assert_eq!(response.answers, [("10.0.0.1".parse().unwrap(), 7)]);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_rejects_truncated_authority_and_additional_sections() {
+        let base = dns_response_with_records(
+            "answer.test",
+            1,
+            &[("answer.test", 1, 30, vec![10, 0, 0, 1])],
+        );
+        for count_offset in [8, 10] {
+            let mut packet = base.clone();
+            append_dns_section_record(
+                &mut packet,
+                count_offset,
+                "test",
+                2,
+                1,
+                600,
+                &dns_wire_name("ns.test"),
+            );
+            for end in base.len()..packet.len() {
+                assert!(
+                    parse_dns_response(&packet[..end]).is_none(),
+                    "accepted a section {count_offset} truncated at byte {end}"
+                );
+            }
+            assert!(parse_dns_response(&packet).is_some());
+            packet[count_offset..count_offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+            assert!(parse_dns_response(&packet).is_none());
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_rejects_bytes_outside_the_declared_sections() {
+        let base = dns_response_with_records(
+            "answer.test",
+            1,
+            &[("answer.test", 1, 30, vec![10, 0, 0, 1])],
+        );
+        for tail in [vec![0], vec![0xc0, 0x0c], vec![0; 12]] {
+            let mut packet = base.clone();
+            packet.extend_from_slice(&tail);
+            assert!(parse_dns_response(&packet).is_none());
+        }
+        let mut packet = base;
+        append_dns_section_record(&mut packet, 10, "", 41, 1232, 0, &[]);
+        packet[10..12].copy_from_slice(&0u16.to_be_bytes());
+        assert!(parse_dns_response(&packet).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_checks_edns_errors_and_opt_placement() {
+        let base = dns_response_with_records(
+            "answer.test",
+            1,
+            &[("answer.test", 1, 30, vec![10, 0, 0, 1])],
+        );
+        // BADVERS is extended RCODE 16: the ordinary header RCODE is zero.
+        for ttl in [1 << 24, 2 << 24, 255 << 24] {
+            let mut packet = base.clone();
+            append_dns_section_record(&mut packet, 10, "", 41, 1232, ttl, &[]);
+            assert!(
+                parse_dns_response(&packet).is_none(),
+                "accepted OPT TTL {ttl:#x}"
+            );
+        }
+        // VERSION advertises capabilities; unknown flags are ignored. Neither
+        // changes the meaning of a well-framed successful address answer.
+        for ttl in [0x0001_0000, 0x00ff_8001] {
+            let mut packet = base.clone();
+            append_dns_section_record(&mut packet, 10, "", 41, 1232, ttl, &[]);
+            assert!(parse_dns_response(&packet).is_some());
+        }
+        for count_offset in [6, 8] {
+            let mut packet = base.clone();
+            append_dns_section_record(&mut packet, count_offset, "", 41, 1232, 0, &[]);
+            assert!(parse_dns_response(&packet).is_none());
+        }
+        let mut packet = base.clone();
+        append_dns_section_record(&mut packet, 10, "", 41, 1232, 0, &[]);
+        append_dns_section_record(&mut packet, 10, "", 41, 1232, 0, &[]);
+        assert!(parse_dns_response(&packet).is_none());
+
+        let mut packet = base;
+        append_dns_section_record(&mut packet, 10, "answer.test", 41, 1232, 0, &[]);
+        assert!(parse_dns_response(&packet).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn dns_response_rejects_malformed_edns_option_lengths() {
+        let base = dns_response_with_records(
+            "answer.test",
+            1,
+            &[("answer.test", 1, 30, vec![10, 0, 0, 1])],
+        );
+        for options in [
+            vec![0],
+            vec![0, 12],
+            vec![0, 12, 0],
+            vec![0, 12, 0, 2, 0],
+            vec![0, 12, 0, 0, 0],
+            vec![0xfd, 0xe9, 0xff, 0xff],
+        ] {
+            let mut packet = base.clone();
+            append_dns_section_record(&mut packet, 10, "", 41, 1232, 0, &options);
+            assert!(
+                parse_dns_response(&packet).is_none(),
+                "accepted {options:?}"
+            );
+        }
+        let mut packet = base;
+        append_dns_section_record(&mut packet, 10, "", 41, 1232, 0, &[]);
+        assert!(parse_dns_response(&packet).is_some());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn malformed_dns_sections_do_not_publish_mappings_between_valid_tcp_frames() {
+        let valid = dns_response_with_records(
+            "answer.test",
+            1,
+            &[("answer.test", 1, 30, vec![10, 0, 0, 1])],
+        );
+        let mut error = valid.clone();
+        append_dns_section_record(&mut error, 10, "", 41, 1232, 1 << 24, &[]);
+        let mut truncated = valid.clone();
+        truncated[8..10].copy_from_slice(&1u16.to_be_bytes());
+        truncated.extend_from_slice(&[0xc0, 0x0c]);
+        for invalid in [&error, &truncated] {
+            let frames = frame_tcp_dns(&[&valid, invalid, &valid]);
+            let (messages, health) = capture_tcp_dns_messages(&frames);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(health.mappings, 2);
+            assert_eq!(health.delivered, 2);
+            assert_eq!(health.mapping_lost, 0);
+        }
     }
 
     #[cfg(feature = "pcap")]

@@ -13,6 +13,175 @@ if [ ! -x "${RANO}" ]; then
   e2e_fail "Compiled pcap-enabled rano not found: ${RANO}"
 fi
 
+e2e_section "Only complete successful DNS messages supply hostname evidence"
+python3 - "${RANO}" "${RANO_PCAP_DNS_BASELINE:-}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "DNS section attribution proof failed; inspect retained fixtures"
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+baseline = str(Path(sys.argv[2]).resolve()) if sys.argv[2] else None
+root = Path(tempfile.mkdtemp(prefix="dns-sections-", dir=sys.argv[3]))
+print(f"retained DNS section fixtures={root}", flush=True)
+binary_hashes = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                 for path in [binary, baseline] if path is not None}
+
+holder_source = '''import json,os,socket,sys
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+client=socket.create_connection(listener.getsockname());accepted,_=listener.accept()
+print(json.dumps({'pid':os.getpid(),'local':client.getsockname(),'remote':client.getpeername()}),flush=True)
+sys.stdin.read(1)
+'''
+
+def wire_name(name):
+    return b''.join(bytes([len(label)]) + label.encode('ascii') for label in name.split('.')) + b'\0'
+
+def record(owner, rtype, rclass, ttl, data):
+    return owner + struct.pack('!HHIH', rtype, rclass, ttl, len(data)) + data
+
+def response(label):
+    name = f'{label}.fixture.test'
+    answer = record(b'\xc0\x0c', 1, 1, 300, socket.inet_aton('127.0.0.1'))
+    authority = b''
+    additional = b''
+    nscount = arcount = 0
+    if label == 'valid-edns':
+        authority = record(wire_name('fixture.test'), 2, 1, 300, wire_name('ns.fixture.test'))
+        nscount = 1
+        options = struct.pack('!HH', 65001, 2) + b'\xaa\xbb' + struct.pack('!HH', 12, 2) + b'\0\0'
+        additional = (record(b'\0', 41, 1232, 0x8000, options)
+                      + record(wire_name('ns.fixture.test'), 1, 1, 300, socket.inet_aton('127.0.0.53')))
+        arcount = 2
+    elif label == 'truncated-authority':
+        authority = b'\xc0\x0c'
+        nscount = 1
+    elif label == 'truncated-additional':
+        additional = b'\0' + struct.pack('!HHIH', 41, 1232, 0, 4) + b'\0'
+        arcount = 1
+    elif label == 'edns-badvers':
+        additional = record(b'\0', 41, 1232, 1 << 24, b'')
+        arcount = 1
+    else:
+        raise AssertionError(label)
+    message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, nscount, arcount)
+               + wire_name(name) + struct.pack('!HH', 1, 1) + answer + authority + additional)
+    return name, message
+
+def capture(label, message):
+    udp = struct.pack('!HHHH', 53, 53000, 8 + len(message), 0) + message
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 1, 0x4000, 64, 17, 0,
+                     socket.inet_aton('192.0.2.53'), socket.inet_aton('127.0.0.1'))
+    frame = bytes(12) + b'\x08\x00' + ip + udp
+    now = time.time()
+    seconds = int(now)
+    data = (struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+            + struct.pack('<IIII', seconds, int((now - seconds) * 1_000_000), len(frame), len(frame))
+            + frame)
+    path = root / f'{label}.pcap'
+    path.write_bytes(data)
+    return path, hashlib.sha256(data).hexdigest()
+
+def observe(label, executable, fixture, fixture_hash, expected_domain, expected_source, mappings):
+    database = root / f'{label}.sqlite'
+    file_log = root / f'{label}.file.jsonl'
+    arguments = [executable, '--no-config', '--pcap', '--once', '--no-dns', '--json', '--no-banner',
+                 '--no-descendants', '--no-udp', '--pid', str(holder.pid), '--sqlite', str(database),
+                 '--log-file', str(file_log), '--log-format', 'json']
+    result = subprocess.run(arguments, env=dict(os.environ, RANO_PCAP_FILE=str(fixture)),
+                            capture_output=True, text=True, timeout=30)
+    (root / f'{label}.stdout.jsonl').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode == 0, f'{label}: exit={result.returncode}: {result.stderr}'
+    assert hashlib.sha256(fixture.read_bytes()).hexdigest() == fixture_hash, 'input capture changed'
+    outputs = [[json.loads(line) for line in result.stdout.splitlines()],
+               [json.loads(line) for line in file_log.read_text().splitlines()]]
+    expected_endpoints = {tuple(ready['local'] + ready['remote']), tuple(ready['remote'] + ready['local'])}
+    summaries = []
+    for sink, rows in zip(['stdout', 'file'], outputs):
+        events = [row for row in rows if 'event' in row]
+        assert len(events) == 2 and all(row['event'] == 'connect' for row in events), (label, sink, events)
+        observed_endpoints = set()
+        for row in events:
+            assert row['pid'] == holder.pid and row['proto'] == 'tcp', (label, sink, row)
+            assert row['domain'] == expected_domain and row.get('domain_source') == expected_source, (label, sink, row)
+            local_ip, local_port = row['local'].rsplit(':', 1)
+            remote_ip, remote_port = row['remote'].rsplit(':', 1)
+            observed_endpoints.add((local_ip, int(local_port), remote_ip, int(remote_port)))
+            evidence = json.loads(row['ownership_json'])['domain_evidence']
+            assert evidence['dns_candidate_count'] == mappings, (label, sink, evidence)
+            if expected_source is not None:
+                assert evidence['scope'] == 'host-ip' and evidence['capture_kind'] == 'offline', evidence
+        assert observed_endpoints == expected_endpoints, (label, sink, observed_endpoints, ready)
+        sink_summaries = [row['summary'] for row in rows if 'summary' in row]
+        assert len(sink_summaries) == 1, (label, sink, sink_summaries)
+        summaries.append(sink_summaries[0])
+    assert summaries[0] == summaries[1], f'{label}: stdout/file summaries differ'
+    summary = summaries[0]
+    assert summary['connects'] == summary['active'] == summary['socket_active'] == 2, summary
+    assert summary['closes'] == summary['socket_closes'] == summary['listens'] == summary['binds'] == 0, summary
+    assert summary['observation_errors'] == summary['sqlite_dropped'] == 0, summary
+    assert not summary['log_failed'] and not summary['stdout_failed'], summary
+    assert summary['sqlite']['observed'] == summary['sqlite']['persisted'] == 2, summary
+    assert not summary['sqlite']['failed'], summary
+    assert summary['domain_mode'] == 'pcap', summary
+    health = summary['pcap']
+    assert health['offline'] and health['state'] == 'complete' and not health['unhealthy'], health
+    assert health['packets'] == 1 and health['mappings'] == health['delivered'] == health['drained'] == mappings, health
+    assert health['mapping_lost'] == 0, health
+    with sqlite3.connect(database) as connection:
+        counts = connection.execute('SELECT event,COUNT(*) FROM events GROUP BY event').fetchall()
+        assert counts == [('connect', 2)], (label, counts)
+        durable = connection.execute('SELECT pid,proto,local_ip,local_port,remote_ip,remote_port,domain,domain_source FROM events').fetchall()
+        assert {(row[2], row[3], row[4], row[5]) for row in durable} == expected_endpoints, (label, durable)
+        assert all(row[0] == holder.pid and row[1] == 'tcp' and row[6:] == (expected_domain, expected_source)
+                   for row in durable), (label, durable)
+    receipt = {'label': label, 'binary': executable, 'binary_sha256': binary_hashes[executable],
+               'capture': str(fixture), 'pcap_sha256': fixture_hash, 'expected_domain': expected_domain,
+               'expected_source': expected_source, 'summary': summary, 'durable': durable, 'returncode': result.returncode}
+    (root / f'{label}.receipt.json').write_text(json.dumps(receipt, indent=2))
+    print(f'PASS {label}: two real TCP observations, domain={expected_domain}, source={expected_source}, mappings={mappings}', flush=True)
+    return receipt
+
+with (root / 'holder.stderr').open('w') as errors:
+    holder = subprocess.Popen([sys.executable, '-u', '-c', holder_source, 'claude'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True)
+    try:
+        assert select.select([holder.stdout], [], [], 5)[0], 'high-port holder not ready'
+        line = holder.stdout.readline()
+        assert line, f'holder failed: {(root / "holder.stderr").read_text()}'
+        ready = json.loads(line)
+        assert ready['pid'] == holder.pid and all(endpoint[1] > 1024 for endpoint in [ready['local'], ready['remote']]), ready
+        (root / 'holder-ready.json').write_text(json.dumps(ready, indent=2))
+        receipts = []
+        for label in ['valid-edns', 'truncated-authority', 'truncated-additional', 'edns-badvers']:
+            hostname, message = response(label)
+            fixture, fixture_hash = capture(label, message)
+            valid = label == 'valid-edns'
+            receipts.append(observe('candidate-' + label, binary, fixture, fixture_hash,
+                                    hostname if valid else 'unknown', 'dns' if valid else None, int(valid)))
+            if baseline:
+                receipts.append(observe('baseline-' + label, baseline, fixture, fixture_hash, hostname, 'dns', 1))
+        (root / 'summary.json').write_text(json.dumps({'binary_hashes': binary_hashes, 'cases': receipts}, indent=2))
+        print('PASS DNS section validation across stdout/file/SQLite; malformed/error responses never fabricate a hostname', flush=True)
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.close()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait(timeout=5)
+PY
+
 e2e_section "Offline capture inputs survive conflicting file logs"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "offline input/log protection failed; inspect retained fixtures"
 import hashlib

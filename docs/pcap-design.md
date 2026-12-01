@@ -201,6 +201,22 @@ DNS Response:
    - Resolved IP address
 3. Preserve hostname candidates, answer TTLs and original packet capture time.
 
+Before publishing a mapping, the parser checks each declared record's owner,
+fixed header and RDLENGTH across the answer, authority and additional sections,
+and requires those sections to consume the complete DNS message. Authority and
+additional addresses do not enter the answer's CNAME chain. A valid-looking
+answer cannot bypass malformed or truncated section framing later in the message.
+
+EDNS permits one root-owned OPT record in the additional section. Its extended
+response-code bits are checked, so an error such as BADVERS cannot appear to be
+a successful answer merely because the ordinary header's four RCODE bits are
+zero. Each option must fit within its declared length. Unknown options, flags
+and the responder's advertised capability version remain opaque; they do not
+supply address evidence or cache TTLs. These checks follow
+[RFC 6891 sections 6.1.1–6.1.3](https://www.rfc-editor.org/rfc/rfc6891.html#section-6.1.1).
+They validate message framing and EDNS status, without authenticating DNS or
+interpreting the semantics of every unrelated resource-record type.
+
 ### Minimal Parsing Approach
 
 - Use a minimal DNS parser (not full RFC-compliant)
