@@ -328,9 +328,25 @@ reported separately and makes the run unsuccessful.
 
 A completed PTR lookup is also applied when a previously observed socket closes
 before the next poll. Its opening row, close row and any late domain alert retain
-the same observation ID and explicitly use `ptr` / `reverse-ip` provenance. This
-does not start a new lookup or assign a newly captured TLS hostname to an absent
-socket whose tuple may have been reused.
+the same observation ID and explicitly use `ptr` / `reverse-ip` provenance.
+Closing observations do not start another lookup.
+
+Delayed capture can correct a closing observation only within its recorded
+observation interval. TLS evidence must have an original capture timestamp at
+or after the first successful socket observation and at or before the last one;
+reconciliation never binds an absent inode or changes a replacement socket's
+cache entry. A newly observed inode reusing an active TCP tuple must wait for
+fresh evidence after reuse is observed, even if the old cache binding was absent
+or evicted. DNS evidence remains IP-scoped and is evaluated at the last socket
+observation. Forgotten DNS versions, expired-history cleanup and cache eviction
+make historical candidate sets incomplete rather than establishing a unique name.
+
+On shutdown, rano stops capture and drains accepted mappings, then collects
+already completed PTR results before finalizing SQLite. Eligible corrections and
+late domain alerts reach live output, file logs and the original durable rows.
+This final reconciliation preserves observation times and connection counts;
+it does not invent close events for sockets still held at exit. An unfinished
+lookup can still leave a one-poll run unresolved.
 
 Pcap capture supports Ethernet and Linux cooked SLL/SLL2 frames, including up to
 two VLAN tags. This enables `--pcap-interface any` for host-wide Linux capture and
