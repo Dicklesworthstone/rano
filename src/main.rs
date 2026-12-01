@@ -2018,6 +2018,16 @@ impl SqliteCounters {
         std::thread::sleep(delay);
     }
 
+    fn has_durability_failure(&self) -> bool {
+        // Only known failures invalidate a live heartbeat. `outcome()` also
+        // reconciles accepted-but-unwritten events as terminal loss, so it
+        // cannot establish health while the writer still has pending work.
+        self.failed.load(Ordering::Relaxed)
+            || self.queue_lost.load(Ordering::Relaxed) > 0
+            || self.write_lost.load(Ordering::Relaxed) > 0
+            || self.metadata_lost.load(Ordering::Relaxed) > 0
+    }
+
     fn failure(&self, message: String, log_writer: Option<&Arc<LogWriter>>) {
         let first = !self.failed.swap(true, Ordering::Relaxed);
         {
@@ -2103,7 +2113,7 @@ impl SqliteWriter {
             run_id: run_id.to_string(),
             ts: system_time_to_rfc3339(observed_at),
             active,
-            valid: valid && !self.counters.failed.load(Ordering::Relaxed),
+            valid: valid && !self.counters.has_durability_failure(),
             domain_mode: domain_mode.to_string(),
         };
         if let Err(error) = self.sender.try_send(SqliteMsg::Poll(poll)) {
@@ -7612,7 +7622,7 @@ fn publish_session_poll(
             params![
                 poll.ts,
                 poll.active as i64,
-                poll.valid && !counters.failed.load(Ordering::Relaxed),
+                poll.valid && !counters.has_durability_failure(),
                 poll.run_id,
                 poll.domain_mode
             ],
@@ -17992,6 +18002,193 @@ mod tests {
                 .get::<_, String>(0))
                 .unwrap(),
             "safe"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn event_queue_loss_keeps_live_status_degraded_after_writer_recovers() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(SqliteCounters::default());
+        let writer = SqliteWriter {
+            sender,
+            handle: None,
+            counters: Arc::clone(&counters),
+            drop_state: Mutex::new(DropState {
+                last_warn: SystemTime::now(),
+                dropped_since_warn: 0,
+            }),
+            log_writer: None,
+        };
+        let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+        event.run_id = ctx.run_id.clone();
+        writer.enqueue(event.clone());
+        event.key.local_port += 1;
+        writer.enqueue(event);
+
+        let SqliteMsg::Event(retained) = receiver.try_recv().unwrap() else {
+            panic!("expected the retained event");
+        };
+        flush_sqlite_batch(&mut conn, &[retained], &counters, None);
+        // Both heartbeats fit after the writer catches up. Neither may restore
+        // a healthy session after the earlier observation was permanently lost.
+        for _ in 0..2 {
+            writer.publish_poll(&ctx.run_id, 2, true, SystemTime::now(), "off");
+            let SqliteMsg::Poll(poll) = receiver.try_recv().unwrap() else {
+                panic!("expected the poll state");
+            };
+            assert!(!poll.valid);
+            publish_session_poll(&mut conn, &poll, &counters, None);
+            let status = get_status_data(&conn).unwrap();
+            assert_eq!(
+                (status.active, status.total, status.state),
+                (0, 1, Some("degraded"))
+            );
+        }
+        let outcome = counters.outcome();
+        assert!(outcome.failed);
+        assert_eq!(
+            (
+                outcome.observed,
+                outcome.persisted,
+                outcome.queue_lost,
+                outcome.write_lost,
+                outcome.metadata_lost
+            ),
+            (2, 1, 1, 0, 0)
+        );
+        finalize_session(&mut conn, &ctx.run_id, 2, 0, &outcome).unwrap();
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        let saved = session.sqlite.unwrap();
+        assert!(saved.failed);
+        assert_eq!(
+            (
+                saved.observed,
+                saved.persisted,
+                saved.queue_lost,
+                saved.write_lost,
+                saved.metadata_lost
+            ),
+            (2, 1, 1, 0, 0)
+        );
+        let status = get_status_data(&conn).unwrap();
+        assert_eq!(
+            (status.active, status.total, status.state),
+            (0, 1, Some("ended"))
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn queued_heartbeat_cannot_hide_later_event_queue_loss() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(SqliteCounters::default());
+        let writer = SqliteWriter {
+            sender,
+            handle: None,
+            counters: Arc::clone(&counters),
+            drop_state: Mutex::new(DropState {
+                last_warn: SystemTime::now(),
+                dropped_since_warn: 0,
+            }),
+            log_writer: None,
+        };
+        writer.publish_poll(&ctx.run_id, 0, true, SystemTime::now(), "off");
+        let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+        event.run_id = ctx.run_id.clone();
+        writer.enqueue(event);
+        let SqliteMsg::Poll(poll) = receiver.try_recv().unwrap() else {
+            panic!("expected the earlier poll state");
+        };
+        assert!(poll.valid, "the heartbeat predates the queue loss");
+        publish_session_poll(&mut conn, &poll, &counters, None);
+        let status = get_status_data(&conn).unwrap();
+        assert_eq!(
+            (status.active, status.total, status.state),
+            (0, 0, Some("degraded"))
+        );
+        let outcome = counters.outcome();
+        assert_eq!(
+            (
+                outcome.observed,
+                outcome.persisted,
+                outcome.queue_lost,
+                outcome.write_lost,
+                outcome.metadata_lost
+            ),
+            (1, 0, 1, 0, 0)
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn pending_events_and_recovered_observation_polls_keep_live_status_valid() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let counters = Arc::new(SqliteCounters::default());
+        let writer = SqliteWriter {
+            sender,
+            handle: None,
+            counters: Arc::clone(&counters),
+            drop_state: Mutex::new(DropState {
+                last_warn: SystemTime::now(),
+                dropped_since_warn: 0,
+            }),
+            log_writer: None,
+        };
+        let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+        event.run_id = ctx.run_id.clone();
+        writer.enqueue(event);
+        // The accepted event has not reached SQLite yet. That pending work is
+        // normal, and must not be confused with a known durability failure.
+        writer.publish_poll(&ctx.run_id, 1, true, SystemTime::now(), "off");
+        let SqliteMsg::Event(event) = receiver.try_recv().unwrap() else {
+            panic!("expected the pending event");
+        };
+        let SqliteMsg::Poll(poll) = receiver.try_recv().unwrap() else {
+            panic!("expected the poll state");
+        };
+        assert!(poll.valid);
+        flush_sqlite_batch(&mut conn, &[event], &counters, None);
+        publish_session_poll(&mut conn, &poll, &counters, None);
+        let status = get_status_data(&conn).unwrap();
+        assert_eq!(
+            (status.active, status.total, status.state),
+            (1, 1, Some("fresh"))
+        );
+        // Visibility failures invalidate only their own observations. With no
+        // lost durable rows, a later complete poll still restores fresh status.
+        for (valid, active, state) in [(false, 0, "degraded"), (true, 1, "fresh")] {
+            writer.publish_poll(&ctx.run_id, 1, valid, SystemTime::now(), "off");
+            let SqliteMsg::Poll(poll) = receiver.try_recv().unwrap() else {
+                panic!("expected the poll state");
+            };
+            publish_session_poll(&mut conn, &poll, &counters, None);
+            let status = get_status_data(&conn).unwrap();
+            assert_eq!(
+                (status.active, status.total, status.state),
+                (active, 1, Some(state))
+            );
+        }
+        let outcome = counters.outcome();
+        assert!(!outcome.failed);
+        assert_eq!(
+            (
+                outcome.observed,
+                outcome.persisted,
+                outcome.queue_lost,
+                outcome.write_lost,
+                outcome.metadata_lost
+            ),
+            (1, 1, 0, 0, 0)
         );
     }
 

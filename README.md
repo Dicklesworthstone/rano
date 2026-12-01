@@ -549,6 +549,13 @@ rano status --sqlite /path/to/rano.sqlite
 
 Activity comes from the monitor's published poll count, with its host and PID/kernel-start-time identity checked. Its observation timestamp must be no older than the greater of five seconds or three configured poll intervals; a blocked or stopped monitor cannot refresh it by publishing old observations later. Finalized sessions always return zero current activity without inventing close events. Legacy history lacks this proof and returns zero activity with `unverified`; its totals and name remain available. A newer empty session still takes precedence. Counts and metadata are read from one SQLite snapshot while the monitor keeps writing. Database/query errors are returned explicitly.
 
+A poll published after SQLite loses an event or metadata reports `degraded` and
+zero current activity, even if the queue has since drained. Later successful
+writes cannot restore missing history. Accepted events still waiting to be
+written do not by themselves indicate loss. A temporary process-visibility
+failure can recover to `fresh` after a complete valid poll when SQLite has lost
+no data; the final summary still records the earlier observation failure.
+
 **Shell integration examples**
 
 ```bash
