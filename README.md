@@ -1724,7 +1724,11 @@ rano --json --log-file /tmp/rano.jsonl
 
 ### Where are logs stored?
 
-`--log-file` writes a single file; `--log-dir` creates per-run files. SQLite logs default to `observer.sqlite`.
+`--log-file` appends to the selected file. `--log-dir` creates a separate file
+whose name includes the monitoring run ID stored with its events. Generated
+files use exclusive creation and retry occupied names, so concurrent starts do
+not merge sessions or overwrite earlier logs. SQLite logs default to
+`observer.sqlite`.
 
 ---
 

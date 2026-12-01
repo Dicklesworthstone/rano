@@ -1495,6 +1495,204 @@ finally:
 PY
 # END LOG_BACKPRESSURE_REGRESSION
 
+# BEGIN PER_RUN_LOG_REGRESSION
+e2e_section "Concurrent observers keep separate per-run logs"
+/usr/bin/python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_PER_RUN_LOG_BASELINE:-}" <<'PY' || e2e_fail "per-run log regression failed; inspect retained captures"
+import hashlib
+import json
+import os
+import select
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+root = Path(tempfile.mkdtemp(prefix='per-run-logs-', dir=sys.argv[2]))
+print(f'  retained per-run log fixtures={root}', flush=True)
+holder_code = '''import json,socket,sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());accepted,_=server.accept()
+print(json.dumps({'endpoints':[[*s.getsockname(),*s.getpeername()] for s in [client,accepted]]}),flush=True)
+sys.stdin.read(1)
+'''
+holder = subprocess.Popen(['/usr/bin/python3', '-u', '-c', holder_code, 'claude'],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+gate_code = '''import os,sys
+gate,ready=map(int,sys.argv[1:3]);os.write(ready,b'r');os.close(ready)
+assert os.read(gate,1)==b'g';os.close(gate);os.execv(sys.argv[3],sys.argv[3:])
+'''
+
+def command(binary, case, index, log_format, destination):
+    return [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
+        '--once', '--no-banner', '--no-dns', '--no-color', '--json',
+        '--stats-interval-ms', '0', '--sqlite', str(case / f'run-{index}.sqlite'),
+        '--log-format', log_format, '--alert-max-connections', '2',
+        '--alert-cooldown-ms', '600000', *destination]
+
+def validate_run(case, index, process):
+    assert process.returncode == 0, (case, index, process.returncode)
+    records = [json.loads(line) for line in (case / f'stdout-{index}.jsonl').read_bytes().splitlines()]
+    connects = [row for row in records if row.get('event') == 'connect']
+    summaries = [row['summary'] for row in records if 'summary' in row]
+    alerts = [row for row in records if row.get('type') == 'alert']
+    assert len(connects) == 2 and len(summaries) == len(alerts) == 1, 'lost socket, alert or terminal summary'
+    summary = summaries[0]
+    assert summary['connects'] == summary['active'] == summary['peak_active'] == 2, summary
+    assert summary['closes'] == summary['observation_errors'] == summary['sqlite_dropped'] == 0, summary
+    assert not summary['log_failed'] and not summary['stdout_failed'], summary
+    accounting = summary['sqlite']
+    assert accounting['observed'] == accounting['persisted'] == 3, accounting
+    assert not accounting['failed'] and all(accounting[key] == 0 for key in ('queue_lost', 'write_lost', 'metadata_lost'))
+    with sqlite3.connect(case / f'run-{index}.sqlite') as conn:
+        actual = conn.execute("SELECT pid,proto,local_ip,local_port,remote_ip,remote_port FROM events WHERE event='connect'").fetchall()
+        assert len(actual) == 2 and set(actual) == expected, 'SQLite endpoint identities changed'
+        run_id, end_ts, connects_count, closes_count = conn.execute('SELECT run_id,end_ts,connects,closes FROM sessions').fetchone()
+        assert end_ts and (connects_count, closes_count) == (2, 0), 'session did not finalize'
+        assert conn.execute('SELECT count(*) FROM events').fetchone()[0] == 3
+        assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone() == (3, 3, 0, 0, 0, 0)
+        assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    assert {row['run_id'] for row in connects} == {run_id}, 'stdout and SQLite disagree on run identity'
+    return run_id, summary, alerts[0]
+
+try:
+    assert select.select([holder.stdout], [], [], 5)[0], 'socket holder did not become ready'
+    manifest = json.loads(holder.stdout.readline())
+    expected = {(holder.pid, 'tcp', *endpoint) for endpoint in manifest['endpoints']}
+    assert len(expected) == 2, 'fixture did not establish two held TCP endpoints'
+    (root / 'holder.json').write_text(json.dumps({'pid': holder.pid, **manifest}, indent=2))
+    variants = []
+    if sys.argv[3]: variants.append(('baseline', str(Path(sys.argv[3]).resolve()), True))
+    if sys.argv[1]: variants.append(('candidate', str(Path(sys.argv[1]).resolve()), False))
+    assert variants, 'no binary selected'
+    for variant, binary, baseline in variants:
+        digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+        for log_format in ('json', 'pretty'):
+            assert holder.poll() is None, 'socket holder exited early'
+            case = root / f'{variant}-{log_format}'; case.mkdir()
+            log_dir = case / 'logs'
+            processes, streams = [], []
+            gate_read, gate_write = os.pipe()
+            ready_read, ready_write = os.pipe()
+            result = {'variant': variant, 'binary': binary, 'binary_sha256': digest,
+                      'format': log_format, 'observers': 8}
+            try:
+                for index in range(8):
+                    output = (case / f'stdout-{index}.jsonl').open('wb')
+                    errors = (case / f'stderr-{index}.txt').open('wb')
+                    streams.extend([output, errors])
+                    args = command(binary, case, index, log_format, ['--log-dir', str(log_dir)])
+                    processes.append(subprocess.Popen(['/usr/bin/python3', '-c', gate_code,
+                        str(gate_read), str(ready_write), *args], pass_fds=(gate_read, ready_write),
+                        stdout=output, stderr=errors))
+                ready = bytearray()
+                deadline = time.monotonic() + 5
+                while len(ready) < len(processes):
+                    assert time.monotonic() < deadline, 'observers did not reach the common start gate'
+                    if select.select([ready_read], [], [], 0.05)[0]:
+                        ready.extend(os.read(ready_read, len(processes) - len(ready)))
+                # Release already-started executors near a whole-second boundary
+                # so the baseline's timestamp-only filename collision is real.
+                time.sleep(1.05 - time.time() % 1)
+                os.write(gate_write, b'g' * len(processes))
+                deadline = time.monotonic() + 15
+                for process in processes:
+                    process.wait(timeout=max(0.01, deadline - time.monotonic()))
+                for stream in streams: stream.close()
+                runs = dict((run_id, (summary, alert)) for run_id, summary, alert in
+                    (validate_run(case, index, process) for index, process in enumerate(processes)))
+                assert len(runs) == len(processes), 'observers reused a session identity'
+                files = sorted(log_dir.iterdir())
+                summary_counts, event_counts, alert_counts, logged_runs = [], [], [], set()
+                malformed_jsonl = []
+                for path in files:
+                    text = path.read_text()
+                    assert text.endswith('\n'), 'log ends with a partial record'
+                    if log_format == 'json':
+                        if baseline:
+                            # A shared append file can interleave a record and
+                            # another writer's newline. Count fixture-specific
+                            # markers only for the negative control, retaining
+                            # every malformed line; candidate JSONL stays strict.
+                            for number, line in enumerate(text.splitlines(), 1):
+                                try: json.loads(line)
+                                except json.JSONDecodeError as error:
+                                    malformed_jsonl.append({'file': path.name, 'line': number, 'error': str(error)})
+                            summary_counts.append(text.count('"summary":{'))
+                            event_counts.append(text.count('"event":"connect"'))
+                            alert_counts.append(text.count('"type":"alert"'))
+                            continue
+                        rows = [json.loads(line) for line in text.splitlines()]
+                        events = [row for row in rows if row.get('event') == 'connect']
+                        summaries = [row['summary'] for row in rows if 'summary' in row]
+                        alerts = [row for row in rows if row.get('type') == 'alert']
+                        ids = {row['run_id'] for row in events}
+                        logged_runs.update(ids)
+                        if not baseline:
+                            assert len(ids) == 1, 'per-run log contains another observer'
+                            run_id = next(iter(ids))
+                            assert path.name.startswith(f'rano-{run_id}-disabled'), 'log cannot be matched to its stored session'
+                            assert summaries == [runs[run_id][0]] and alerts == [runs[run_id][1]], 'log receipts differ from their observer'
+                        summary_counts.append(len(summaries)); event_counts.append(len(events)); alert_counts.append(len(alerts))
+                    else:
+                        summary_counts.append(text.count('summary connects=') if baseline else sum(line.startswith('summary ') for line in text.splitlines()))
+                        event_counts.append(text.count(' | + connect | ') if baseline else sum(' | + connect | ' in line for line in text.splitlines()))
+                        alert_counts.append(text.count('[ALERT] ') if baseline else sum(line.startswith('[ALERT] ') for line in text.splitlines()))
+                        if not baseline:
+                            ids = {run_id for run_id in runs if path.name.startswith(f'rano-{run_id}-disabled')}
+                            assert len(ids) == 1, 'pretty log cannot be matched to exactly one session'
+                            logged_runs.update(ids)
+                assert sum(summary_counts) == 8 and sum(event_counts) == 16 and sum(alert_counts) == 8, 'file logging lost real observations'
+                if baseline:
+                    assert len(files) < 8 and max(summary_counts) > 1, 'baseline did not reproduce merged per-run logs'
+                else:
+                    assert len(files) == 8 and summary_counts == [1] * 8 and event_counts == [2] * 8 and alert_counts == [1] * 8, 'generated files do not preserve one complete run each'
+                    assert logged_runs == set(runs), 'a session has no matching per-run log'
+                result.update(files=[path.name for path in files], run_ids=sorted(runs),
+                              summary_counts=summary_counts, event_counts=event_counts,
+                              alert_counts=alert_counts, malformed_jsonl=malformed_jsonl, passed=True)
+                print(f'  PASS {variant}-{log_format}: observers=8 files={len(files)} summaries={summary_counts}', flush=True)
+            except BaseException as error:
+                result['failure'] = str(error)
+                raise
+            finally:
+                (case / 'result.json').write_text(json.dumps(result, indent=2))
+                for process in processes:
+                    if process.poll() is None: process.kill(); process.wait(timeout=5)
+                for stream in streams: stream.close()
+                for fd in (gate_read, gate_write, ready_read, ready_write): os.close(fd)
+
+            # Explicit files intentionally append, including when --log-dir is
+            # also present. Preserve the old content and both completed runs.
+            case = root / f'{variant}-{log_format}-append'; case.mkdir()
+            logfile, ignored_dir = case / 'explicit.log', case / 'unused-directory'
+            sentinel = '{"type":"retained"}\n' if log_format == 'json' else 'retained earlier run\n'
+            logfile.write_text(sentinel)
+            for index in range(2):
+                with (case / f'stdout-{index}.jsonl').open('wb') as output, (case / f'stderr-{index}.txt').open('wb') as errors:
+                    process = subprocess.run(command(binary, case, index, log_format,
+                        ['--log-file', str(logfile), '--log-dir', str(ignored_dir)]),
+                        stdout=output, stderr=errors, timeout=15)
+                validate_run(case, index, process)
+            text = logfile.read_text()
+            assert text.startswith(sentinel) and not ignored_dir.exists(), 'explicit append destination changed'
+            if log_format == 'json':
+                rows = [json.loads(line) for line in text.splitlines()]
+                assert sum('summary' in row for row in rows) == 2 and sum(row.get('event') == 'connect' for row in rows) == 4
+            else:
+                assert sum(line.startswith('summary ') for line in text.splitlines()) == 2
+                assert sum(' | + connect | ' in line for line in text.splitlines()) == 4
+            print(f'  PASS {variant}-{log_format}-append: retained prefix, 2 runs, 4 socket observations', flush=True)
+finally:
+    if holder.poll() is None:
+        holder.stdin.write(b'q'); holder.stdin.flush()
+        try: holder.wait(timeout=5)
+        except subprocess.TimeoutExpired: holder.kill(); holder.wait(timeout=5)
+    holder.stdin.close(); holder.stdout.close(); holder.stderr.close()
+PY
+# END PER_RUN_LOG_REGRESSION
+
 # =============================================================================
 # Summary
 # =============================================================================

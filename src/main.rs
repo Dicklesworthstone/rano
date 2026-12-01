@@ -3100,27 +3100,27 @@ fn main() {
     let mut retry_tracker = RetryTracker::new(args.retry_threshold, args.retry_window_ms);
 
     let resolved_log_format = log_format_for_output(args.json, args.log_format);
-    let log_writer = match open_log_writer(&args, &domain_label, resolved_log_format) {
-        Ok(writer) => writer,
-        Err(err) => {
-            monitor_eprintln!("error: {}", display_text(&err));
-            if args.json {
-                monitor_println!(
-                    "{{\"type\":\"error\",\"message\":\"{}\"}}",
-                    escape_json(&err)
-                );
+    let run_ctx = RunContext::new(&args, domain_label, None);
+    let log_writer =
+        match open_log_writer(&args, &domain_label, resolved_log_format, &run_ctx.run_id) {
+            Ok(writer) => writer,
+            Err(err) => {
+                monitor_eprintln!("error: {}", display_text(&err));
+                if args.json {
+                    monitor_println!(
+                        "{{\"type\":\"error\",\"message\":\"{}\"}}",
+                        escape_json(&err)
+                    );
+                }
+                std::process::exit(1);
             }
-            std::process::exit(1);
-        }
-    };
+        };
     for warning in &args.warnings {
         monitor_eprintln!("{}", display_text(warning));
         if let Some(writer) = &log_writer {
             writer.warning(warning);
         }
     }
-
-    let run_ctx = RunContext::new(&args, domain_label, None);
 
     stats.sqlite_enabled = !args.no_sqlite;
     let sqlite_writer = if args.no_sqlite {
@@ -7431,23 +7431,15 @@ fn open_log_writer(
     args: &MonitorArgs,
     domain_label: &str,
     resolved_format: LogFormat,
+    run_id: &str,
 ) -> Result<Option<Arc<LogWriter>>, String> {
-    let path = if let Some(file) = &args.log_file {
-        Some(file.clone())
-    } else if let Some(dir) = &args.log_dir {
-        let ts = now_rfc3339().replace(':', "");
-        let ext = match resolved_format {
-            LogFormat::Json => "jsonl",
-            _ => "log",
-        };
-        let filename = format!("rano-{}-{}.{}", ts, domain_label, ext);
-        Some(dir.join(filename))
-    } else {
-        None
-    };
-
-    let Some(path) = path else {
+    if args.log_file.is_none() && args.log_dir.is_none() {
         return Ok(None);
+    }
+    let generated = args.log_file.is_none();
+    let ext = match resolved_format {
+        LogFormat::Json => "jsonl",
+        _ => "log",
     };
 
     // Protect the requested input even if capture later falls back to PTR.
@@ -7462,26 +7454,66 @@ fn open_log_writer(
         None
     };
 
-    // Reject conflicting sinks before creating either file or appending any
-    // startup diagnostics. Protect offline input as well as SQLite's files.
-    validate_monitor_log_destination(args, &path, None, capture_input.as_deref())?;
-    if args.log_file.is_none() {
-        if let Some(dir) = &args.log_dir {
-            fs::create_dir_all(dir)
-                .map_err(|err| format!("cannot create log directory {}: {}", dir.display(), err))?;
-        }
-    }
-    let file = open_output_file(OpenOptions::new().create(true).append(true), &path)
-        .map_err(|err| format!("cannot open requested log {}: {}", path.display(), err))?;
-    // Check the descriptor too: a hard link or a changed symlink must not
-    // bypass the pre-open path check. No bytes have been appended yet.
-    validate_monitor_log_destination(args, &path, Some(&file), capture_input.as_deref())?;
+    // A directory promises one file per run. PID/time identities make ordinary
+    // names distinct; exclusive creation is still required for clock rollback,
+    // restored archives, existing symlinks and concurrent opens of the same ID.
+    // Explicit --log-file remains an append destination selected by the user.
+    for collision in 0..1000 {
+        let path = if let Some(file) = &args.log_file {
+            file.clone()
+        } else {
+            let suffix = if collision == 0 {
+                String::new()
+            } else {
+                format!("-{collision}")
+            };
+            args.log_dir
+                .as_ref()
+                .expect("a log file or directory was selected")
+                .join(format!("rano-{run_id}-{domain_label}{suffix}.{ext}"))
+        };
 
-    Ok(Some(Arc::new(LogWriter {
-        file: Mutex::new(file),
-        format: resolved_format,
-        failed: AtomicBool::new(false),
-    })))
+        // Reject conflicting sinks before creating either file or appending any
+        // startup diagnostics. Protect offline input as well as SQLite's files.
+        validate_monitor_log_destination(args, &path, None, capture_input.as_deref())?;
+        if generated {
+            if let Some(dir) = &args.log_dir {
+                fs::create_dir_all(dir).map_err(|err| {
+                    format!("cannot create log directory {}: {}", dir.display(), err)
+                })?;
+            }
+        }
+        let mut options = OpenOptions::new();
+        if generated {
+            options.write(true).create_new(true);
+        } else {
+            options.create(true).append(true);
+        }
+        let file = match open_output_file(&mut options, &path) {
+            Ok(file) => file,
+            Err(error) if generated && error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot open requested log {}: {}",
+                    path.display(),
+                    error
+                ));
+            }
+        };
+        // Check the descriptor too: a hard link or a changed symlink must not
+        // bypass the pre-open path check. No bytes have been appended yet.
+        validate_monitor_log_destination(args, &path, Some(&file), capture_input.as_deref())?;
+
+        return Ok(Some(Arc::new(LogWriter {
+            file: Mutex::new(file),
+            format: resolved_format,
+            failed: AtomicBool::new(false),
+        })));
+    }
+    Err(
+        "cannot create a separate log file after 1000 name collisions; choose another --log-dir"
+            .to_string(),
+    )
 }
 
 /// Resolve planned sink names without creating them, including missing parent
@@ -20308,7 +20340,7 @@ mod tests {
             log_file: Some(PathBuf::from("/dev/null/unavailable.log")),
             ..MonitorArgs::default()
         };
-        assert!(open_log_writer(&args, "ptr", LogFormat::Json).is_err());
+        assert!(open_log_writer(&args, "ptr", LogFormat::Json, "test-run").is_err());
         #[cfg(target_os = "linux")]
         let failing = OpenOptions::new().write(true).open("/dev/full").unwrap();
         // /dev/full is Linux-only; a pipe without a reader fails every write too.
@@ -20365,7 +20397,7 @@ mod tests {
             log_file: Some(fifo),
             ..MonitorArgs::default()
         };
-        let result = open_log_writer(&args, "disabled", LogFormat::Json);
+        let result = open_log_writer(&args, "disabled", LogFormat::Json, "test-run");
         let _ = finished_tx.send(());
         assert!(
             !rescue.join().unwrap(),
@@ -20437,7 +20469,7 @@ mod tests {
             log_file: Some(fifo.clone()),
             ..MonitorArgs::default()
         };
-        let writer = open_log_writer(&args, "disabled", LogFormat::Json)
+        let writer = open_log_writer(&args, "disabled", LogFormat::Json, "test-run")
             .unwrap()
             .unwrap();
         drop(reader);
@@ -20469,7 +20501,7 @@ mod tests {
             log_file: Some(path.clone()),
             ..MonitorArgs::default()
         };
-        let writer = open_log_writer(&args, "disabled", LogFormat::Json)
+        let writer = open_log_writer(&args, "disabled", LogFormat::Json, "test-run")
             .unwrap()
             .unwrap();
         writer.write_line("{\"event\":\"connect\"}");
@@ -20482,6 +20514,79 @@ mod tests {
             fs::read_to_string(path).unwrap(),
             "{\"existing\":true}\n{\"event\":\"connect\"}\n{\"summary\":true}\n"
         );
+    }
+
+    #[test]
+    fn generated_logs_preserve_occupied_names_and_separate_concurrent_runs() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        for (format, extension) in [(LogFormat::Json, "jsonl"), (LogFormat::Pretty, "log")] {
+            let logs = directory.join(extension);
+            fs::create_dir(&logs).unwrap();
+            let occupied = logs.join(format!("rano-same-run-disabled.{extension}"));
+            fs::write(&occupied, b"retained earlier run\n").unwrap();
+            let occupied_directory = logs.join(format!("rano-same-run-disabled-1.{extension}"));
+            fs::create_dir(&occupied_directory).unwrap();
+            #[cfg(unix)]
+            let occupied_symlink = {
+                let path = logs.join(format!("rano-same-run-disabled-2.{extension}"));
+                std::os::unix::fs::symlink(&occupied, &path).unwrap();
+                path
+            };
+
+            let args = MonitorArgs {
+                no_sqlite: true,
+                log_dir: Some(logs.clone()),
+                ..MonitorArgs::default()
+            };
+            let ready = Arc::new(std::sync::Barrier::new(8));
+            let writers: Vec<_> = (0..8)
+                .map(|index| {
+                    let args = args.clone();
+                    let ready = Arc::clone(&ready);
+                    std::thread::spawn(move || {
+                        ready.wait();
+                        let writer = open_log_writer(&args, "disabled", format, "same-run")
+                            .unwrap()
+                            .unwrap();
+                        writer.write_line(&format!("{{\"writer\":{index}}}"));
+                        writer.flush();
+                        assert!(!writer.failed.load(Ordering::Relaxed));
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+
+            assert_eq!(fs::read(&occupied).unwrap(), b"retained earlier run\n");
+            assert!(occupied_directory.is_dir());
+            #[cfg(unix)]
+            assert!(
+                fs::symlink_metadata(occupied_symlink)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let contents: Vec<_> = fs::read_dir(&logs)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| entry.path() != occupied && entry.file_type().unwrap().is_file())
+                .map(|entry| fs::read_to_string(entry.path()).unwrap())
+                .collect();
+            assert_eq!(
+                contents.len(),
+                8,
+                "a generated file must belong to just one writer"
+            );
+            let actual: HashSet<_> = contents.into_iter().collect();
+            let expected: HashSet<_> = (0..8)
+                .map(|index| format!("{{\"writer\":{index}}}\n"))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "collision handling lost or merged records"
+            );
+        }
     }
 
     #[test]
@@ -20500,7 +20605,7 @@ mod tests {
             log_file: Some(path.clone()),
             ..MonitorArgs::default()
         };
-        let error = open_log_writer(&args, "disabled", LogFormat::Json)
+        let error = open_log_writer(&args, "disabled", LogFormat::Json, "test-run")
             .err()
             .expect("a FIFO without a reader must fail before monitoring starts");
         assert!(error.contains("cannot open requested log"), "{error}");
@@ -20512,7 +20617,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let reader_flags = monitor_test_fd_flags(&reader);
-        let writer = open_log_writer(&args, "disabled", LogFormat::Json)
+        let writer = open_log_writer(&args, "disabled", LogFormat::Json, "test-run")
             .unwrap()
             .expect("a live FIFO reader must remain a supported log destination");
         assert_ne!(
@@ -20584,7 +20689,7 @@ mod tests {
                     log_file: Some(output.clone()),
                     ..MonitorArgs::default()
                 };
-                let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                let error = open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                     .err()
                     .unwrap_or_else(|| panic!("accepted protected log {}", output.display()));
                 assert!(error.contains("SQLite"), "{error}");
@@ -20755,7 +20860,7 @@ mod tests {
                     log_file: Some(output.clone()),
                     ..MonitorArgs::default()
                 };
-                let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                let error = open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                     .err()
                     .unwrap();
                 assert!(error.contains("SQLite"), "{error}");
@@ -20773,7 +20878,7 @@ mod tests {
                     log_dir: Some(log_dir),
                     ..MonitorArgs::default()
                 };
-                let error = open_log_writer(&args, "ptr", LogFormat::Json)
+                let error = open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                     .err()
                     .unwrap();
                 assert!(error.contains("SQLite"), "{error}");
@@ -20793,7 +20898,7 @@ mod tests {
             log_file: Some(external),
             ..MonitorArgs::default()
         };
-        assert!(open_log_writer(&args, "ptr", LogFormat::Json).is_err());
+        assert!(open_log_writer(&args, "ptr", LogFormat::Json, "test-run").is_err());
         assert!(!missing_parent.exists());
     }
 
@@ -20808,7 +20913,7 @@ mod tests {
             log_file: Some(log.clone()),
             ..MonitorArgs::default()
         };
-        let writer = open_log_writer(&args, "ptr", LogFormat::Json)
+        let writer = open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
             .unwrap()
             .unwrap();
         writer.warning("separate log");
@@ -20828,7 +20933,7 @@ mod tests {
                 ..MonitorArgs::default()
             };
             let before = fs::read(&log).unwrap();
-            let error = open_log_writer(&args, "ptr", LogFormat::Json)
+            let error = open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                 .err()
                 .unwrap();
             assert!(error.contains("filesystem path for --sqlite"), "{error}");
@@ -20840,7 +20945,7 @@ mod tests {
             ..MonitorArgs::default()
         };
         assert!(
-            open_log_writer(&args, "ptr", LogFormat::Json)
+            open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                 .unwrap()
                 .is_some()
         );
@@ -20851,7 +20956,7 @@ mod tests {
             ..MonitorArgs::default()
         };
         assert!(
-            open_log_writer(&args, "ptr", LogFormat::Json)
+            open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                 .unwrap()
                 .is_some()
         );
@@ -20861,7 +20966,7 @@ mod tests {
             ..MonitorArgs::default()
         };
         assert!(
-            open_log_writer(&args, "ptr", LogFormat::Json)
+            open_log_writer(&args, "ptr", LogFormat::Json, "test-run")
                 .unwrap()
                 .is_some()
         );
