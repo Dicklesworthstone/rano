@@ -1245,6 +1245,256 @@ finally:
 PY
 # END FILE_LOG_BACKPRESSURE_REGRESSION
 
+# BEGIN LOG_BACKPRESSURE_REGRESSION
+e2e_section "Named log pipes cannot strand startup or durable signal shutdown"
+/usr/bin/python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_LOG_BACKPRESSURE_BASELINE:-}" <<'PY' || e2e_fail "log backpressure regression failed; inspect retained captures"
+import array
+import fcntl
+import hashlib
+import json
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+assert sys.platform == 'linux', 'log backpressure qualification requires Linux FIFO and pipe sizing'
+root = Path(tempfile.mkdtemp(prefix='log-backpressure-', dir=sys.argv[2]))
+print(f'  retained log backpressure fixtures={root}', flush=True)
+holder_code = '''import json,socket,sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());accepted,_=server.accept()
+print(json.dumps({'endpoints':[[*s.getsockname(),*s.getpeername()] for s in [client,accepted]]}),flush=True)
+sys.stdin.read(1)
+'''
+holder = subprocess.Popen(['/usr/bin/python3', '-u', '-c', holder_code, 'claude', 'x' * 32768],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+
+def queued(fd):
+    available = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, available, True)
+    return available[0]
+
+def database_state(path):
+    with sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=1) as conn:
+        conn.execute('BEGIN')
+        return {'rows': conn.execute('SELECT count(*) FROM events').fetchone()[0],
+                'sessions': conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchall()}
+
+try:
+    assert select.select([holder.stdout], [], [], 5)[0], 'socket holder did not become ready'
+    manifest = json.loads(holder.stdout.readline())
+    expected = {(holder.pid, 'tcp', *endpoint) for endpoint in manifest['endpoints']}
+    assert len(expected) == 2, 'fixture did not establish two distinct TCP endpoints'
+    (root / 'holder.json').write_text(json.dumps({'pid': holder.pid, 'benign_argument_bytes': 32768, **manifest}, indent=2))
+    variants = []
+    if sys.argv[3]: variants.append(('baseline', str(Path(sys.argv[3]).resolve()), True))
+    variants.append(('candidate', str(Path(sys.argv[1]).resolve()), False))
+    for variant, binary, baseline in variants:
+        assert Path(binary).is_file() and os.access(binary, os.X_OK), f'{variant}: binary unavailable'
+        for name in ('no-reader', 'stalled-reader', 'active-reader', 'regular-file'):
+            assert holder.poll() is None, 'socket fixture exited early'
+            case = root / f'{variant}-{name}'; case.mkdir()
+            database, logfile = case / 'events.sqlite', case / 'events.jsonl'
+            reader, monitor, capacity = None, None, None
+            captured = bytearray()
+            result = {'variant': variant, 'case': name, 'binary': binary,
+                      'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest()}
+            output = (case / 'stdout.jsonl').open('wb', buffering=0)
+            errors = (case / 'stderr.txt').open('wb', buffering=0)
+
+            def save_result():
+                (case / 'result.json').write_text(json.dumps(result, indent=2))
+
+            def drain_until_exit():
+                deadline = time.monotonic() + 15
+                while monitor.poll() is None or queued(reader):
+                    assert time.monotonic() < deadline, f'{variant}-{name}: did not finish with a consuming reader'
+                    if select.select([reader], [], [], 0.02)[0]:
+                        try: captured.extend(os.read(reader, 65536))
+                        except BlockingIOError: pass
+                monitor.wait(timeout=5)
+
+            try:
+                if name == 'regular-file':
+                    logfile.write_bytes(b'{"type":"existing"}\n')
+                else:
+                    os.mkfifo(logfile, 0o600)
+                    if name != 'no-reader':
+                        reader = os.open(logfile, os.O_RDONLY | os.O_NONBLOCK)
+                        capacity = fcntl.fcntl(reader, fcntl.F_SETPIPE_SZ, 4096)
+                        assert capacity == 4096, 'fixture did not create a bounded 4096-byte pipe'
+                command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
+                    '--no-banner', '--no-dns', '--interval-ms', '20', '--stats-interval-ms', '0',
+                    '--sqlite', str(database), '--log-file', str(logfile), '--log-format', 'json', '--json',
+                    '--db-batch-size', '200', '--db-flush-ms', '60000', '--db-queue-max', '1000',
+                    '--alert-max-connections', '2', '--alert-cooldown-ms', '600000']
+                if name != 'stalled-reader': command.append('--once')
+                result['command'] = command
+                save_result()
+                monitor = subprocess.Popen(command, stdout=output, stderr=errors)
+                if name == 'no-reader':
+                    if baseline:
+                        try: monitor.wait(timeout=1)
+                        except subprocess.TimeoutExpired: pass
+                        else: raise AssertionError('baseline did not reproduce the readerless FIFO startup hang')
+                        assert not database.exists(), 'baseline unexpectedly reached SQLite startup'
+                        result['blocked_until_reader_attached'] = True
+                        reader = os.open(logfile, os.O_RDONLY | os.O_NONBLOCK)
+                        drain_until_exit()
+                    else:
+                        monitor.wait(timeout=5)
+                        assert monitor.returncode == 1, 'readerless FIFO did not produce an explicit failure'
+                        assert not database.exists(), 'readerless log failure created a misleading database session'
+                        error_records = [json.loads(line) for line in (case / 'stdout.jsonl').read_bytes().splitlines()]
+                        assert len(error_records) == 1 and error_records[0]['type'] == 'error'
+                        assert 'start a reader' in error_records[0]['message'], error_records
+                        assert b'cannot open requested log' in (case / 'stderr.txt').read_bytes()
+                        result.update(exit_code=monitor.returncode, passed=True)
+                        save_result()
+                        print('  PASS candidate-no-reader: immediate actionable failure, no phantom SQLite session', flush=True)
+                        continue
+                elif name == 'stalled-reader':
+                    deadline = time.monotonic() + 10
+                    previous_ready = None
+                    while True:
+                        assert monitor.poll() is None, 'observer exited before a stalled log write'
+                        wait_channel = Path(f'/proc/{monitor.pid}/wchan').read_text().strip()
+                        completed = [line for line in (case / 'stdout.jsonl').read_bytes().splitlines(keepends=True)
+                                     if line.endswith(b'\n')]
+                        connects = [line for line in completed if json.loads(line).get('event') == 'connect']
+                        amount = queued(reader)
+                        # A one-page Linux pipe can block a large write before
+                        # its byte capacity is full: the startup warning already
+                        # occupies its sole buffer. Require the actual main
+                        # thread's blocked write/poll and a complete stdout
+                        # observation to remain stable across samples and the
+                        # SQLite inspection, without consuming any log bytes.
+                        ready = None
+                        if 0 < amount <= capacity and len(connects) == 1 and \
+                                ('pipe_write' in wait_channel or 'poll' in wait_channel):
+                            ready = (amount, connects[0])
+                        if ready is not None and ready == previous_ready:
+                            before_signal = database_state(database)
+                            wait_channel = Path(f'/proc/{monitor.pid}/wchan').read_text().strip()
+                            if queued(reader) == amount and \
+                                    ('pipe_write' in wait_channel or 'poll' in wait_channel):
+                                assert before_signal['rows'] == 0, 'fixture did not block inside its first event'
+                                assert before_signal['sessions'][0][0] is None
+                                first_connect_line = connects[0]
+                                result.update(pipe_capacity=capacity, queued_before_signal=amount,
+                                              main_wait_channel=wait_channel, before_signal=before_signal,
+                                              stdout_connect_bytes_before_signal=len(first_connect_line))
+                                break
+                            # A write may have progressed after its wait channel
+                            # was sampled. Wait for a new stable pair within the
+                            # original deadline rather than signal mid-progress.
+                            previous_ready = None
+                        else:
+                            previous_ready = ready
+                        assert time.monotonic() < deadline, 'actual socket observation did not reach a blocked log write'
+                        time.sleep(0.01)
+                    monitor.send_signal(signal.SIGTERM)
+                    started = time.monotonic()
+                    try:
+                        monitor.wait(timeout=6.25)
+                        still_running = False
+                    except subprocess.TimeoutExpired:
+                        still_running = True
+                    result.update(signal_wait_seconds=time.monotonic() - started, still_running=still_running,
+                                  after_signal=database_state(database))
+                    save_result()
+                    if baseline:
+                        assert still_running and result['after_signal']['rows'] == 0, 'baseline did not remain blocked'
+                        assert result['after_signal']['sessions'][0][0] is None, 'baseline unexpectedly finalized'
+                    else:
+                        assert not still_running, 'SIGTERM failed to cancel log backpressure'
+                        assert monitor.returncode == 1, 'abandoned log did not produce a failing exit'
+                        assert result['after_signal']['sessions'][0][0], 'log cancellation stranded SQLite finalization'
+                    # Baseline needs this rescue; candidate already exited with
+                    # the reader still open and without consuming a single byte.
+                    drain_until_exit()
+                elif name == 'active-reader':
+                    drain_until_exit()
+                else:
+                    monitor.wait(timeout=10)
+
+                output.close(); errors.close()
+                if reader is None: captured.extend(logfile.read_bytes())
+                (case / 'file-capture.bin').write_bytes(captured)
+                stdout = [json.loads(line) for line in (case / 'stdout.jsonl').read_bytes().splitlines()]
+                summaries = [row['summary'] for row in stdout if 'summary' in row]
+                assert len(summaries) == 1, 'missing terminal accounting summary'
+                summary = summaries[0]
+                result.update(exit_code=monitor.returncode, summary=summary)
+                cancelled = name == 'stalled-reader' and not baseline
+                assert monitor.returncode == (1 if cancelled else 0), result
+                assert summary['log_failed'] == cancelled and not summary['stdout_failed'], summary
+                assert summary['connects'] == summary['active'] == summary['peak_active'] == 2, summary
+                assert summary['closes'] == summary['observation_errors'] == 0, summary
+                accounting = summary['sqlite']
+                assert accounting['observed'] == accounting['persisted'] == 3, accounting
+                assert not accounting['failed'] and all(accounting[key] == 0 for key in ('queue_lost','write_lost','metadata_lost'))
+                assert summary['sqlite_dropped'] == 0 and summary['alerts'] == 1
+                alerts = [row for row in stdout if row.get('type') == 'alert']
+                assert len(alerts) == 1 and alerts[0]['kind'] == 'max_connections'
+                with sqlite3.connect(database) as conn:
+                    actual = conn.execute("SELECT pid,proto,local_ip,local_port,remote_ip,remote_port FROM events WHERE event='connect'").fetchall()
+                    assert len(actual) == 2 and set(actual) == expected, 'SQLite lost or changed an observed socket'
+                    receipt = conn.execute("SELECT alert_json FROM events WHERE event='alert'").fetchone()
+                    assert receipt and json.loads(receipt[0]) == alerts[0], 'SQLite lost the threshold alert after file failure'
+                    assert conn.execute('SELECT count(*) FROM events').fetchone()[0] == 3
+                    session = conn.execute('SELECT end_ts,connects,closes FROM sessions').fetchone()
+                    assert session[0] and session[1:] == (2,0), 'final session accounting is incomplete'
+                    assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone() == (3,3,0,0,0,0)
+                    assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+                if name == 'stalled-reader':
+                    # Validate the pre-signal prefix only after exit/rescue;
+                    # readiness must never drain the deliberately stalled FIFO.
+                    before_signal = captured[:result['queued_before_signal']]
+                    partial_event = before_signal.rsplit(b'\n', 1)[-1]
+                    assert partial_event and first_connect_line.startswith(partial_event), \
+                        'queued bytes did not contain a partial copy of the observed socket event'
+                if cancelled:
+                    assert 0 < len(captured) == result['queued_before_signal'] <= capacity and not captured.endswith(b'\n'), \
+                        'cancelled log changed its queued bytes or did not abandon a partial record'
+                    assert b'file log write failed: output blocked during shutdown' in (case / 'stderr.txt').read_bytes()
+                else:
+                    assert captured.endswith(b'\n'), 'healthy log ended with a partial record'
+                    records = [json.loads(line) for line in captured.splitlines()]
+                    assert sum(row.get('event') == 'connect' for row in records) == 2
+                    assert [row['summary'] for row in records if 'summary' in row] == [summary]
+                    assert [row for row in records if row.get('type') == 'alert'] == alerts
+                    if name == 'regular-file': assert records[0] == {'type':'existing'}, 'append logging overwrote earlier records'
+                result['passed'] = True
+                save_result()
+                print(f'  PASS {variant}-{name}: durable 2 sockets + alert, finalized=yes, log_failed={cancelled}', flush=True)
+            except BaseException as error:
+                result['failure'] = str(error)
+                save_result()
+                raise
+            finally:
+                if monitor is not None and monitor.poll() is None:
+                    monitor.kill(); monitor.wait(timeout=5)
+                if reader is not None:
+                    while queued(reader): captured.extend(os.read(reader, 65536))
+                    os.close(reader)
+                    (case / 'file-capture.bin').write_bytes(captured)
+                output.close(); errors.close()
+finally:
+    if holder.poll() is None:
+        holder.stdin.write(b'q'); holder.stdin.flush()
+        try: holder.wait(timeout=5)
+        except subprocess.TimeoutExpired: holder.kill(); holder.wait(timeout=5)
+    holder.stdin.close(); holder.stdout.close(); holder.stderr.close()
+PY
+# END LOG_BACKPRESSURE_REGRESSION
+
 # =============================================================================
 # Summary
 # =============================================================================

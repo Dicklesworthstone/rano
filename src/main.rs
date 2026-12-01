@@ -1800,30 +1800,34 @@ struct LogWriter {
 
 impl LogWriter {
     fn write_line(&self, line: &str) {
+        self.with_file("write", |file| write_log_line(file, line, &RUNNING));
+    }
+
+    fn with_file(&self, operation: &str, action: impl FnOnce(&mut fs::File) -> io::Result<()>) {
         if self.failed.load(Ordering::Relaxed) {
             return;
         }
-        let result = self
-            .file
-            .lock()
-            .map_err(|_| "file log lock poisoned".to_string())
-            .and_then(|file| {
-                // An owned log descriptor has its own status flags. Keep the
-                // whole record under this mutex while shutdown can cancel a
-                // stalled reader, then let the current poll reach SQLite.
-                #[cfg(unix)]
-                let result = with_cancellable_fd_writer(&*file, &RUNNING, |writer| {
-                    writeln!(writer, "{}", line)
-                });
-                #[cfg(not(unix))]
-                let result = {
-                    let mut file = &*file;
-                    writeln!(file, "{}", line)
-                };
-                result.map_err(|err| format!("file log write failed: {}", err))
-            });
-        if let Err(err) = result {
-            self.record_failure(&err);
+        let mut file = match self.file.lock() {
+            Ok(file) => file,
+            Err(_) => {
+                self.record_failure("file log lock poisoned");
+                return;
+            }
+        };
+        // A failed write may leave a partial record. Mark the sink failed while
+        // holding its lock, so another producer cannot append to that record.
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(error) = action(&mut file) {
+            self.failed.store(true, Ordering::Relaxed);
+            drop(file);
+            // Diagnostics must not hold the file lock while a display pipe
+            // applies backpressure. SQLite can still reconcile its backlog.
+            monitor_eprintln!(
+                "error: {}",
+                display_text(&format!("file log {operation} failed: {error}"))
+            );
         }
     }
 
@@ -1834,17 +1838,7 @@ impl LogWriter {
     }
 
     fn flush(&self) {
-        let result = self
-            .file
-            .lock()
-            .map_err(|_| "file log lock poisoned".to_string())
-            .and_then(|mut file| {
-                file.flush()
-                    .map_err(|err| format!("file log flush failed: {}", err))
-            });
-        if let Err(err) = result {
-            self.record_failure(&err);
-        }
+        self.with_file("flush", Write::flush);
     }
 
     fn write_record(&self, json: &str, pretty: &str) {
@@ -1862,6 +1856,20 @@ impl LogWriter {
             ),
             &display_text(message),
         );
+    }
+}
+
+/// File logs may be named pipes too. Preserve normal reader backpressure, but
+/// let signal shutdown abandon a stalled sink and finalize the SQLite history.
+fn write_log_line(file: &mut fs::File, line: &str, running: &AtomicBool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        with_cancellable_fd_writer(file, running, |writer| writeln!(writer, "{line}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = running;
+        writeln!(file, "{line}")
     }
 }
 
@@ -20072,6 +20080,162 @@ mod tests {
         writer.warning("controlled write failure");
         writer.flush();
         assert!(writer.failed.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    fn create_log_test_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a NUL-terminated pathname in a private test directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn log_fifo_without_reader_fails_without_waiting_for_a_consumer() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("unread.log");
+        create_log_test_fifo(&fifo);
+        let rescue_path = fifo.clone();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let rescue = std::thread::spawn(move || {
+            if finished_rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+                return false;
+            }
+            // A regressed blocking open must fail this test, not hang the suite.
+            let _reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(rescue_path)
+                .unwrap();
+            let _ = finished_rx.recv_timeout(Duration::from_secs(2));
+            true
+        });
+        let args = MonitorArgs {
+            no_sqlite: true,
+            log_file: Some(fifo),
+            ..MonitorArgs::default()
+        };
+        let result = open_log_writer(&args, "disabled", LogFormat::Json);
+        let _ = finished_tx.send(());
+        assert!(
+            !rescue.join().unwrap(),
+            "opening a log FIFO waited for a reader"
+        );
+        let error = result.err().expect("a FIFO without a reader must fail");
+        assert!(error.contains("cannot open requested log"));
+        assert!(error.contains("start a reader"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stalled_log_pipe_keeps_backpressure_but_cancels_on_shutdown() {
+        let (reader, file) = monitor_test_pipe();
+        fill_monitor_test_pipe(&file);
+        let original_flags = monitor_test_fd_flags(&file);
+        let running = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::clone(&running);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let rescue = std::thread::spawn(move || {
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let returned_early = finished_rx.recv_timeout(Duration::from_millis(75)).is_ok();
+            shutdown.store(false, Ordering::SeqCst);
+            let forced_close =
+                !returned_early && finished_rx.recv_timeout(Duration::from_secs(2)).is_err();
+            drop(reader);
+            (returned_early, forced_close)
+        });
+        let writer = LogWriter {
+            file: Mutex::new(file),
+            format: LogFormat::Json,
+            failed: AtomicBool::new(false),
+        };
+        writer.with_file("write", |file| {
+            ready_tx.send(()).unwrap();
+            write_log_line(file, "{\"event\":\"connect\"}", &running)
+        });
+        let _ = finished_tx.send(());
+        let (returned_early, forced_close) = rescue.join().unwrap();
+        assert!(!returned_early, "ordinary log backpressure was discarded");
+        assert!(
+            !forced_close,
+            "log shutdown still needed the reader to close"
+        );
+        assert!(writer.failed.load(Ordering::Relaxed));
+        assert_eq!(
+            monitor_test_fd_flags(&*writer.file.lock().unwrap()),
+            original_flags
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_log_pipe_stays_failed_when_a_new_reader_attaches() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("disconnected.log");
+        create_log_test_fifo(&fifo);
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let args = MonitorArgs {
+            no_sqlite: true,
+            log_file: Some(fifo.clone()),
+            ..MonitorArgs::default()
+        };
+        let writer = open_log_writer(&args, "disabled", LogFormat::Json)
+            .unwrap()
+            .unwrap();
+        drop(reader);
+        writer.write_line("{\"event\":\"connect\"}");
+        assert!(writer.failed.load(Ordering::Relaxed));
+
+        let mut replacement = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo)
+            .unwrap();
+        writer.write_line("{\"event\":\"close\"}");
+        writer.flush();
+        let mut bytes = [0; 128];
+        assert_eq!(
+            replacement.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "a failed log must not resume and conceal missing or partial records"
+        );
+    }
+
+    #[test]
+    fn regular_log_append_and_writable_shutdown_output_are_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("observer.jsonl");
+        fs::write(&path, b"{\"existing\":true}\n").unwrap();
+        let args = MonitorArgs {
+            no_sqlite: true,
+            log_file: Some(path.clone()),
+            ..MonitorArgs::default()
+        };
+        let writer = open_log_writer(&args, "disabled", LogFormat::Json)
+            .unwrap()
+            .unwrap();
+        writer.write_line("{\"event\":\"connect\"}");
+        writer.with_file("write", |file| {
+            write_log_line(file, "{\"summary\":true}", &AtomicBool::new(false))
+        });
+        writer.flush();
+        assert!(!writer.failed.load(Ordering::Relaxed));
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "{\"existing\":true}\n{\"event\":\"connect\"}\n{\"summary\":true}\n"
+        );
     }
 
     #[test]
