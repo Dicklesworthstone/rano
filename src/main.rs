@@ -8957,29 +8957,8 @@ fn scan_process_task_inodes(
                 continue;
             }
         };
-        let mut task_inodes = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    errors.push(format!("cannot enumerate {}: {}", fd_dir.display(), error));
-                    continue;
-                }
-            };
-            match fs::read_link(entry.path()) {
-                Ok(link) => {
-                    if let Some(inode) = parse_socket_inode(&link.to_string_lossy()) {
-                        task_inodes.push(inode);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => errors.push(format!(
-                    "cannot inspect {}: {}",
-                    entry.path().display(),
-                    error
-                )),
-            }
-        }
+        let (task_inodes, fd_errors) = scan_task_fd_inodes(&fd_dir, entries);
+        errors.extend(fd_errors);
         if read_task_stat(&task_dir, *tid).map(|stat| stat.process.identity)
             != Some(before.process.identity)
         {
@@ -9006,6 +8985,47 @@ fn scan_process_task_inodes(
                 "PID {pid} task {} changed before fd scan completed; socket observations incomplete",
                 before.pid
             ));
+        }
+    }
+    (inodes, errors)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn scan_task_fd_inodes(
+    fd_dir: &Path,
+    entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+) -> (Vec<u64>, Vec<String>) {
+    let mut inodes = Vec::new();
+    let mut errors = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                errors.push(format!("cannot enumerate {}: {}", fd_dir.display(), error));
+                continue;
+            }
+        };
+        match fs::read_link(entry.path()) {
+            Ok(link) => {
+                if let Some(inode) = parse_socket_inode(&link.to_string_lossy()) {
+                    inodes.push(inode);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // An enumerated fd can be moved to an already scanned slot or
+                // task while its socket remains open. Missing that link is
+                // incomplete ownership evidence, not proof of socket closure.
+                errors.push(format!(
+                    "descriptor {} disappeared during fd scan; socket observations incomplete: {}",
+                    entry.path().display(),
+                    error
+                ));
+            }
+            Err(error) => errors.push(format!(
+                "cannot inspect {}: {}",
+                entry.path().display(),
+                error
+            )),
         }
     }
     (inodes, errors)
@@ -17682,6 +17702,61 @@ mod tests {
                 .unwrap_err()
                 .contains("omitted its selected identity")
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn enumerated_fd_relocation_is_incomplete_until_a_stable_scan() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let fd_dir = directory.join("fd");
+        fs::create_dir(&fd_dir).unwrap();
+        let destination = fd_dir.join("3");
+        let source = fd_dir.join("100");
+        symlink("/dev/null", &destination).unwrap();
+        symlink("socket:[101]", &source).unwrap();
+        symlink("socket:[202]", fd_dir.join("200")).unwrap();
+
+        // Freeze the directory's actual entries, then relocate one socket link
+        // only after its destination slot has already been inspected. Renames
+        // preserve every fixture file while the old entry becomes ENOENT.
+        let mut entries: Vec<_> = fs::read_dir(&fd_dir)
+            .unwrap()
+            .collect::<io::Result<_>>()
+            .unwrap();
+        entries.sort_by_key(|entry| entry.file_name().to_str().unwrap().parse::<u32>().unwrap());
+        let entries = entries.into_iter().map(|entry| {
+            if entry.path() == source {
+                fs::rename(&destination, directory.join("retired-null")).unwrap();
+                fs::rename(&source, &destination).unwrap();
+            }
+            Ok(entry)
+        });
+        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, entries);
+        assert_eq!(inodes, [202]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("descriptor"));
+        assert!(errors[0].contains("100"));
+        assert!(errors[0].contains("disappeared during fd scan"));
+        assert_eq!(
+            fs::read_link(&destination).unwrap(),
+            PathBuf::from("socket:[101]")
+        );
+
+        // A subsequent coherent scan recovers the same two socket identities.
+        // Removing one link before enumeration is a real absence, and must
+        // remain a complete scan so genuine closures are not suppressed.
+        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, fs::read_dir(&fd_dir).unwrap());
+        assert_eq!(
+            inodes.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([101, 202])
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        fs::rename(&destination, directory.join("closed-socket")).unwrap();
+        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, fs::read_dir(&fd_dir).unwrap());
+        assert_eq!(inodes, [202]);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
