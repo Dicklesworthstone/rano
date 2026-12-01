@@ -482,6 +482,55 @@ finally:
         no_reader.wait(timeout=5)
     no_reader.stdout.close()
     no_reader.stderr.close()
+
+# An ordinary export failure must terminate even before any signal arrives.
+# Keep stderr completely full until the child exits, including on a regression.
+reader, writer = os.pipe()
+failed = None
+try:
+    assert fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096) == 4096
+    flags = fcntl.fcntl(writer, fcntl.F_GETFL)
+    fcntl.fcntl(writer, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    filler = b'p' * 4096
+    assert os.write(writer, filler) == len(filler)
+    fcntl.fcntl(writer, fcntl.F_SETFL, flags)
+    failed = subprocess.Popen([binary, 'export', '--format', 'csv', '--sqlite',
+                               str(artifacts / 'missing.sqlite')],
+                              stdout=subprocess.PIPE, stderr=writer)
+    os.close(writer)
+    writer = None
+    forced = False
+    try:
+        failed.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        forced = True
+        failed.kill()
+        failed.wait(timeout=5)
+    # No output reader progresses, and no signal is sent, before the deadline.
+    data = bytearray()
+    while True:
+        chunk = os.read(reader, 65536)
+        if not chunk:
+            break
+        data.extend(chunk)
+    output = failed.stdout.read()
+    (artifacts / 'terminal-error-blocked-stderr.err').write_bytes(data)
+    (artifacts / 'terminal-error-blocked-stderr.out').write_bytes(output)
+    (artifacts / 'terminal-error-blocked-stderr.status').write_text(
+        f'exit={failed.returncode}\nforced={forced}\n')
+    assert not forced, 'ordinary export failure waited for blocked stderr without a signal'
+    assert failed.returncode == 1 and not output, (failed.returncode, output)
+    assert data == filler, 'the full stderr pipe changed before its consumer resumed'
+    print('PASS ordinary export failure: exit=1 with stderr still full and no signal')
+finally:
+    if failed is not None:
+        if failed.poll() is None:
+            failed.kill()
+            failed.wait(timeout=5)
+        failed.stdout.close()
+    if writer is not None:
+        os.close(writer)
+    os.close(reader)
 connection.close()
 print(f'PASS full-pipe/FIFO/merged-stderr/WAL matrix; evidence retained at {artifacts}')
 PY

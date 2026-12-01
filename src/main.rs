@@ -3000,6 +3000,7 @@ fn main() {
             }
             Command::Export(export_args) => {
                 if let Err(err) = run_export(export_args) {
+                    RUNNING.store(false, Ordering::SeqCst);
                     write_monitor_diagnostic(format_args!("error: {}", display_text(&err)));
                     std::process::exit(1);
                 }
@@ -11173,8 +11174,9 @@ fn write_export_rows(
         Ok(())
     })();
 
-    // Preserve already formatted records on cancellation and query failure,
-    // while still returning the failure to scripts consuming this archive.
+    // Flush already formatted records when the destination is writable. A
+    // stalled destination must not prevent cancellation; its final record may
+    // be partial, and the export must still return failure to its consumer.
     let flushed = writer
         .flush()
         .map_err(|error| export_write_error(error, running));
@@ -11458,44 +11460,72 @@ fn resolve_export_output_path(path: &Path) -> io::Result<PathBuf> {
 /// Own the destination while borrowing its descriptor only for each write.
 /// Pipes receive individual formatted records directly: combining small rows
 /// in a BufWriter would lose their PIPE_BUF atomicity during cancellation.
+/// Retain the first failure so later flushes or cleanup cannot resume a failed
+/// destination, and a descriptor-restoration error remains observable.
 struct ExportOutput<'a> {
     file: Option<fs::File>,
     running: &'a AtomicBool,
+    failure: Option<(io::ErrorKind, String)>,
 }
 
 impl Write for ExportOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some((kind, message)) = &self.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        let mut accepted = 0;
         #[cfg(unix)]
-        {
-            match &self.file {
-                Some(file) => {
-                    with_cancellable_fd_writer(file, self.running, |writer| writer.write(bytes))
-                }
-                None => with_output_lock(|| {
-                    let stdout = io::stdout().lock();
-                    with_cancellable_fd_writer(&stdout, self.running, |writer| writer.write(bytes))
-                }),
+        let result = match &self.file {
+            Some(file) => with_cancellable_fd_writer(file, self.running, |writer| {
+                writer.write(bytes).map(|count| accepted = count)
+            }),
+            None => with_output_lock(|| {
+                let stdout = io::stdout().lock();
+                with_cancellable_fd_writer(&stdout, self.running, |writer| {
+                    writer.write(bytes).map(|count| accepted = count)
+                })
+            }),
+        };
+        #[cfg(not(unix))]
+        let result = {
+            // Cancellation is checked between rows on these platforms. Keep
+            // already buffered regular-file records flushable after a signal.
+            let _ = self.running;
+            match &mut self.file {
+                Some(file) => file.write(bytes),
+                None => io::stdout().write(bytes),
             }
         }
-        #[cfg(not(unix))]
-        match &mut self.file {
-            Some(file) => file.write(bytes),
-            None => io::stdout().write(bytes),
+        .map(|count| accepted = count);
+        if let Err(error) = result {
+            self.failure = Some((error.kind(), error.to_string()));
+            if accepted == 0 {
+                return Err(error);
+            }
+            // Descriptor restoration can fail after a successful write. Honor
+            // Write's consumed-byte contract, then surface that retained error
+            // on the next write or explicit final flush.
         }
+        Ok(accepted)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some((kind, message)) = &self.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
         // Unix writes above go directly to the descriptor, with no hidden
         // stream buffer that could retry a cancelled write during Drop.
         #[cfg(unix)]
-        {
-            Ok(())
-        }
+        let result: io::Result<()> = Ok(());
         #[cfg(not(unix))]
-        match &mut self.file {
+        let result = match &mut self.file {
             Some(file) => file.flush(),
             None => io::stdout().flush(),
+        };
+        if let Err(error) = &result {
+            self.failure = Some((error.kind(), error.to_string()));
         }
+        result
     }
 }
 
@@ -11507,6 +11537,7 @@ fn open_export_output(
         return Ok(Box::new(ExportOutput {
             file: None,
             running: &RUNNING,
+            failure: None,
         }));
     };
     let database = fs::canonicalize(sqlite_path)
@@ -11569,6 +11600,7 @@ fn open_export_output(
     let writer = ExportOutput {
         file: Some(file),
         running: &RUNNING,
+        failure: None,
     };
     if output.is_file() {
         Ok(Box::new(BufWriter::new(writer)))
@@ -18825,6 +18857,55 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn export_output_keeps_partial_write_counts_and_first_failure_after_reader_resumes() {
+        use std::io::Read;
+
+        let (mut reader, output) = monitor_test_pipe();
+        let original_flags = monitor_test_fd_flags(&output);
+        let running = AtomicBool::new(false);
+        let mut writer = ExportOutput {
+            file: Some(output),
+            running: &running,
+            failure: None,
+        };
+        let bytes = vec![b'x'; 1024 * 1024];
+        let accepted = writer.write(&bytes).unwrap();
+        assert!(accepted > 0 && accepted < bytes.len());
+        assert!(writer.failure.is_none());
+        assert_eq!(
+            monitor_test_fd_flags(writer.file.as_ref().unwrap()),
+            original_flags
+        );
+        let error = writer.write(&bytes[accepted..]).unwrap_err();
+        assert!(error.to_string().contains("output blocked during shutdown"));
+        assert!(writer.failure.is_some());
+        let flags = monitor_test_fd_flags(&reader);
+        // SAFETY: this test exclusively owns the live pipe reader.
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut partial = Vec::new();
+        let drained = reader.read_to_end(&mut partial).unwrap_err();
+        assert_eq!(drained.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(partial, bytes[..accepted]);
+
+        // The consumer has freed the pipe, but a failed export must not
+        // resume writing or discard the original error during final flush.
+        let retry_error = writer.write(&bytes[accepted..]).unwrap_err();
+        assert_eq!(retry_error.kind(), error.kind());
+        assert_eq!(retry_error.to_string(), error.to_string());
+        let flush_error = writer.flush().unwrap_err();
+        assert_eq!(flush_error.kind(), error.kind());
+        assert_eq!(flush_error.to_string(), error.to_string());
+        drop(writer);
+        let mut replayed = Vec::new();
+        reader.read_to_end(&mut replayed).unwrap();
+        assert!(replayed.is_empty(), "failed export replayed partial bytes");
+    }
+
+    #[test]
     fn export_cancellation_interrupts_sql_work_before_first_row() {
         let mut conn = setup_test_db();
         conn.execute_batch(
@@ -18992,6 +19073,7 @@ mod tests {
             let mut writer = ExportOutput {
                 file: Some(output),
                 running: &running,
+                failure: None,
             };
             let mut statement = conn
                 .prepare("SELECT event,cmdline FROM events ORDER BY id")
@@ -19029,6 +19111,7 @@ mod tests {
         let mut writer = BufWriter::new(ExportOutput {
             file: Some(destination.reopen().unwrap()),
             running: &running,
+            failure: None,
         });
         writer.write_all(b"{\"event\":\"connect\"}\n").unwrap();
         assert!(fs::read(destination.path()).unwrap().is_empty());

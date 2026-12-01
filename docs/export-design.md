@@ -88,7 +88,9 @@ during SQLite query work, including scans that match no rows, while writing
 records and after the final flush. A pipe whose reader stays open without
 consuming data no longer prevents cancellation or keeps the export's SQLite
 snapshot open. Blocked stderr diagnostics are also cancelled during shutdown.
-Ordinary output write failures produce a nonzero exit.
+Ordinary output write failures produce a nonzero exit, even if the terminal
+error diagnostic encounters blocked stderr. The first output failure is retained
+through later writes and flushes; cleanup cannot resume the failed destination.
 
 On Unix, stdout and FIFO destinations receive individual formatted rows without
 an additional output buffer. Pipe records up to the destination's `PIPE_BUF`
