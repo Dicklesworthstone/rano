@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Keep hostname-cache eviction responsive under sustained capture diversity.
+  Bounded age indexes replace a full-cache scan per inserted mapping while
+  retaining whole DNS candidate groups, ambiguity history and socket-reuse
+  boundaries. Refreshes and retirements replace their index entries in place.
 - Keep observing Linux worker sockets after their main thread exits. Recover
   shared arguments from a verified surviving task and skip only confirmed
   terminal task descriptor tables, preserving group identity, provider matching

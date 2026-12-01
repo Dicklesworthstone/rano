@@ -19,6 +19,29 @@ The revised harness synchronously connects and accepts every dynamic-port fixtur
 
 An optional second binary is the incumbent. Both run in the same invocation against the same held sockets, with order alternating between iterations. Timings remain observations rather than automatic win/loss qualification. Build revisions must come from each binary's build receipt, not inferred workspace HEAD. A smoke run with the same exact `1cbd545` binary in both arms exercises this pairing mechanism but proves no optimization.
 
+### Hostname-cache pressure
+
+`BENCH_PCAP_COUNTS` adds an optional DNS replay axis to the same benchmark. It
+requires two pcap-enabled binaries and counts both below and above the configured
+`BENCH_PCAP_CACHE_MAX` limit. Every alternating pair reads the same freshly
+generated capture while two real TCP endpoints stay open. Successful samples
+require complete packet/mapping delivery and draining, exactly two durable
+observations, healthy final accounting, a continuously retained positive DNS
+control and conservative uncertainty for a group created after eviction.
+Capture hashes, timestamps, flags, build labels and raw output are retained.
+Timing remains observational; a missing summary, wrong attribution or lost row
+fails independently of elapsed time.
+
+Hostname-cache eviction uses bounded age indexes instead of scanning every
+candidate and flow for each new mapping once the cache is full. There is one
+index entry per retained record, eagerly replaced or removed on refresh,
+retirement, expiry and eviction. DNS candidate-group eviction and uncertainty
+watermarks remain unchanged. This adds bounded key storage and logarithmic
+index updates; below-capacity measurements are needed alongside pressure cases
+to expose that tradeoff. Replay timings include startup, parsing, polling,
+SQLite persistence and finalization; they are not live capture throughput or
+whole-session resource qualification.
+
 ## Durable SQLite throughput
 
 Connection-churn generator driving events through the batched writer at `--interval-ms 20`, counting rows that actually landed in SQLite over the run window:
@@ -132,6 +155,10 @@ BENCH_PASSES=2 BENCH_CONNECTIONS=5,15 BENCH_CHURN_SECS=1 \
   scripts/bench.sh target/release/rano
 BENCH_PASSES=2 BENCH_CONNECTIONS=5,15 BENCH_CHURN_SECS=1 \
   BENCH_IP_COUNTS=8,128,1025 BENCH_PID_COUNTS=2,16 \
+  scripts/bench.sh target/release/rano /path/to/incumbent/rano
+BENCH_PASSES=3 BENCH_PCAP_COUNTS=5000,15000,30000 \
+  BENCH_PCAP_CACHE_MAX=10000 BENCH_SOURCE_REVISION="candidate-build-sha" \
+  BENCH_INCUMBENT_REVISION="incumbent-build-sha" \
   scripts/bench.sh target/release/rano /path/to/incumbent/rano
 SOAK_PTR_PROBE=1 RANO_PTR_BASELINE=/path/to/incumbent/rano \
   scripts/e2e/run.sh ptr-system scripts/e2e/soak-memory.sh

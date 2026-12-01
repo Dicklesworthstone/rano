@@ -2,6 +2,9 @@
 # Counted scan/startup and durable-workload measurements. Optional second
 # binary is the incumbent, exercised in this same invocation on the same sockets.
 # These timings include startup and output; they are not individual poll timings.
+# Optional BENCH_PCAP_COUNTS=5000,15000,30000 measures complete DNS replay below
+# and above BENCH_PCAP_CACHE_MAX (default 10000). It requires both pcap binaries;
+# BENCH_PASSES controls alternating paired samples, without a timing pass gate.
 
 set -euo pipefail
 
@@ -21,15 +24,22 @@ if [ ! -x "${RANO}" ]; then
 fi
 
 python3 - "${RANO}" "${2:-${BENCH_INCUMBENT:-}}" "${SCRIPT_DIR}/.." <<'PY'
-import hashlib,json,math,os,pathlib,platform,select,signal,socket,sqlite3,statistics,subprocess,sys,tempfile,time
+import hashlib,json,math,os,pathlib,platform,select,signal,socket,sqlite3,statistics,struct,subprocess,sys,tempfile,time,uuid
 root=pathlib.Path(tempfile.mkdtemp(prefix='rano-bench.'));print(f'Retained benchmark artifacts: {root}',flush=True)
 passes=int(os.environ.get('BENCH_PASSES','30'));duration=float(os.environ.get('BENCH_CHURN_SECS','8'))
 counts=[int(value) for value in os.environ.get('BENCH_CONNECTIONS','500,2000').split(',')]
+pcap_counts=[int(value) for value in os.environ.get('BENCH_PCAP_COUNTS','').split(',') if value]
+pcap_cache_max=int(os.environ.get('BENCH_PCAP_CACHE_MAX','10000'))
 assert passes>0 and math.isfinite(duration) and duration>0 and counts and all(count>0 for count in counts),'positive finite workload sizes required'
 binaries=[('candidate',pathlib.Path(sys.argv[1]).resolve(),os.environ.get('BENCH_SOURCE_REVISION'))]
 if sys.argv[2]:binaries.append(('incumbent',pathlib.Path(sys.argv[2]).resolve(),os.environ.get('BENCH_INCUMBENT_REVISION')))
+if pcap_counts:
+    assert len(binaries)==2,'BENCH_PCAP_COUNTS requires an incumbent in the same invocation'
+    assert pcap_cache_max>=100 and all(3<=count<2**24 for count in pcap_counts),'invalid pcap cache size or mapping count'
+    assert min(pcap_counts)<pcap_cache_max<max(pcap_counts),'pcap axis must include both below-capacity and above-capacity counts'
 metadata={'host':platform.node(),'platform':platform.platform(),'workspace_revision':subprocess.check_output(['git','-C',sys.argv[3],'rev-parse','HEAD'],text=True).strip(),
-          'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'passes':passes,'connections':counts,'churn_seconds':duration,'binaries':[]}
+          'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'passes':passes,'connections':counts,'churn_seconds':duration,
+          'pcap_mapping_counts':pcap_counts,'pcap_cache_max':pcap_cache_max,'binaries':[]}
 for label,binary,revision in binaries:
     assert binary.is_file() and os.access(binary,os.X_OK),f'{label} binary missing: {binary}'
     version=subprocess.run([str(binary),'--version'],capture_output=True,text=True,timeout=10)
@@ -78,6 +88,84 @@ def wait_rows(database,expected):
         assert actual<=expected,f'unexpected durable count {actual}>{expected}'
         time.sleep(.02)
     raise AssertionError(f'churn stopped progressing: {actual}!={expected}')
+def dns_frame(hostname,address):
+    name=b''.join(bytes([len(part)])+part.encode('ascii') for part in hostname.split('.'))+b'\0'
+    question=name+struct.pack('!HH',1,1)
+    answer=b'\xc0\x0c'+struct.pack('!HHIH',1,1,300,4)+socket.inet_aton(address)
+    dns=struct.pack('!HHHHHH',1,0x8180,1,1,0,0)+question+answer
+    udp=struct.pack('!HHHH',53,53000,8+len(dns),0)+dns
+    ip=struct.pack('!BBHHHBBH4s4s',0x45,0,20+len(udp),0,0,64,17,0,socket.inet_aton('192.0.2.53'),socket.inet_aton('127.0.0.1'))
+    checksum=sum(struct.unpack('!10H',ip));checksum=(checksum&0xffff)+(checksum>>16);checksum=(checksum&0xffff)+(checksum>>16)
+    ip=ip[:10]+struct.pack('!H',(~checksum)&0xffff)+ip[12:]
+    return bytes.fromhex('0200000000010200000000020800')+ip+udp
+def pcap_fixture(count,index):
+    capture=root/f'pcap-{count}-{index}.pcap';captured=int(time.time())-2
+    with capture.open('wb') as stream:
+        stream.write(struct.pack('<IHHIIII',0xa1b2c3d4,2,4,0,0,65535,1))
+        def packet(hostname,address,stamp):
+            frame=dns_frame(hostname,address)
+            stream.write(struct.pack('<IIII',stamp,0,len(frame),len(frame)));stream.write(frame)
+        # This retained group is newer than the pressure mappings, so both
+        # eviction policies must keep it. The second real peer is inserted last.
+        packet('retained.cache-bench.test','127.0.0.1',captured+1)
+        for noise in range(1,count-1):
+            address=socket.inet_ntoa((0x0a000000+noise).to_bytes(4,'big'))
+            packet(f'noise-{noise}.cache-bench.test',address,captured)
+        packet('new.cache-bench.test','127.0.0.2',captured+1)
+    fixture={'path':str(capture),'sha256':hashlib.sha256(capture.read_bytes()).hexdigest(),'packets':count,'distinct_mappings':count,
+             'cache_limit':pcap_cache_max,'noise_capture_unix_seconds':captured,'control_capture_unix_seconds':captured+1,'ttl_seconds':300,
+             'retained_control':'127.0.0.1','new_group_control':'127.0.0.2'}
+    capture.with_suffix('.json').write_text(json.dumps(fixture,indent=2))
+    return capture,fixture
+def observe_pcap(label,binary,count,index,capture,fixture,order):
+    database=root/f'{label}-pcap-{count}-{index}.sqlite';output=root/f'{label}-pcap-{count}-{index}.stdout'
+    # A fresh marker cannot match the script text in an ancestor's argv.
+    flags=['--no-config','--pattern','rano-bench-'+uuid.uuid4().hex,'--pid',str(os.getpid()),'--no-descendants','--once','--json','--no-banner',
+           '--stats-interval-ms','0','--no-dns','--domain-mode','pcap','--pcap-cache-max',str(pcap_cache_max),'--sqlite',str(database)]
+    environment=os.environ.copy();environment['RANO_PCAP_FILE']=str(capture)
+    command=[str(binary),*flags];started_wall=time.time_ns();started=time.monotonic_ns()
+    receipt={'label':label,'mode':'pcap-cache-pressure','mapping_count':count,'cache_limit':pcap_cache_max,'iteration':index,'pair_order':order,
+             'started_unix_ns':started_wall,'flags':flags,'capture':fixture}
+    output.with_suffix('.invocation.json').write_text(json.dumps(receipt,indent=2))
+    try:
+        result=subprocess.run(command,capture_output=True,text=True,timeout=120,env=environment)
+    except subprocess.TimeoutExpired as error:
+        output.write_bytes(error.stdout or b'');output.with_suffix('.stderr').write_bytes(error.stderr or b'')
+        output.with_suffix('.status').write_text('watchdog timeout after 120 seconds\n')
+        raise
+    elapsed=(time.monotonic_ns()-started)/1e6;ended_wall=time.time_ns()
+    output.write_text(result.stdout);output.with_suffix('.stderr').write_text(result.stderr);output.with_suffix('.status').write_text(str(result.returncode)+'\n')
+    assert result.returncode==0,f'{label}/pcap exited {result.returncode}: {result.stderr}'
+    final,rows=summary(output);health=final['pcap'];sql=final['sqlite']
+    assert health['state']=='complete' and health['offline'] and not health['unhealthy'],'pcap replay did not complete healthily'
+    assert all(health[key]==count for key in ('packets','mappings','delivered','drained')),'capture/mapping delivery was incomplete'
+    assert all(health[key]==0 for key in ('rejected_frames','mapping_lost','kernel_dropped','interface_dropped')),'capture rejected or lost input'
+    assert final['polls']==1 and final['incomplete_polls']==0 and not final['observation_failed'] and not final['stdout_failed'],'incomplete final poll/output'
+    opens=[row for row in rows if row.get('event')=='connect']
+    assert len(opens)==final['connects']==final['active']==final['socket_active']==2 and final['closes']==0,'real held endpoints missing or duplicated'
+    assert final['per_pid']=={str(os.getpid()):2},'fixture ownership mismatch'
+    assert sql['enabled'] and sql['observed']==sql['persisted']==2 and not sql['failed'],'pcap durable counts did not reconcile'
+    assert all(sql[key]==0 for key in ('queue_lost','write_lost','metadata_lost')),'pcap SQLite loss'
+    with sqlite3.connect(database) as conn:
+        stored=conn.execute('SELECT event,pid,remote_ip,domain,domain_source,ownership_json FROM events ORDER BY remote_ip').fetchall()
+        finished=conn.execute('SELECT end_ts FROM sessions').fetchall()
+    assert len(stored)==2 and len(finished)==1 and finished[0][0] is not None,'durable session/endpoint mismatch'
+    assert {row[2] for row in stored}=={'127.0.0.1','127.0.0.2'},'wrong physical peers'
+    # At exactly cap+1 this last group exists before the first eviction. Only
+    # cap+2 and larger workloads introduce it after evidence was already lost.
+    earlier_eviction=count>pcap_cache_max+1;controls=[]
+    for event,pid,address,domain,source,ownership in stored:
+        assert event=='connect' and pid==os.getpid(),'wrong durable event/owner'
+        evidence=json.loads(ownership)['domain_evidence']
+        uncertain=earlier_eviction and address=='127.0.0.2'
+        expected='retained.cache-bench.test' if address=='127.0.0.1' else 'new.cache-bench.test'
+        assert evidence['dns_candidate_count']==1 and evidence['dns_candidates']==[expected] and not evidence['dns_ambiguous'],'candidate set changed under cache pressure'
+        assert evidence['dns_incomplete']==uncertain,'new-group eviction uncertainty changed'
+        assert (domain,source)==(('unknown',None) if uncertain else (expected,'dns')),'eviction lost retained evidence or promoted incomplete evidence'
+        controls.append({'peer':address,'domain':domain,'source':source,'dns_incomplete':evidence['dns_incomplete']})
+    receipt.update({'ended_unix_ns':ended_wall,'elapsed_ms':elapsed,'endpoint_count':2,'persisted':2,'pcap':health,'controls':controls})
+    output.with_suffix('.result.json').write_text(json.dumps(receipt,indent=2))
+    return receipt
 print('| Binary | Workload | n | mean ms | median ms | p95 ms | max ms |',flush=True)
 print('|---|---|---:|---:|---:|---:|---:|',flush=True)
 measurements=[]
@@ -140,6 +228,24 @@ try:
         finally:
             for holder in holders:
                 if holder.poll() is None:holder.stdin.write('x');holder.stdin.flush();holder.wait(timeout=5)
+    if pcap_counts:
+        # Different loopback peer IPs independently test a continuously retained
+        # group and a group introduced after eviction, on actual held sockets.
+        client=socket.socket();client.bind(('127.0.0.2',0));client.connect(listener.getsockname());server,_=listener.accept();pairs.append((client,server))
+        try:
+            for count in pcap_counts:
+                samples={label:[] for label,_,_ in binaries}
+                for index in range(passes):
+                    capture,fixture=pcap_fixture(count,index)
+                    order=binaries if index%2==0 else list(reversed(binaries))
+                    for position,(label,binary,_) in enumerate(order):
+                        result=observe_pcap(label,binary,count,index,capture,fixture,position)
+                        measurements.append(result);samples[label].append(result['elapsed_ms'])
+                for label,values in samples.items():
+                    print(f'| {label} | complete DNS replay; mappings={count}; cache={pcap_cache_max} | {passes} | {statistics.mean(values):.3f} | {statistics.median(values):.3f} | {sorted(values)[math.ceil(.95*len(values))-1]:.3f} | {max(values):.3f} |',flush=True)
+                ratio=statistics.median(samples['incumbent'])/statistics.median(samples['candidate'])
+                print(f'Paired pcap mappings={count}, cache={pcap_cache_max}: incumbent/candidate median={ratio:.3f}x; both complete, exact durable endpoints and attribution controls passed; timing is observational',flush=True)
+        finally:close_pairs()
     for label,binary,_ in binaries:
         for batch in [200,1000]:
             database=root/f'{label}-churn-{batch}.sqlite';output=root/f'{label}-churn-{batch}.stdout';operations=[]

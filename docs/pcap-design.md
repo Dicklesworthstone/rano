@@ -179,6 +179,15 @@ struct DomainCache {
   candidate count retained. The same held inode retains its earlier observed SNI
   after cache expiry; known inode changes/retired tuples require fresh capture.
 
+Two ordered age indexes hold exactly one entry per retained DNS candidate or
+flow. Selecting an oldest record no longer scans the full cache on each
+over-capacity insertion. Refresh, current-flow lookup, retirement and cleanup
+update or remove the existing index entry; repeated activity cannot accumulate
+an unbounded queue of stale versions. Eviction still removes an entire DNS
+candidate group and preserves its uncertainty horizon, or a flow and its
+socket-reuse boundary. The indexes add bounded key storage and logarithmic
+update work; they do not change the configured entry cap or evidence TTLs.
+
 ## DNS Parsing
 
 ### Packet Structure

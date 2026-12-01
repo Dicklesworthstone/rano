@@ -1,7 +1,7 @@
 #![cfg_attr(not(feature = "pcap"), allow(dead_code))]
 #![allow(clippy::collapsible_if)]
 
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::net::IpAddr;
 #[cfg(feature = "pcap")]
 use std::time::UNIX_EPOCH;
@@ -256,6 +256,12 @@ pub struct DomainCache {
     by_flow: HashMap<FlowKey, FlowMapping>,
     by_ip: HashMap<IpAddr, DnsCandidates>,
     dns_entries: usize,
+    // Exactly one age entry per retained DNS candidate or flow. Eager removal
+    // on refresh/expiry keeps these indexes bounded even for a long-lived flow
+    // or a name that is refreshed every poll. Choosing an eviction must not
+    // scan the whole cache for every mapping in a sustained capture burst.
+    dns_age: BTreeSet<(SystemTime, IpAddr, String)>,
+    flow_age: BTreeSet<(SystemTime, FlowKey)>,
     // One shared expiry watermark replaces unbounded per-IP tombstones. Only
     // groups created after an eviction inherit its uncertainty; groups retained
     // continuously still contain every observed, unexpired candidate for that IP.
@@ -282,6 +288,8 @@ impl DomainCache {
             by_flow: HashMap::new(),
             by_ip: HashMap::new(),
             dns_entries: 0,
+            dns_age: BTreeSet::new(),
+            flow_age: BTreeSet::new(),
             dns_evicted: None,
             dns_history_lost_at: None,
             sni_forgotten_before: None,
@@ -321,7 +329,11 @@ impl DomainCache {
                     .map_or(not_before, |floor| floor.max(not_before)),
             );
             record.inode = Some(inode);
-            record.last_seen = record.last_seen.max(now);
+            if now > record.last_seen {
+                self.flow_age.remove(&(record.last_seen, flow));
+                record.last_seen = now;
+                self.flow_age.insert((record.last_seen, flow));
+            }
             if let Some(mapping) = &record.mapping {
                 let floor = record
                     .not_before
@@ -471,17 +483,15 @@ impl DomainCache {
     }
 
     pub fn retire_flow(&mut self, flow: FlowKey, inode: u64, observed_at: SystemTime) {
+        let flow = flow.canonical();
         let inherited_floor = self.sni_forgotten_before;
-        let record = self
-            .by_flow
-            .entry(flow.canonical())
-            .or_insert_with(|| FlowMapping {
-                mapping: None,
-                inode: None,
-                not_before: inherited_floor,
-                last_seen: observed_at,
-                ambiguous: false,
-            });
+        let record = self.by_flow.entry(flow).or_insert_with(|| FlowMapping {
+            mapping: None,
+            inode: None,
+            not_before: inherited_floor,
+            last_seen: observed_at,
+            ambiguous: false,
+        });
         if record.inode.is_some_and(|bound| bound != inode) {
             // The same poll may already have observed the replacement socket.
             return;
@@ -492,7 +502,9 @@ impl DomainCache {
         record.mapping = None;
         record.inode = None;
         record.not_before = Some(floor);
+        self.flow_age.remove(&(record.last_seen, flow));
         record.last_seen = floor;
+        self.flow_age.insert((floor, flow));
         record.ambiguous = false;
         self.prune_if_needed();
     }
@@ -545,7 +557,10 @@ impl DomainCache {
                     .get(&hostname)
                     .is_some_and(|old| old.captured_at <= captured_at)
                 {
-                    group.names.remove(&hostname);
+                    if let Some(old) = group.names.remove(&hostname) {
+                        self.dns_age
+                            .remove(&(old.captured_at, ip, hostname.clone()));
+                    }
                     self.dns_entries -= 1;
                     removed = true;
                 }
@@ -582,15 +597,16 @@ impl DomainCache {
         {
             return;
         }
-        match group.names.insert(hostname, mapping) {
-            None => self.dns_entries += 1,
-            Some(old)
-                if old.captured_at != captured_at || old.ttl != ttl || old.offline != offline =>
-            {
+        if let Some(old) = group.names.insert(hostname.clone(), mapping) {
+            self.dns_age
+                .remove(&(old.captured_at, ip, hostname.clone()));
+            if old.captured_at != captured_at || old.ttl != ttl || old.offline != offline {
                 self.forget_dns_history_through(captured_at);
             }
-            Some(_) => {}
+        } else {
+            self.dns_entries += 1;
         }
+        self.dns_age.insert((captured_at, ip, hostname));
         self.prune_if_needed();
     }
 
@@ -653,7 +669,9 @@ impl DomainCache {
             offline,
         };
         record.mapping = Some(mapping);
+        self.flow_age.remove(&(record.last_seen, flow));
         record.last_seen = record.last_seen.max(now);
+        self.flow_age.insert((record.last_seen, flow));
         record.ambiguous = false;
         self.prune_if_needed();
     }
@@ -664,13 +682,18 @@ impl DomainCache {
             .map(|d| d.as_secs() >= CLEANUP_INTERVAL_SECS)
             .unwrap_or(true)
         {
-            self.by_ip.retain(|_, group| {
+            self.by_ip.retain(|ip, group| {
                 // A backwards clock cannot prove these answers expired. Keep
                 // future captures bounded by the normal entry cap; lookups
                 // still refuse them until their capture time is reached.
-                group
-                    .names
-                    .retain(|_, mapping| mapping.captured_at > now || !is_expired(mapping, now));
+                group.names.retain(|name, mapping| {
+                    let retain = mapping.captured_at > now || !is_expired(mapping, now);
+                    if !retain {
+                        self.dns_age
+                            .remove(&(mapping.captured_at, *ip, name.clone()));
+                    }
+                    retain
+                });
                 !group.names.is_empty()
             });
             let remaining = self.by_ip.values().map(|group| group.names.len()).sum();
@@ -679,11 +702,12 @@ impl DomainCache {
             }
             self.dns_entries = remaining;
             let mut forgotten = self.sni_forgotten_before;
-            self.by_flow.retain(|_, record| {
+            self.by_flow.retain(|flow, record| {
                 let retain = now
                     .duration_since(record.last_seen)
                     .map_or(true, |elapsed| elapsed.as_secs() < SNI_TTL_SECS);
                 if !retain {
+                    self.flow_age.remove(&(record.last_seen, *flow));
                     if let Some(floor) = record.lost_guard_floor(now) {
                         forgotten = Some(forgotten.map_or(floor, |previous| previous.max(floor)));
                     }
@@ -699,76 +723,66 @@ impl DomainCache {
         while self.dns_entries + self.by_flow.len() > self.max_entries {
             self.remove_oldest();
         }
+        debug_assert_eq!(self.dns_age.len(), self.dns_entries);
+        debug_assert_eq!(self.flow_age.len(), self.by_flow.len());
     }
 
     fn remove_oldest(&mut self) {
-        let mut oldest_time: Option<SystemTime> = None;
-        enum OldestKey {
-            Dns(IpAddr),
-            Flow(FlowKey),
-        }
-        let mut oldest_key: Option<OldestKey> = None;
-
-        for (ip, group) in &self.by_ip {
-            for value in group.names.values() {
-                if oldest_time.map(|t| value.captured_at < t).unwrap_or(true) {
-                    oldest_time = Some(value.captured_at);
-                    oldest_key = Some(OldestKey::Dns(*ip));
-                }
-            }
-        }
-        for (key, value) in &self.by_flow {
-            if oldest_time.map(|t| value.last_seen < t).unwrap_or(true) {
-                oldest_time = Some(value.last_seen);
-                oldest_key = Some(OldestKey::Flow(*key));
-            }
-        }
-
-        if let Some(key) = oldest_key {
-            match key {
-                OldestKey::Dns(ip) => {
-                    // Evict the whole candidate group so removing one alias
-                    // cannot turn known ambiguity into false single-name proof.
-                    if let Some(group) = self.by_ip.remove(&ip) {
-                        self.dns_entries -= group.names.len();
-                        let now = SystemTime::now();
-                        self.forget_dns_history_through(now);
-                        // Reinsertion must not forget names that are still
-                        // within TTL. Carry inherited uncertainty through repeat
-                        // eviction as well as the retained mappings' lifetimes.
-                        for expiry in group.incomplete.into_iter().chain(group.names.values().map(
-                            |mapping| DnsExpiry {
+        let dns_first = match (self.dns_age.first(), self.flow_age.first()) {
+            (Some((dns, ..)), Some((flow, ..))) => dns <= flow,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if dns_first {
+            if let Some((_, ip, _)) = self.dns_age.first() {
+                let ip = *ip;
+                // Evict the whole candidate group so removing one alias
+                // cannot turn known ambiguity into false single-name proof.
+                if let Some(group) = self.by_ip.remove(&ip) {
+                    self.dns_entries -= group.names.len();
+                    for (name, mapping) in &group.names {
+                        self.dns_age
+                            .remove(&(mapping.captured_at, ip, name.clone()));
+                    }
+                    let now = SystemTime::now();
+                    self.forget_dns_history_through(now);
+                    // Reinsertion must not forget names that are still
+                    // within TTL. Carry inherited uncertainty through repeat
+                    // eviction as well as the retained mappings' lifetimes.
+                    for expiry in
+                        group
+                            .incomplete
+                            .into_iter()
+                            .chain(group.names.values().map(|mapping| DnsExpiry {
                                 captured_at: mapping.captured_at,
                                 ttl: mapping.ttl,
-                            },
-                        )) {
-                            if expiry.captured_at > now {
-                                // When eviction follows a backwards clock,
-                                // processing time precedes the lost validity
-                                // interval. Preserve uncertainty through it.
-                                self.forget_dns_history_through(
-                                    expiry
-                                        .captured_at
-                                        .checked_add(expiry.ttl)
-                                        .unwrap_or(expiry.captured_at),
-                                );
-                            }
-                            self.dns_evicted = Some(
-                                self.dns_evicted
-                                    .map_or(expiry, |previous| previous.latest(expiry)),
+                            }))
+                    {
+                        if expiry.captured_at > now {
+                            // When eviction follows a backwards clock,
+                            // processing time precedes the lost validity
+                            // interval. Preserve uncertainty through it.
+                            self.forget_dns_history_through(
+                                expiry
+                                    .captured_at
+                                    .checked_add(expiry.ttl)
+                                    .unwrap_or(expiry.captured_at),
                             );
                         }
+                        self.dns_evicted = Some(
+                            self.dns_evicted
+                                .map_or(expiry, |previous| previous.latest(expiry)),
+                        );
                     }
                 }
-                OldestKey::Flow(flow) => {
-                    if let Some(record) = self.by_flow.remove(&flow) {
-                        if let Some(floor) = record.lost_guard_floor(SystemTime::now()) {
-                            self.sni_forgotten_before = Some(
-                                self.sni_forgotten_before
-                                    .map_or(floor, |previous| previous.max(floor)),
-                            );
-                        }
-                    }
+            }
+        } else if let Some((_, flow)) = self.flow_age.pop_first() {
+            if let Some(record) = self.by_flow.remove(&flow) {
+                if let Some(floor) = record.lost_guard_floor(SystemTime::now()) {
+                    self.sni_forgotten_before = Some(
+                        self.sni_forgotten_before
+                            .map_or(floor, |previous| previous.max(floor)),
+                    );
                 }
             }
         }
@@ -4602,6 +4616,12 @@ mod tests {
             .get_mut("later.test")
             .unwrap()
             .captured_at = later_capture;
+        cache
+            .dns_age
+            .remove(&(now - Duration::from_secs(10), ip, "later.test".to_string()));
+        cache
+            .dns_age
+            .insert((later_capture, ip, "later.test".to_string()));
         cache.last_cleanup = now + Duration::from_secs(1);
         cache.maybe_cleanup(now);
         assert_eq!(cache.dns_entries, 2);
@@ -4638,16 +4658,7 @@ mod tests {
     #[test]
     fn domain_cache_eviction_when_full() {
         // Create cache with small max_entries for testing
-        let mut cache = DomainCache {
-            by_flow: HashMap::new(),
-            by_ip: HashMap::new(),
-            dns_entries: 0,
-            dns_evicted: None,
-            dns_history_lost_at: None,
-            sni_forgotten_before: None,
-            last_cleanup: SystemTime::now(),
-            max_entries: 3,
-        };
+        let mut cache = DomainCache::with_max_entries(3);
 
         // Insert 4 entries - should trigger eviction
         for i in 0..4u8 {
@@ -4669,6 +4680,142 @@ mod tests {
         assert_eq!(evidence.hostname.as_deref(), Some("host3.example.com"));
         assert_eq!(evidence.source, Some(DomainSource::Dns));
         assert_eq!(cache.dns_entries + cache.by_flow.len(), 3);
+    }
+
+    #[test]
+    fn cache_age_indexes_do_not_retain_refresh_or_retirement_history() {
+        let mut cache = DomainCache::with_max_entries(3);
+        let now = SystemTime::now();
+        let ip = "192.0.2.1".parse().unwrap();
+        let tuple = flow(ip, 443, 40001);
+        for refresh in 0..2048 {
+            let captured_at = now - Duration::from_secs(3) + Duration::from_micros(refresh);
+            cache.insert_dns(ip, "refresh.test".to_string(), captured_at, 300, false);
+            // Neither an older deletion nor an exact duplicate may accumulate
+            // age entries or remove the newer usable answer.
+            cache.insert_dns(
+                ip,
+                "refresh.test".to_string(),
+                captured_at - Duration::from_secs(1),
+                0,
+                false,
+            );
+            cache.insert_dns(ip, "refresh.test".to_string(), captured_at, 300, false);
+            cache.insert_sni(tuple, "secure.test".to_string(), SystemTime::now(), false);
+            assert_eq!(
+                cache.lookup(tuple, 11, UNIX_EPOCH).hostname.as_deref(),
+                Some("secure.test")
+            );
+            cache.retire_flow(tuple, 11, SystemTime::now());
+            cache.insert_sni(tuple, "stale.test".to_string(), captured_at, false);
+            assert_eq!(cache.dns_age.len(), 1);
+            assert_eq!(cache.flow_age.len(), 1);
+            assert_eq!(cache.by_flow.len() + cache.dns_entries, 2);
+            assert!(cache.by_flow[&tuple].mapping.is_none());
+        }
+        assert_eq!(
+            cache.lookup_dns(ip).hostname.as_deref(),
+            Some("refresh.test")
+        );
+        cache.insert_dns(ip, "refresh.test".to_string(), SystemTime::now(), 0, false);
+        assert!(cache.lookup_dns(ip).hostname.is_none());
+        assert!(cache.dns_age.is_empty() && cache.by_ip.is_empty());
+
+        // Cleanup must remove both retained records and their bounded indexes.
+        cache.insert_dns(ip, "expiry.test".to_string(), now, 300, false);
+        cache.maybe_cleanup(SystemTime::now() + Duration::from_secs(SNI_TTL_SECS + 1));
+        assert!(cache.by_flow.is_empty() && cache.by_ip.is_empty());
+        assert!(cache.dns_age.is_empty() && cache.flow_age.is_empty());
+        assert_eq!(cache.dns_entries, 0);
+        assert!(cache.sni_forgotten_before.is_some());
+        assert!(cache.dns_history_lost_at.is_some());
+    }
+
+    #[test]
+    fn cache_eviction_tracks_refreshed_names_whole_groups_and_live_flows() {
+        let now = SystemTime::now();
+        let shared = "192.0.2.1".parse().unwrap();
+        let refreshed = "192.0.2.2".parse().unwrap();
+        let next = "192.0.2.3".parse().unwrap();
+        let tuple = flow(shared, 443, 40001);
+        let mut cache = DomainCache::with_max_entries(3);
+        for (ip, name, age) in [
+            (shared, "old.test", 5),
+            (refreshed, "refreshed.test", 4),
+            (shared, "alias.test", 3),
+        ] {
+            cache.insert_dns(
+                ip,
+                name.to_string(),
+                now - Duration::from_secs(age),
+                300,
+                false,
+            );
+        }
+        cache.insert_sni(tuple, "secure.test".to_string(), now, false);
+        assert!(!cache.by_ip.contains_key(&shared));
+        assert_eq!(
+            cache.dns_age.len(),
+            1,
+            "both evicted aliases must leave the index"
+        );
+        assert!(cache.lookup_dns(shared).dns_incomplete);
+        assert_eq!(
+            cache.lookup_dns(refreshed).hostname.as_deref(),
+            Some("refreshed.test")
+        );
+
+        cache.insert_dns(refreshed, "refreshed.test".to_string(), now, 300, false);
+        cache.insert_dns(
+            next,
+            "next.test".to_string(),
+            now - Duration::from_secs(2),
+            300,
+            false,
+        );
+        cache.insert_dns(
+            shared,
+            "new.test".to_string(),
+            now - Duration::from_secs(1),
+            300,
+            false,
+        );
+        assert!(
+            !cache.by_ip.contains_key(&next),
+            "refresh must retire the old eviction age"
+        );
+        assert_eq!(
+            cache.lookup_dns(refreshed).hostname.as_deref(),
+            Some("refreshed.test")
+        );
+        assert!(cache.lookup_dns(shared).dns_incomplete);
+        assert!(cache.lookup_dns(shared).hostname.is_none());
+        assert_eq!(cache.dns_age.len() + cache.flow_age.len(), 3);
+        assert_eq!(
+            cache.lookup(tuple, 11, UNIX_EPOCH).hostname.as_deref(),
+            Some("secure.test")
+        );
+
+        let mut cache = DomainCache::with_max_entries(2);
+        let second = FlowKey {
+            local_port: 40002,
+            ..tuple
+        };
+        let third = FlowKey {
+            local_port: 40003,
+            ..tuple
+        };
+        cache.retire_flow(tuple, 11, now - Duration::from_secs(3));
+        cache.retire_flow(second, 22, now - Duration::from_secs(2));
+        cache.lookup(tuple, 11, UNIX_EPOCH);
+        cache.retire_flow(third, 33, now - Duration::from_secs(1));
+        assert!(cache.by_flow.contains_key(&tuple));
+        assert!(
+            !cache.by_flow.contains_key(&second),
+            "observed flow recency must affect eviction"
+        );
+        assert!(cache.by_flow.contains_key(&third));
+        assert_eq!(cache.flow_age.len(), 2);
     }
 
     #[test]
