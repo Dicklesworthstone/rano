@@ -302,7 +302,7 @@ e2e_assert_last_contains "--sqlite"
 # The seed above intentionally cannot establish a live observer.
 e2e_section "Real fresh/stale/ended activity with held sockets"
 python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "live status state matrix failed"
-import json,os,pathlib,signal,socket,sqlite3,statistics,subprocess,sys,time
+import datetime,json,os,pathlib,signal,socket,sqlite3,statistics,subprocess,sys,time
 binary=sys.argv[1];root=pathlib.Path(sys.argv[2])/'live-status';root.mkdir();database=root/'events.sqlite'
 code=r'''
 import ctypes,json,os,socket,sys
@@ -371,6 +371,42 @@ try:
     summary=next(row['summary'] for row in map(json.loads,(root/'monitor.jsonl').read_text().splitlines()) if 'summary' in row)
     assert summary['sqlite']['persisted']==summary['sqlite']['observed']==2 and not summary['sqlite']['failed'],'durable summary unhealthy'
     print('PASS live fresh2 -> stopped stale0 -> resumed fresh2 -> finalized ended0; history2 and physical sockets retained',flush=True)
+
+    # A killed observer retains its PID/start time until its parent collects it.
+    # Keep a long heartbeat deadline and deliberately leave it unreaped: timeout
+    # freshness alone must not make this regression pass.
+    database=root/'killed-observer.sqlite';name='killed-observer'
+    stdout=open(root/'killed-observer.jsonl','w');stderr=open(root/'killed-observer.stderr','w')
+    monitor=subprocess.Popen([binary,'--no-config','--pid',str(ready['pid']),'--no-descendants','--no-dns','--no-banner','--json',
+        '--interval-ms','60000','--sqlite',str(database),'--session-name',name],stdout=stdout,stderr=stderr)
+    await_state(['2','2','2',name,'fresh'],'before-kill')
+    with sqlite3.connect(database) as conn:
+        before=conn.execute('SELECT observer_pid,observer_start_time,last_poll_ts,active_at_poll,poll_valid,end_ts,interval_ms FROM sessions').fetchone()
+    assert before[0]==monitor.pid and before[3:]==(2,1,None,60000),before
+    os.kill(monitor.pid,signal.SIGKILL)
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        stat=pathlib.Path(f'/proc/{monitor.pid}/stat').read_text()
+        fields=stat[stat.rfind(')')+2:].split()
+        if fields[0]=='Z':break
+        time.sleep(.01)
+    else:raise AssertionError('killed observer did not become an unreaped zombie')
+    assert fields[19]==before[1],'fixture lost observer identity before liveness check'
+    age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(before[2].replace('Z','+00:00'))).total_seconds()
+    assert 0<=age<60,'heartbeat aged out instead of testing terminal observer liveness'
+    # Neither Popen.poll nor wait may run before this status query: both reap.
+    actual=status('killed-unreaped')
+    (root/'killed-observer-proof.json').write_text(json.dumps({'pid':monitor.pid,'state':fields[0],
+        'start_time':fields[19],'heartbeat_age_seconds':age,'interval_ms':before[6],'status':actual},indent=2))
+    assert actual==['0','2','2',name,'stale'],f'unreaped dead observer advertised current activity: {actual}'
+    with sqlite3.connect(database) as conn:
+        after=conn.execute('SELECT observer_pid,observer_start_time,last_poll_ts,active_at_poll,poll_valid,end_ts,interval_ms FROM sessions').fetchone()
+        assert after==before,'status rewrote the last published poll or fabricated finalization'
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE event='connect'").fetchone()[0]==2
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE event='close'").fetchone()[0]==0,'observer death fabricated network closes'
+    assert monitor.wait(timeout=5)==-signal.SIGKILL
+    stdout.close();stderr.close()
+    print('PASS SIGKILL unreaped observer: fresh heartbeat and matching PID/start rejected; stale0 with history2 retained',flush=True)
 
     # Keep the pressure case explicit instead of depending on how long100k
     # inserts happen to hold a write lock on this host.

@@ -9522,6 +9522,15 @@ fn read_proc_stat(pid: u32) -> Option<ProcStat> {
     (stat.identity.pid == pid).then_some(stat)
 }
 
+/// A terminal observer main thread cannot publish another poll, even while its
+/// unreaped PID and start time remain in procfs. This is deliberately separate
+/// from target identity: a target's leader may exit while its workers stay alive.
+#[cfg(not(target_os = "macos"))]
+fn read_live_observer_identity(pid: u32) -> Option<ProcessIdentity> {
+    let task = read_task_stat(Path::new(&format!("/proc/{pid}")), pid)?;
+    (!task.terminal).then_some(task.process.identity)
+}
+
 fn parse_proc_stat(content: &str) -> Option<ProcStat> {
     parse_proc_stat_fields(content).map(|(stat, _)| stat)
 }
@@ -10265,7 +10274,8 @@ fn parse_ipv6(hex: &str) -> Option<Ipv6Addr> {
 
 #[cfg(target_os = "macos")]
 use darwin_backend::{
-    collect_process_snapshot, process_exists, read_argv, read_proc_stat, scan_sockets,
+    collect_process_snapshot, process_exists, read_argv, read_live_observer_identity,
+    read_proc_stat, scan_sockets,
 };
 
 /// Native macOS observer (#45). Processes come from `proc_listallpids` and
@@ -10321,10 +10331,13 @@ mod darwin_backend {
     const KINFO_PROC_SIZE: usize = 648;
     const KP_START_SEC: usize = 0;
     const KP_START_USEC: usize = 8;
+    const KP_STAT: usize = 36;
     const KP_PID: usize = 40;
     const KP_COMM: usize = 243;
     const KP_COMM_LEN: usize = 17;
     const KP_PPID: usize = 296 + 264;
+    /// `extern_proc.p_stat` from xnu's `sys/proc.h`: awaiting parent collection.
+    const SZOMB: u8 = 5;
 
     fn ne_i32(record: &[u8], at: usize) -> Option<i32> {
         Some(i32::from_ne_bytes(record.get(at..at + 4)?.try_into().ok()?))
@@ -10488,6 +10501,18 @@ mod darwin_backend {
     }
 
     pub(super) fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+        decode_kinfo_proc(&read_kinfo_proc(pid)?, pid)
+    }
+
+    pub(super) fn read_live_observer_identity(pid: u32) -> Option<ProcessIdentity> {
+        let record = read_kinfo_proc(pid)?;
+        if record[KP_STAT] == SZOMB {
+            return None;
+        }
+        decode_kinfo_proc(&record, pid).map(|stat| stat.identity)
+    }
+
+    fn read_kinfo_proc(pid: u32) -> Option<[u8; KINFO_PROC_SIZE]> {
         let mut mib = [
             libc::CTL_KERN,
             libc::KERN_PROC,
@@ -10512,7 +10537,7 @@ mod darwin_backend {
         if status != 0 || size != KINFO_PROC_SIZE {
             return None;
         }
-        decode_kinfo_proc(&record, pid)
+        Some(record)
     }
 
     fn decode_kinfo_proc(record: &[u8], pid: u32) -> Option<ProcStat> {
@@ -12847,7 +12872,7 @@ fn current_session_activity(
         .parse::<u64>()
         .map_err(|_| "Invalid observer start time in session metadata".to_string())?;
     if activity.host.as_deref() != Some(hostname().as_str())
-        || read_proc_stat(pid).map(|stat| stat.identity)
+        || read_live_observer_identity(pid)
             != Some(ProcessIdentity {
                 pid,
                 start_time: start,
@@ -19728,6 +19753,86 @@ mod tests {
             )
             .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn current_status_rejects_unreaped_observer_before_heartbeat_timeout() {
+        struct ReapObserver(std::process::Child);
+        impl Drop for ReapObserver {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut observer = ReapObserver(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        let identity = read_proc_stat(observer.0.id()).unwrap().identity;
+        assert_eq!(read_live_observer_identity(identity.pid), Some(identity));
+        let mut conn = setup_test_db();
+        let mut ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        ctx.observer = Some(identity);
+        ctx.interval_ms = 60_000;
+        insert_session(&mut conn, &ctx).unwrap();
+        let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+        event.run_id = ctx.run_id.clone();
+        write_sqlite_batch(&mut conn, &[event]).unwrap();
+        let counters = SqliteCounters::default();
+        publish_session_poll(
+            &mut conn,
+            &SessionPoll {
+                run_id: ctx.run_id.clone(),
+                ts: now_rfc3339(),
+                active: 7,
+                valid: true,
+                domain_mode: "off".to_string(),
+            },
+            &counters,
+            None,
+        );
+        let before = get_status_data(&conn).unwrap();
+        assert_eq!((before.active, before.state), (7, Some("fresh")));
+
+        observer.0.kill().unwrap();
+        // Do not wait/try_wait here: collecting the zombie would hide the bug.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read_live_observer_identity(identity.pid).is_some() {
+            assert!(Instant::now() < deadline, "observer did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            read_proc_stat(identity.pid).map(|stat| stat.identity),
+            Some(identity),
+            "unreaped target identities must remain observable"
+        );
+        let status = get_status_data(&conn).unwrap();
+        assert_eq!(
+            (status.active, status.total, status.anthropic, status.state),
+            (0, 1, 1, Some("stale"))
+        );
+        let stored: (Option<String>, i64, bool) = conn
+            .query_row(
+                "SELECT end_ts,active_at_poll,poll_valid FROM sessions WHERE run_id=?1",
+                [&ctx.run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (None, 7, true));
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE event='close'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0,
+            "observer death must not fabricate network close events"
         );
     }
 
