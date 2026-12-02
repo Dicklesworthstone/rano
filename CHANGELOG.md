@@ -16,6 +16,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Expose observation and persistence quality in aggregate reports, including
+  empty sessions and runs that lost all event rows. Preserve unknown accounting
+  for unfinished/legacy history, distinguish full-session receipts from filtered
+  event counts, retain reversed-clock session bounds, and reject contradictory
+  persistence receipts before rendering a report.
 - Preserve independently verified new sockets during partial descriptor scans.
   Unrelated descriptor failures no longer hide every new endpoint of a process;
   uncertain attribution still refuses new observations, missing evidence cannot

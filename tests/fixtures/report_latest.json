@@ -33,6 +33,34 @@
       "provider": "anthropic"
     }
   ],
+  "quality": {
+    "degraded_sessions": 0,
+    "legacy_sessions": 0,
+    "observation": {
+      "accounted_sessions": 0,
+      "failed_sessions": 0,
+      "incomplete_polls": 0,
+      "observation_errors": 0,
+      "polls": 0,
+      "unavailable_sessions": 1
+    },
+    "scope": "full_sessions_overlapping_selection",
+    "sessions": 1,
+    "sqlite": {
+      "accounted_sessions": 0,
+      "failed_sessions": 0,
+      "metadata_lost": 0,
+      "observed": 0,
+      "persisted": 0,
+      "queue_lost": 0,
+      "unavailable_sessions": 1,
+      "write_lost": 0
+    },
+    "state": "unknown",
+    "unfinished_sessions": 0,
+    "unidentified_events": 0,
+    "unknown_sessions": 1
+  },
   "session": {
     "closes": 2,
     "connects": 3,

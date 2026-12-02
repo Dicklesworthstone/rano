@@ -13,6 +13,16 @@ Session
   SQLite persistence: final accounting unavailable
   Observation quality: final accounting unavailable
 
+Observation and Persistence Quality
+  State: unknown
+  Scope: full sessions overlapping selection; accounting is not clipped to the event window
+  Sessions: 1 (degraded=0, unknown=1, unfinished=0, legacy=0)
+  Events without run identity: 0
+  SQLite final accounting: available=0, unavailable=1, failed=0
+    observed=0 persisted=0 queue_lost=0 write_lost=0 metadata_lost=0
+  Observation final accounting: available=0, unavailable=1, failed=0
+    polls=0 incomplete_polls=0 observation_errors=0
+
 Summary
   Events:  5 total (3 connects, 2 closes)
   Observed connect-close balance: 1 (filtered history)

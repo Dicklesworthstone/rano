@@ -74,6 +74,43 @@ rano report --sqlite /path/to/rano.sqlite --latest
 
 ## Report Sections
 
+### Observation and Persistence Quality
+
+All reports include a top-level `quality` object and an **Observation and
+Persistence Quality** section in pretty output. Selection combines the distinct
+run identities of filtered events with overlapping session metadata. This keeps
+empty sessions and sessions that lost all their event rows visible.
+
+| State | Meaning |
+|-------|---------|
+| `degraded` | At least one selected final receipt records failure. |
+| `unknown` | A selected session lacks final accounting, or selected events lack run identity, and no available receipt records failure. |
+| `no_recorded_failures` | All selected sessions have final receipts without recorded failure. |
+| `no_selected_sessions` | The selection contains no sessions and no unidentified events. |
+
+The scope is `full_sessions_overlapping_selection`. Event counts retain the
+requested `[since, until)` filter; receipt counters cover their entire sessions.
+Session metadata uses normalized UTC endpoints. If a finalized session's clock
+moved backward, the earlier and later recorded endpoints conservatively bound
+overlap; this is selection metadata rather than an elapsed-time measurement.
+Unfinished sessions have an unknown end and remain explicitly unavailable.
+
+`sessions`, `degraded_sessions`, `unknown_sessions`, `unfinished_sessions`,
+`legacy_sessions` and `unidentified_events` describe selection and availability.
+Legacy identities are event run IDs with no matching session metadata. Older
+session metadata without receipts counts as unknown. Degraded and unknown counts
+can overlap when one final receipt records failure and another is unavailable.
+
+The `sqlite` and `observation` objects each report `accounted_sessions`,
+`unavailable_sessions` and `failed_sessions`. SQLite sums `observed`, `persisted`,
+`queue_lost`, `write_lost` and `metadata_lost`; observation sums `polls`,
+`incomplete_polls` and `observation_errors`. Unfinished sessions contribute no
+final counters, even if an imported archive contains stale receipts for them.
+All sums are checked for integer overflow. Readers reject contradictory SQLite
+accounting, including unreconciled observed/persisted/lost totals or a false
+`failed` flag alongside recorded loss. Detailed capture/PTR receipts remain in
+the selected session object.
+
 ### Session Info (when --run-id or --latest)
 
 ```
@@ -234,6 +271,7 @@ Shape outline; ellipses stand for data objects, not literal JSON values.
   "unbucketed_events": 0,
   "meta": {...},
   "providers": [...],
+  "quality": {...},
   "session": {...},
   "summary": {...},
   "top_domains": [...],

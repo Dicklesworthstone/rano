@@ -496,6 +496,7 @@ rano report --latest --color always
 
 **Report sections**
 
+- **Observation and Persistence Quality**: failed sessions, unavailable final accounting, and full-session observation and SQLite loss totals
 - **Session**: run ID, start/end times, duration, host, patterns
 - **Summary**: total events, connects, closes, filtered connect-close balance, observed event peak, and average/maximum valid close duration with sample count
 - **Providers**: event/connect/close counts and distinct observed domains and peer IPs per provider
@@ -528,6 +529,24 @@ report `observation: null` (final accounting unavailable). Reports remain read-o
 and reject corrupt health metadata. Observation quality describes recorded
 monitoring failures, separately from final stdout/file delivery and the limits
 of polling; it does not certify that every network connection was observed.
+
+Every report also includes aggregate `quality`, including reports without
+`--latest` or `--run-id`. A session that lost every event still contributes its
+recorded failure receipts. The state is `degraded` when a selected session has
+recorded failure, `unknown` when accounting is unavailable, `no_recorded_failures`
+when all selected final receipts are available without recorded failure, or
+`no_selected_sessions` when the selection contains no sessions or unidentified
+events. Legacy and unfinished sessions retain explicit unavailable counts;
+events without a run identity are counted separately.
+
+Quality receipts cover full sessions overlapping the selection, even when
+event metrics use a narrower time window. Selection includes both contributing
+event identities and overlapping session metadata, including empty sessions.
+Recorded UTC start/end times bound finalized sessions conservatively when a
+clock rollback reverses them. Receipt totals are never prorated to the window.
+Degraded and unknown session counts can overlap when one receipt records failure
+and another is missing. Contradictory persistence totals or invalid failure flags
+are rejected instead of being rendered as successful accounting.
 
 Connection counts, durations, peaks, endpoint rankings and ancestry connection counts exclude listener and bound-UDP lifetimes, including their `close` rows. Those observations and synthesized alerts remain in total events, provider event totals and hourly activity. Domain comparisons in `diff` likewise use known endpoint hostnames, so local socket or alert activity cannot manufacture a hostname change. Existing `provider_counts` and `session_summary` SQLite views adopt the corrected connection counts when monitoring next opens the database; stored observations are preserved.
 

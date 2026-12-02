@@ -131,6 +131,125 @@ event_count=$(sqlite3 "${SQLITE_PATH}" "SELECT COUNT(*) FROM events")
 session_count=$(sqlite3 "${SQLITE_PATH}" "SELECT COUNT(*) FROM sessions")
 e2e_info "Verified: ${event_count} events, ${session_count} sessions"
 
+e2e_section "Aggregate report retains known loss and unavailable session evidence"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "aggregate report quality accounting failed"
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+binary = sys.argv[1]
+root = Path(sys.argv[2]) / "report-quality"
+root.mkdir()
+database = root / "quality.sqlite"
+with sqlite3.connect(database) as conn:
+    conn.executescript("""
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY, ts TEXT NOT NULL, run_id TEXT,
+            event TEXT NOT NULL, provider TEXT NOT NULL, remote_ip TEXT,
+            remote_port INTEGER, domain TEXT
+        );
+        CREATE TABLE sessions (
+            run_id TEXT PRIMARY KEY, start_ts TEXT NOT NULL, end_ts TEXT,
+            host TEXT, user TEXT, patterns TEXT, connects INTEGER, closes INTEGER
+        );
+        CREATE TABLE session_sqlite_outcomes (
+            run_id TEXT PRIMARY KEY, observed INTEGER, persisted INTEGER,
+            queue_lost INTEGER, write_lost INTEGER, metadata_lost INTEGER, failed INTEGER
+        );
+        CREATE TABLE session_observation_outcomes (
+            run_id TEXT PRIMARY KEY, polls INTEGER, incomplete_polls INTEGER,
+            observation_errors INTEGER, failed INTEGER, pcap_json TEXT, ptr_json TEXT
+        );
+        INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+          ('healthy','2026-01-10T09:00:00Z','2026-01-10T11:00:00Z'),
+          ('lost','2026-01-10T10:00:00Z','2026-01-10T10:30:00Z'),
+          ('empty','2026-01-10T10:15:00Z','2026-01-10T10:16:00Z'),
+          ('unfinished','2026-01-10T08:00:00Z',NULL),
+          ('missing','2026-01-10T10:20:00Z','2026-01-10T10:25:00Z'),
+          ('outside','2026-01-10T12:00:00Z','2026-01-10T13:00:00Z');
+        INSERT INTO session_sqlite_outcomes VALUES
+          ('healthy',2,2,0,0,0,0), ('lost',5,0,2,3,1,1),
+          ('empty',0,0,0,0,0,0), ('outside',99,0,99,0,0,1);
+        INSERT INTO session_observation_outcomes VALUES
+          ('healthy',3,0,0,0,NULL,NULL), ('lost',7,2,3,1,NULL,NULL),
+          ('empty',1,0,0,0,NULL,NULL), ('outside',1,0,0,0,NULL,NULL);
+        INSERT INTO events(ts,run_id,event,provider,remote_ip,remote_port,domain) VALUES
+          ('2026-01-10T09:55:00Z','healthy','connect','openai','192.0.2.1',443,'api.example.test'),
+          ('2026-01-10T10:05:00Z','healthy','close','openai','192.0.2.1',443,'api.example.test'),
+          ('2026-01-10T10:30:00Z','legacy','connect','anthropic','192.0.2.2',443,'legacy.example.test'),
+          ('2026-01-10T10:32:00Z',NULL,'connect','unknown','192.0.2.3',443,NULL);
+    """)
+
+def run(label, options=(), *, success=True, pretty=False, executable=binary):
+    args = [executable, 'report', '--sqlite', str(database), *options]
+    args += ['--no-color'] if pretty else ['--json']
+    result = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    (root / f'{label}.stdout').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert (result.returncode == 0) == success, f'{label}: {result.returncode}: {result.stderr}'
+    return result
+
+window = ['--since', '2026-01-10T12:00:00+02:00', '--until', '2026-01-10T06:00:00-05:00']
+report = json.loads(run('window', window).stdout)
+quality = report['quality']
+assert report['summary']['total_events'] == 3, 'wrong clipped event count'
+assert quality['scope'] == 'full_sessions_overlapping_selection'
+assert quality['state'] == 'degraded', 'known losses disappeared behind ordinary aggregate counts'
+assert {key: quality[key] for key in ['sessions','degraded_sessions','unknown_sessions','unfinished_sessions','legacy_sessions','unidentified_events']} == {
+    'sessions': 6, 'degraded_sessions': 1, 'unknown_sessions': 3,
+    'unfinished_sessions': 1, 'legacy_sessions': 1, 'unidentified_events': 1,
+}, 'session selection, deduplication or unavailable evidence counts differ'
+assert quality['sqlite'] == {
+    'accounted_sessions': 3, 'unavailable_sessions': 3, 'failed_sessions': 1,
+    'observed': 7, 'persisted': 2, 'queue_lost': 2, 'write_lost': 3, 'metadata_lost': 1,
+}, 'full-session persistence receipts were clipped, omitted or counted twice'
+assert quality['observation'] == {
+    'accounted_sessions': 3, 'unavailable_sessions': 3, 'failed_sessions': 1,
+    'polls': 11, 'incomplete_polls': 2, 'observation_errors': 3,
+}, 'observation failures were hidden by aggregate selection'
+all_quality = json.loads(run('all').stdout)['quality']
+assert (all_quality['sessions'], all_quality['degraded_sessions'], all_quality['sqlite']['observed']) == (7, 2, 106)
+lost = json.loads(run('lost-empty-history', ['--run-id', 'lost', *window]).stdout)
+assert lost['summary']['total_events'] == 0 and lost['quality']['state'] == 'degraded', 'losing every row looked like a healthy empty session'
+empty = json.loads(run('healthy-empty', ['--run-id', 'empty']).stdout)['quality']
+assert empty['state'] == 'no_recorded_failures' and empty['sqlite']['accounted_sessions'] == 1
+unfinished = json.loads(run('unfinished', ['--run-id', 'unfinished']).stdout)['quality']
+assert unfinished['state'] == 'unknown' and unfinished['unfinished_sessions'] == 1
+assert unfinished['sqlite']['unavailable_sessions'] == unfinished['observation']['unavailable_sessions'] == 1
+legacy = json.loads(run('legacy', ['--run-id', 'legacy']).stdout)['quality']
+assert legacy['state'] == 'unknown' and legacy['legacy_sessions'] == 1
+outside = json.loads(run('empty-outside-window', ['--run-id', 'empty', '--since', '2026-01-10T12:00:00Z']).stdout)['quality']
+assert outside['state'] == 'no_selected_sessions' and outside['sessions'] == 0
+pretty = run('pretty-window', window, pretty=True).stdout
+for expected in ['Observation and Persistence Quality', 'State: degraded', 'unknown=3', 'write_lost=3', 'incomplete_polls=2', 'accounting is not clipped to the event window']:
+    assert expected in pretty, f'pretty report omitted {expected!r}'
+
+with sqlite3.connect(database) as conn:
+    conn.execute("INSERT INTO sessions(run_id,start_ts,end_ts) VALUES ('clock-rollback','2026-01-10T12:00:00Z','2026-01-10T11:00:00Z')")
+    conn.execute("INSERT INTO session_sqlite_outcomes VALUES ('clock-rollback',5,0,0,5,0,1)")
+    conn.execute("INSERT INTO session_observation_outcomes VALUES ('clock-rollback',2,0,0,0,NULL,NULL)")
+rollback = json.loads(run('clock-rollback', ['--run-id','clock-rollback','--since','2026-01-10T12:00:00Z','--until','2026-01-10T13:00:00Z']).stdout)
+assert rollback['summary']['total_events'] == 0 and rollback['quality']['sqlite']['write_lost'] == 5, 'clock rollback hid an eventless failed run starting inside the window'
+assert rollback['quality']['state'] == 'degraded' and rollback['quality']['sessions'] == 1
+for label, since, until in [('before','09:00:00Z','11:00:00Z'),('after','12:00:00.000000001Z','13:00:00Z')]:
+    outside = json.loads(run(f'clock-rollback-{label}', ['--run-id','clock-rollback','--since',f'2026-01-10T{since}','--until',f'2026-01-10T{until}']).stdout)['quality']
+    assert outside['state'] == 'no_selected_sessions', 'clock rollback polluted an unrelated window'
+
+baseline = os.environ.get('RANO_REPORT_QUALITY_BASELINE')
+if baseline:
+    previous = json.loads(run('baseline', window, executable=baseline).stdout)
+    assert 'quality' not in previous, 'baseline no longer discriminates missing aggregate quality'
+
+with sqlite3.connect(database) as conn:
+    conn.execute("UPDATE session_sqlite_outcomes SET observed=3,write_lost=1 WHERE run_id='healthy'")
+rejected = run('contradictory-receipt', window, success=False)
+assert not rejected.stdout and 'Inconsistent stored SQLite persistence accounting' in rejected.stderr, 'contradictory zero-failure receipt was reported as healthy'
+print('PASS aggregate quality: zero-row loss, full-session/window distinction, reversed clock bounds, empty and unfinished runs, missing receipts, legacy IDs, anonymous rows, pretty/JSON output and invalid receipt rejection', flush=True)
+PY
+
 e2e_section "Read legacy capture without migrating its schema"
 python3 - "${RANO_BIN}" "${SQLITE_PATH}" "${TMP_DIR}" <<'PY' || e2e_fail "legacy archive query changed history or lost data"
 import csv

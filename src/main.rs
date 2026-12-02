@@ -13448,6 +13448,11 @@ fn format_report_json(
         out.push_str("  },\n");
     }
 
+    // Aggregate reports need the same loss and visibility context as a single
+    // session, including runs whose failures left no surviving event rows.
+    let quality = query_report_quality(conn, filter)?;
+    out.push_str(&format!("  \"quality\": {},\n", quality.json()));
+
     // Summary statistics
     let summary = query_summary(conn, filter)?;
     out.push_str("  \"summary\": {\n");
@@ -13693,6 +13698,17 @@ fn output_report_pretty(
             None => println!("  Observation quality: final accounting unavailable"),
         }
     }
+
+    let quality = query_report_quality(conn, filter)?;
+    println!(
+        "\n{}",
+        if color {
+            "\x1b[1;36mObservation and Persistence Quality\x1b[0m"
+        } else {
+            "Observation and Persistence Quality"
+        }
+    );
+    print!("{}", quality.pretty());
 
     // Summary
     let summary = query_summary(conn, filter)?;
@@ -14326,6 +14342,54 @@ fn decode_sqlite_count(column: usize, stored: i64) -> rusqlite::Result<u64> {
     u64::try_from(stored).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, stored))
 }
 
+fn read_sqlite_outcome(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SqliteOutcome> {
+    let count = |offset| decode_sqlite_count(first + offset, row.get(first + offset)?);
+    let failed: i64 = row.get(first + 5)?;
+    if !matches!(failed, 0 | 1) {
+        return Err(rusqlite::Error::IntegralValueOutOfRange(first + 5, failed));
+    }
+    Ok(SqliteOutcome {
+        observed: count(0)?,
+        persisted: count(1)?,
+        queue_lost: count(2)?,
+        write_lost: count(3)?,
+        metadata_lost: count(4)?,
+        failed: failed == 1,
+        error: None,
+    })
+}
+
+fn validate_sqlite_outcome(outcome: &SqliteOutcome) -> Result<(), String> {
+    let accounted = outcome
+        .persisted
+        .checked_add(outcome.queue_lost)
+        .and_then(|count| count.checked_add(outcome.write_lost));
+    let lost = outcome.queue_lost > 0 || outcome.write_lost > 0 || outcome.metadata_lost > 0;
+    if accounted != Some(outcome.observed) || (lost && !outcome.failed) {
+        return Err("Inconsistent stored SQLite persistence accounting".to_string());
+    }
+    Ok(())
+}
+
+fn read_observation_outcome(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<ObservationOutcome> {
+    let count = |offset| decode_sqlite_count(first + offset, row.get(first + offset)?);
+    let failed: i64 = row.get(first + 3)?;
+    if !matches!(failed, 0 | 1) {
+        return Err(rusqlite::Error::IntegralValueOutOfRange(first + 3, failed));
+    }
+    Ok(ObservationOutcome {
+        polls: count(0)?,
+        incomplete_polls: count(1)?,
+        observation_errors: count(2)?,
+        failed: failed == 1,
+        pcap: row.get(first + 4)?,
+        ptr: row.get(first + 5)?,
+    })
+}
+
 /// History is untrusted input. Before embedding an optional health object in
 /// report JSON, require the same typed fields emitted by the monitor, without
 /// duplicate keys or a success flag that contradicts recorded capture loss.
@@ -14466,40 +14530,34 @@ fn query_observation_outcome(
             "SELECT polls,incomplete_polls,observation_errors,failed,pcap_json,ptr_json \
              FROM session_observation_outcomes WHERE run_id=?",
             [run_id],
-            |row| {
-                let count = |column| decode_sqlite_count(column, row.get(column)?);
-                let failed: i64 = row.get(3)?;
-                if !matches!(failed, 0 | 1) {
-                    return Err(rusqlite::Error::IntegralValueOutOfRange(3, failed));
-                }
-                Ok(ObservationOutcome {
-                    polls: count(0)?,
-                    incomplete_polls: count(1)?,
-                    observation_errors: count(2)?,
-                    failed: failed == 1,
-                    pcap: row.get(4)?,
-                    ptr: row.get(5)?,
-                })
-            },
+            |row| read_observation_outcome(row, 0),
         )
         .optional()
         .map_err(|error| format!("Failed to read observation accounting: {error}"))?;
     if let Some(outcome) = &outcome {
-        let mut failed = outcome.incomplete_polls > 0 || outcome.observation_errors > 0;
-        if let Some(json) = &outcome.pcap {
-            failed |= validate_observation_health_json(conn, json, "pcap")?;
-        }
-        if let Some(json) = &outcome.ptr {
-            failed |= validate_observation_health_json(conn, json, "ptr")?;
-        }
-        if outcome.incomplete_polls > outcome.polls
-            || outcome.observation_errors < outcome.incomplete_polls
-            || outcome.failed != failed
-        {
-            return Err("Inconsistent stored observation accounting".to_string());
-        }
+        validate_observation_outcome(conn, outcome)?;
     }
     Ok(outcome)
+}
+
+fn validate_observation_outcome(
+    conn: &Connection,
+    outcome: &ObservationOutcome,
+) -> Result<(), String> {
+    let mut failed = outcome.incomplete_polls > 0 || outcome.observation_errors > 0;
+    if let Some(json) = &outcome.pcap {
+        failed |= validate_observation_health_json(conn, json, "pcap")?;
+    }
+    if let Some(json) = &outcome.ptr {
+        failed |= validate_observation_health_json(conn, json, "ptr")?;
+    }
+    if outcome.incomplete_polls > outcome.polls
+        || outcome.observation_errors < outcome.incomplete_polls
+        || outcome.failed != failed
+    {
+        return Err("Inconsistent stored observation accounting".to_string());
+    }
+    Ok(())
 }
 
 fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>, String> {
@@ -14531,23 +14589,15 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
                         "SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed
                          FROM session_sqlite_outcomes WHERE run_id=?",
                         [run_id],
-                        |row| {
-                            let count = |column| decode_sqlite_count(column, row.get(column)?);
-                            Ok(SqliteOutcome {
-                                observed: count(0)?,
-                                persisted: count(1)?,
-                                queue_lost: count(2)?,
-                                write_lost: count(3)?,
-                                metadata_lost: count(4)?,
-                                failed: row.get(5)?,
-                                error: None,
-                            })
-                        },
+                        |row| read_sqlite_outcome(row, 0),
                     )
                     .optional()
                     .map_err(|error| {
                         format!("Failed to read SQLite persistence accounting: {error}")
                     })?;
+                if let Some(outcome) = &session.sqlite {
+                    validate_sqlite_outcome(outcome)?;
+                }
             }
             if session.end_ts.is_some() && table_exists(conn, "session_observation_outcomes")? {
                 session.observation = query_observation_outcome(conn, run_id)?;
@@ -14557,6 +14607,278 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(format!("Failed to query session: {}", e)),
     }
+}
+
+/// Final receipts cover a whole monitoring session, even when the event report
+/// selects a smaller time window. Keep availability separate from zero loss:
+/// an interrupted observer or a legacy archive cannot establish a clean run.
+#[derive(Default)]
+struct ReportQuality {
+    sessions: u64,
+    degraded_sessions: u64,
+    unknown_sessions: u64,
+    unfinished_sessions: u64,
+    legacy_sessions: u64,
+    unidentified_events: u64,
+    sqlite_accounted: u64,
+    sqlite_failed: u64,
+    sqlite: SqliteOutcome,
+    observation_accounted: u64,
+    observation_failed: u64,
+    observation: ObservationOutcome,
+}
+
+impl ReportQuality {
+    fn state(&self) -> &'static str {
+        if self.degraded_sessions > 0 {
+            "degraded"
+        } else if self.unknown_sessions > 0 || self.unidentified_events > 0 {
+            "unknown"
+        } else if self.sessions == 0 {
+            "no_selected_sessions"
+        } else {
+            "no_recorded_failures"
+        }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            "{{\"state\":\"{}\",\"scope\":\"full_sessions_overlapping_selection\",\"sessions\":{},\"degraded_sessions\":{},\"unknown_sessions\":{},\"unfinished_sessions\":{},\"legacy_sessions\":{},\"unidentified_events\":{},\"sqlite\":{{\"accounted_sessions\":{},\"unavailable_sessions\":{},\"failed_sessions\":{},\"observed\":{},\"persisted\":{},\"queue_lost\":{},\"write_lost\":{},\"metadata_lost\":{}}},\"observation\":{{\"accounted_sessions\":{},\"unavailable_sessions\":{},\"failed_sessions\":{},\"polls\":{},\"incomplete_polls\":{},\"observation_errors\":{}}}}}",
+            self.state(),
+            self.sessions,
+            self.degraded_sessions,
+            self.unknown_sessions,
+            self.unfinished_sessions,
+            self.legacy_sessions,
+            self.unidentified_events,
+            self.sqlite_accounted,
+            self.sessions - self.sqlite_accounted,
+            self.sqlite_failed,
+            self.sqlite.observed,
+            self.sqlite.persisted,
+            self.sqlite.queue_lost,
+            self.sqlite.write_lost,
+            self.sqlite.metadata_lost,
+            self.observation_accounted,
+            self.sessions - self.observation_accounted,
+            self.observation_failed,
+            self.observation.polls,
+            self.observation.incomplete_polls,
+            self.observation.observation_errors,
+        )
+    }
+
+    fn pretty(&self) -> String {
+        format!(
+            concat!(
+                "  State: {}\n",
+                "  Scope: full sessions overlapping selection; accounting is not clipped to the event window\n",
+                "  Sessions: {} (degraded={}, unknown={}, unfinished={}, legacy={})\n",
+                "  Events without run identity: {}\n",
+                "  SQLite final accounting: available={}, unavailable={}, failed={}\n",
+                "    observed={} persisted={} queue_lost={} write_lost={} metadata_lost={}\n",
+                "  Observation final accounting: available={}, unavailable={}, failed={}\n",
+                "    polls={} incomplete_polls={} observation_errors={}\n",
+            ),
+            self.state(),
+            self.sessions,
+            self.degraded_sessions,
+            self.unknown_sessions,
+            self.unfinished_sessions,
+            self.legacy_sessions,
+            self.unidentified_events,
+            self.sqlite_accounted,
+            self.sessions - self.sqlite_accounted,
+            self.sqlite_failed,
+            self.sqlite.observed,
+            self.sqlite.persisted,
+            self.sqlite.queue_lost,
+            self.sqlite.write_lost,
+            self.sqlite.metadata_lost,
+            self.observation_accounted,
+            self.sessions - self.observation_accounted,
+            self.observation_failed,
+            self.observation.polls,
+            self.observation.incomplete_polls,
+            self.observation.observation_errors,
+        )
+    }
+}
+
+fn add_quality_count(total: &mut u64, count: u64) -> Result<(), String> {
+    *total = total.checked_add(count).ok_or_else(|| {
+        "Report quality accounting exceeds the supported integer range".to_string()
+    })?;
+    Ok(())
+}
+
+fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<ReportQuality, String> {
+    let mut quality = ReportQuality::default();
+    let mut anonymous =
+        String::from("SELECT COUNT(*) FROM events WHERE (run_id IS NULL OR run_id='')");
+    let mut anonymous_params = Vec::new();
+    append_report_filter(&mut anonymous, &mut anonymous_params, filter);
+    quality.unidentified_events = conn
+        .query_row(
+            &anonymous,
+            rusqlite::params_from_iter(&anonymous_params),
+            |row| decode_sqlite_count(0, row.get(0)?),
+        )
+        .map_err(|error| format!("Failed to count events without run identity: {error}"))?;
+
+    let has_sessions = table_exists(conn, "sessions")?;
+    let has_sqlite = table_exists(conn, "session_sqlite_outcomes")?;
+    let has_observation = table_exists(conn, "session_observation_outcomes")?;
+    let mut selected = String::from("SELECT run_id FROM events WHERE 1=1");
+    let mut params = Vec::new();
+    append_report_filter(&mut selected, &mut params, filter);
+    selected.push_str(" AND run_id IS NOT NULL AND run_id<>''");
+    if has_sessions {
+        // Include sessions that lost every event, and legitimate empty sessions.
+        // An unfinished session has no established end: conservatively retain
+        // it when it could overlap, while reporting its accounting unavailable.
+        selected
+            .push_str(" UNION SELECT run_id FROM sessions WHERE run_id IS NOT NULL AND run_id<>''");
+        if let Some(run_id) = &filter.run_id {
+            selected.push_str(" AND run_id=?");
+            params.push(run_id.clone());
+        }
+        if let Some(since) = &filter.since {
+            // Wall-clock correction can put a finalized end before its start.
+            // Their normalized minimum/maximum conservatively bound the two
+            // recorded endpoints; assuming a forward clock would hide even
+            // sessions that started inside the requested window and lost all
+            // events. These bounds are not an elapsed-duration measurement.
+            selected.push_str(
+                " AND (end_ts IS NULL OR MAX(rano_utc(start_ts),rano_utc(end_ts))>=rano_utc(?))",
+            );
+            params.push(since.clone());
+        }
+        if let Some(until) = &filter.until {
+            selected.push_str(
+                " AND (CASE WHEN end_ts IS NULL THEN rano_utc(start_ts) \
+                 ELSE MIN(rano_utc(start_ts),rano_utc(end_ts)) END)<rano_utc(?)",
+            );
+            params.push(until.clone());
+        }
+    }
+    let metadata = if has_sessions {
+        "s.run_id,s.end_ts"
+    } else {
+        "NULL,NULL"
+    };
+    let sqlite = if has_sqlite {
+        "p.run_id,p.observed,p.persisted,p.queue_lost,p.write_lost,p.metadata_lost,p.failed"
+    } else {
+        "NULL,NULL,NULL,NULL,NULL,NULL,NULL"
+    };
+    let observation = if has_observation {
+        "o.run_id,o.polls,o.incomplete_polls,o.observation_errors,o.failed,o.pcap_json,o.ptr_json"
+    } else {
+        "NULL,NULL,NULL,NULL,NULL,NULL,NULL"
+    };
+    // UNION deduplicates sessions that contribute both metadata and event rows.
+    // Legacy archives without a sessions table also need DISTINCT. Stream the
+    // resulting rows so the Rust side retains only fixed-size aggregate counts.
+    let mut sql = format!(
+        "WITH selected AS ({selected}) \
+         SELECT chosen.run_id,{metadata},{sqlite},{observation} \
+         FROM (SELECT DISTINCT run_id FROM selected) chosen"
+    );
+    if has_sessions {
+        sql.push_str(" LEFT JOIN sessions s ON s.run_id=chosen.run_id");
+    }
+    if has_sqlite {
+        sql.push_str(" LEFT JOIN session_sqlite_outcomes p ON p.run_id=chosen.run_id");
+    }
+    if has_observation {
+        sql.push_str(" LEFT JOIN session_observation_outcomes o ON o.run_id=chosen.run_id");
+    }
+    sql.push_str(" ORDER BY chosen.run_id");
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|error| format!("Failed to prepare report quality: {error}"))?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(&params))
+        .map_err(|error| format!("Failed to query report quality: {error}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("Failed to read report quality: {error}"))?
+    {
+        let run_id: String = row
+            .get(0)
+            .map_err(|error| format!("Failed to read report quality run identity: {error}"))?;
+        let row_error =
+            |error| format!("Invalid quality accounting for session '{run_id}': {error}");
+        let metadata: Option<String> = row.get(1).map_err(row_error)?;
+        let end: Option<String> = row.get(2).map_err(row_error)?;
+        add_quality_count(&mut quality.sessions, 1)?;
+        if metadata.is_none() || end.is_none() {
+            add_quality_count(&mut quality.unknown_sessions, 1)?;
+            if metadata.is_none() {
+                add_quality_count(&mut quality.legacy_sessions, 1)?;
+            } else {
+                add_quality_count(&mut quality.unfinished_sessions, 1)?;
+            }
+            continue;
+        }
+
+        let sqlite_present = row
+            .get::<_, Option<String>>(3)
+            .map_err(row_error)?
+            .is_some();
+        let observation_present = row
+            .get::<_, Option<String>>(10)
+            .map_err(row_error)?
+            .is_some();
+        let mut degraded = false;
+        if sqlite_present {
+            let outcome = read_sqlite_outcome(row, 4).map_err(row_error)?;
+            validate_sqlite_outcome(&outcome).map_err(|error| {
+                format!("Invalid quality accounting for session '{run_id}': {error}")
+            })?;
+            add_quality_count(&mut quality.sqlite_accounted, 1)?;
+            add_quality_count(&mut quality.sqlite_failed, u64::from(outcome.failed))?;
+            for (total, count) in [
+                (&mut quality.sqlite.observed, outcome.observed),
+                (&mut quality.sqlite.persisted, outcome.persisted),
+                (&mut quality.sqlite.queue_lost, outcome.queue_lost),
+                (&mut quality.sqlite.write_lost, outcome.write_lost),
+                (&mut quality.sqlite.metadata_lost, outcome.metadata_lost),
+            ] {
+                add_quality_count(total, count)?;
+            }
+            degraded |= outcome.failed;
+        }
+        if observation_present {
+            let outcome = read_observation_outcome(row, 11).map_err(row_error)?;
+            validate_observation_outcome(conn, &outcome).map_err(|error| {
+                format!("Invalid quality accounting for session '{run_id}': {error}")
+            })?;
+            add_quality_count(&mut quality.observation_accounted, 1)?;
+            add_quality_count(&mut quality.observation_failed, u64::from(outcome.failed))?;
+            for (total, count) in [
+                (&mut quality.observation.polls, outcome.polls),
+                (
+                    &mut quality.observation.incomplete_polls,
+                    outcome.incomplete_polls,
+                ),
+                (
+                    &mut quality.observation.observation_errors,
+                    outcome.observation_errors,
+                ),
+            ] {
+                add_quality_count(total, count)?;
+            }
+            degraded |= outcome.failed;
+        }
+        add_quality_count(&mut quality.degraded_sessions, u64::from(degraded))?;
+        add_quality_count(
+            &mut quality.unknown_sessions,
+            u64::from(!sqlite_present || !observation_present),
+        )?;
+    }
+    Ok(quality)
 }
 
 fn query_summary(conn: &Connection, filter: &ReportFilter) -> Result<SummaryStats, String> {
@@ -21062,6 +21384,354 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("failed to open in-memory db");
         init_sqlite(&mut conn).expect("failed to init schema");
         conn
+    }
+
+    #[test]
+    fn aggregate_report_exposes_known_losses_even_without_durable_events() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            2,
+            0,
+            &SqliteOutcome {
+                observed: 2,
+                write_lost: 2,
+                failed: true,
+                ..SqliteOutcome::default()
+            },
+            &ObservationOutcome {
+                polls: 3,
+                incomplete_polls: 1,
+                observation_errors: 2,
+                failed: true,
+                ..ObservationOutcome::default()
+            },
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
+        let state: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.quality.state')",
+                [&report],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state.as_deref(), Some("degraded"));
+        let counts: (i64, i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.summary.total_events'), \
+                 json_extract(?1,'$.quality.sessions'), \
+                 json_extract(?1,'$.quality.degraded_sessions'), \
+                 json_extract(?1,'$.quality.sqlite.write_lost'), \
+                 json_extract(?1,'$.quality.observation.incomplete_polls'), \
+                 json_extract(?1,'$.quality.observation.observation_errors')",
+                [&report],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 1, 1, 2, 1, 2));
+    }
+
+    #[test]
+    fn report_quality_deduplicates_sessions_and_preserves_unknown_accounting() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('healthy','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('degraded','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('unfinished','2026-01-01T00:00:00Z',NULL),
+             ('missing-receipts','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z');
+             INSERT INTO session_sqlite_outcomes VALUES
+             ('healthy',2,2,0,0,0,0), ('degraded',4,2,1,1,1,1),
+             ('unfinished',99,99,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES
+             ('healthy',3,0,0,0,NULL,NULL), ('degraded',5,1,2,1,NULL,NULL),
+             ('unfinished',99,0,0,0,NULL,NULL);
+             INSERT INTO events(ts,run_id,event,provider) VALUES
+             ('2026-01-01T00:01:00Z','healthy','connect','openai'),
+             ('2026-01-01T00:02:00Z','healthy','close','openai'),
+             ('2026-01-01T00:01:00Z','legacy','connect','anthropic'),
+             ('2026-01-01T00:02:00Z','legacy','close','anthropic'),
+             ('2026-01-01T00:01:00Z',NULL,'connect','unknown'),
+             ('2026-01-01T00:01:00Z','','connect','unknown');",
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!(quality.state(), "degraded");
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.degraded_sessions,
+                quality.unknown_sessions,
+                quality.unfinished_sessions,
+                quality.legacy_sessions,
+                quality.unidentified_events,
+            ),
+            (5, 1, 3, 1, 1, 2)
+        );
+        assert_eq!(
+            (
+                quality.sqlite_accounted,
+                quality.sqlite_failed,
+                quality.sqlite.observed,
+                quality.sqlite.persisted,
+                quality.sqlite.queue_lost,
+                quality.sqlite.write_lost,
+                quality.sqlite.metadata_lost,
+            ),
+            (2, 1, 6, 4, 1, 1, 1)
+        );
+        assert_eq!(
+            (
+                quality.observation_accounted,
+                quality.observation_failed,
+                quality.observation.polls,
+                quality.observation.incomplete_polls,
+                quality.observation.observation_errors,
+            ),
+            (2, 1, 8, 1, 2)
+        );
+        let json = quality.json();
+        let unavailable: (i64, i64) = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.sqlite.unavailable_sessions'), \
+                 json_extract(?1,'$.observation.unavailable_sessions')",
+                [&json],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(unavailable, (3, 3));
+        let pretty = quality.pretty();
+        assert!(pretty.contains("State: degraded"));
+        assert!(pretty.contains("unknown=3"));
+        assert!(pretty.contains("queue_lost=1 write_lost=1 metadata_lost=1"));
+        assert!(pretty.contains("accounting is not clipped to the event window"));
+    }
+
+    #[test]
+    fn report_quality_window_includes_empty_overlaps_and_uses_full_session_counts() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('overlap','2026-01-01T09:00:00Z','2026-01-01T11:00:00Z'),
+             ('end-at-start','2026-01-01T09:00:00Z','2026-01-01T10:00:00Z'),
+             ('before','2026-01-01T08:00:00Z','2026-01-01T09:59:59.999999999Z'),
+             ('start-at-end','2026-01-01T11:00:00Z','2026-01-01T12:00:00Z'),
+             ('event-outside-metadata','2026-01-01T08:00:00Z','2026-01-01T09:00:00Z'),
+             ('unfinished','2026-01-01T08:00:00Z',NULL),
+             ('future-unfinished','2026-01-01T12:00:00Z',NULL);
+             INSERT INTO session_sqlite_outcomes VALUES
+             ('overlap',100,100,0,0,0,0), ('end-at-start',1,1,0,0,0,0),
+             ('event-outside-metadata',3,3,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES
+             ('overlap',10,0,0,0,NULL,NULL), ('end-at-start',1,0,0,0,NULL,NULL),
+             ('event-outside-metadata',3,0,0,0,NULL,NULL);
+             INSERT INTO events(ts,run_id,event,provider) VALUES
+             ('2026-01-01T10:30:00Z','event-outside-metadata','connect','openai');",
+        )
+        .unwrap();
+        let mut filter = ReportFilter {
+            run_id: None,
+            since: Some("2026-01-01T12:00:00+02:00".to_string()),
+            until: Some("2026-01-01T06:00:00-05:00".to_string()),
+        };
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!(quality.state(), "unknown");
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.unknown_sessions,
+                quality.unfinished_sessions
+            ),
+            (4, 1, 1)
+        );
+        assert_eq!(
+            (quality.sqlite_accounted, quality.sqlite.observed),
+            (3, 104)
+        );
+        assert_eq!(quality.observation.polls, 14);
+        let scope: String = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.scope')",
+                [quality.json()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scope, "full_sessions_overlapping_selection");
+
+        filter.run_id = Some("overlap".to_string());
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!(quality.state(), "no_recorded_failures");
+        assert_eq!((quality.sessions, quality.sqlite.observed), (1, 100));
+        filter.run_id = Some("start-at-end".to_string());
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!(quality.state(), "no_selected_sessions");
+        assert_eq!(quality.sessions, 0);
+    }
+
+    #[test]
+    fn report_quality_distinguishes_empty_history_from_legacy_and_anonymous_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch("CREATE TABLE events(ts TEXT,run_id TEXT);")
+            .unwrap();
+        let mut filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        assert_eq!(
+            query_report_quality(&conn, &filter).unwrap().state(),
+            "no_selected_sessions"
+        );
+        conn.execute_batch(
+            "INSERT INTO events VALUES ('2026-01-01T00:00:00Z',NULL),
+             ('2026-01-01T00:00:00Z','');",
+        )
+        .unwrap();
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!(quality.state(), "unknown");
+        assert_eq!((quality.sessions, quality.unidentified_events), (0, 2));
+        conn.execute_batch(
+            "INSERT INTO events VALUES ('2026-01-01T00:00:00Z','legacy'),
+             ('2026-01-01T00:00:01Z','legacy');",
+        )
+        .unwrap();
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.legacy_sessions,
+                quality.unknown_sessions
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (quality.sqlite_accounted, quality.observation_accounted),
+            (0, 0)
+        );
+        filter.run_id = Some("legacy".to_string());
+        let quality = query_report_quality(&conn, &filter).unwrap();
+        assert_eq!((quality.sessions, quality.unidentified_events), (1, 0));
+    }
+
+    #[test]
+    fn report_quality_keeps_reversed_wall_clock_sessions_in_their_recorded_bounds() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('clock-rollback','2026-01-01T12:00:00Z','2026-01-01T11:00:00Z');
+             INSERT INTO session_sqlite_outcomes VALUES ('clock-rollback',5,0,0,5,0,1);
+             INSERT INTO session_observation_outcomes VALUES ('clock-rollback',2,0,0,0,NULL,NULL);",
+        )
+        .unwrap();
+        for (since, until, selected) in [
+            ("10:00:00Z", "11:00:00Z", false),
+            ("11:00:00Z", "11:30:00Z", true),
+            ("11:30:00Z", "12:00:00Z", true),
+            ("12:00:00Z", "13:00:00Z", true),
+            ("12:00:00.000000001Z", "13:00:00Z", false),
+            ("13:00:00Z", "14:00:00Z", false),
+        ] {
+            let filter = ReportFilter {
+                run_id: None,
+                since: Some(format!("2026-01-01T{since}")),
+                until: Some(format!("2026-01-01T{until}")),
+            };
+            let quality = query_report_quality(&conn, &filter).unwrap();
+            assert_eq!(quality.sessions, u64::from(selected), "{since} .. {until}");
+            assert_eq!(quality.sqlite.write_lost, if selected { 5 } else { 0 });
+            assert_eq!(
+                quality.state(),
+                if selected {
+                    "degraded"
+                } else {
+                    "no_selected_sessions"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn report_quality_rejects_inconsistent_receipts_and_aggregate_overflow() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('healthy','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z');
+             INSERT INTO session_sqlite_outcomes VALUES ('healthy',2,2,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES ('healthy',2,0,0,0,NULL,NULL);",
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        assert_eq!(
+            query_report_quality(&conn, &filter).unwrap().state(),
+            "no_recorded_failures"
+        );
+        for corrupt in [
+            "observed=3",
+            "persisted=3",
+            "observed=3,queue_lost=1",
+            "observed=3,write_lost=1",
+            "metadata_lost=1",
+            "failed=2",
+            "observed=-1",
+            "observed=0,persisted=9223372036854775807,queue_lost=9223372036854775807,write_lost=9223372036854775807,failed=1",
+        ] {
+            conn.execute_batch("SAVEPOINT corrupt_quality").unwrap();
+            conn.execute(&format!("UPDATE session_sqlite_outcomes SET {corrupt}"), [])
+                .unwrap();
+            assert!(
+                format_report_json(&conn, &filter, 5, true, true).is_err(),
+                "accepted {corrupt}"
+            );
+            assert!(
+                query_session(&conn, "healthy").is_err(),
+                "single-session report accepted {corrupt}"
+            );
+            conn.execute_batch("ROLLBACK TO corrupt_quality; RELEASE corrupt_quality")
+                .unwrap();
+        }
+        conn.execute_batch("UPDATE session_observation_outcomes SET incomplete_polls=1")
+            .unwrap();
+        assert!(query_report_quality(&conn, &filter).is_err());
+        conn.execute_batch(
+            "UPDATE session_observation_outcomes SET incomplete_polls=0;
+             INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('large-a','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('large-b','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z');
+             INSERT INTO session_sqlite_outcomes VALUES
+             ('large-a',9223372036854775807,9223372036854775807,0,0,0,0),
+             ('large-b',9223372036854775807,9223372036854775807,0,0,0,0);",
+        )
+        .unwrap();
+        let error = query_report_quality(&conn, &filter).err().unwrap();
+        assert!(error.contains("supported integer range"), "{error}");
     }
 
     #[test]
