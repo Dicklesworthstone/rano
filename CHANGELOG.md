@@ -16,6 +16,15 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Preserve independently verified new sockets during partial descriptor scans.
+  Unrelated descriptor failures no longer hide every new endpoint of a process;
+  uncertain attribution still refuses new observations, missing evidence cannot
+  close prior episodes, and incomplete polls cannot establish concurrency alerts
+  or peaks. Final task validation drops private sockets of vanished/reused tasks.
+- Measure observed socket lifetimes, live-statistics rotation and SQLite flush
+  intervals with monotonic time. Wall-clock steps no longer create false
+  long-duration alerts, discard elapsed duration samples or pause live views;
+  recorded timestamps and packet-capture correlation retain wall-clock time.
 - Keep hostname-cache eviction responsive under sustained capture diversity.
   Bounded age indexes replace a full-cache scan per inserted mapping while
   retaining whole DNS candidate groups, ambiguity history and socket-reuse

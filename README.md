@@ -162,6 +162,9 @@ thread identities remain verified. An unreadable unrelated descriptor therefore
 does not hide every other socket in the process. Uncertain process, ancestry or
 provider metadata still prevents new attribution, and incomplete polls cannot
 establish concurrent thresholds or a new active-connection peak.
+Socket evidence retains one supporting task per distinct inode. If that task
+disappears, changes identity or becomes terminal before validation completes,
+its provisional socket evidence is deferred to a later poll.
 
 The running observer always excludes its own PID from monitored targets, including explicit PID selection and descendant expansion. Its `--pattern` arguments and PTR lookup sockets therefore cannot create apparent AI traffic. Monitored parents, siblings and other descendants remain observable.
 
@@ -501,6 +504,13 @@ rano report --latest --color always
 - **Hourly Activity**: UTC hour bins with event counts per provider
 
 All report sections use one database read snapshot. JSON schema `meta.version = "2.0"` labels filtered metrics separately from full-session metadata. Durations include only nonnegative integer `duration_ms` values on close rows; absent samples produce `null`, while a measured zero remains zero. Domain/IP counts exclude unknown domains and absent peer addresses. Count ties sort by name, and an IP with several known domains uses the alphabetically first as its display representative.
+
+Observed socket durations use a monotonic clock. Adjusting the system date or
+time does not inflate duration alerts or erase a close's elapsed-time sample.
+Live-statistics rotation and SQLite batch-flush deadlines also use elapsed time.
+Event timestamps and capture correlation retain wall-clock time; timestamps
+across a clock adjustment can therefore be nonmonotonic even when the measured
+duration is valid.
 
 Completed sessions also retain `session.observation`: total `polls`,
 `incomplete_polls`, `observation_errors`, a `failed` flag, and optional `pcap` and

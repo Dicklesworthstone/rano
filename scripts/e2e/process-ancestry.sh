@@ -1705,6 +1705,12 @@ ssize_t readlink(const char *path,char *buffer,size_t size) {
     const char *low=getenv("RANO_TEST_FD_LOW");
     const char *high=getenv("RANO_TEST_FD_HIGH");
     const char *release=getenv("RANO_TEST_FD_RELEASE");
+    const char *fail=getenv("RANO_TEST_FD_FAIL");
+    if (fail && low && !strcmp(path,low) && !access(fail,F_OK)) {
+        mark(getenv("RANO_TEST_FD_FAIL_PROBE"),'F');
+        errno=EACCES;
+        return -1;
+    }
     int selected=armed && !access(armed,F_OK);
     if (selected && low && !strcmp(path,low)) {
         if (!paused) mark(getenv("RANO_TEST_FD_LOW_PROBE"),'L');
@@ -1737,15 +1743,18 @@ low=os.open('/dev/null',os.O_RDONLY)
 server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
 original=socket.create_connection(server.getsockname());peer,_=server.accept();server.close()
 os.dup2(original.fileno(),100);original.close();client=socket.socket(fileno=100)
-progress=0;moved=False
+progress=0;moved=False;extra=[]
 def proof():
     global progress
     client.sendall(b'held');assert peer.recv(4)==b'held'
     peer.sendall(b'live');assert client.recv(4)==b'live'
+    for other_client,other_peer in extra:
+        other_client.sendall(b'held');assert other_peer.recv(4)==b'held'
+        other_peer.sendall(b'live');assert other_client.recv(4)==b'live'
     progress+=1
 def state(kind):
     stat=open('/proc/self/stat').read();fields=stat.rsplit(')',1)[1].split()
-    sockets=[] if client is None else [client,peer]
+    sockets=([] if client is None else [client,peer])+[sock for pair in extra for sock in pair]
     return {'kind':kind,'pid':os.getpid(),'start_time':fields[19],
         'tasks':sorted(map(int,os.listdir('/proc/self/task'))),'low_fd':low,
         'fd':None if client is None else client.fileno(),
@@ -1760,14 +1769,23 @@ try:
             assert not moved and client.fileno()==100
             os.dup2(100,low);os.close(client.detach());client=socket.socket(fileno=low);moved=True
             proof()
+        elif command=='extra':
+            listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+            other_client=socket.create_connection(listener.getsockname());other_peer,_=listener.accept()
+            listener.close();extra.append((other_client,other_peer));proof()
         elif command=='proof':proof()
         elif command=='close':
             client.close();peer.close();client=None;peer=None
+            for pair in extra:
+                for sock in pair:sock.close()
+            extra.clear()
         elif command=='quit':break
         else:raise AssertionError(command)
         print(json.dumps(state(command)),flush=True)
 finally:
     if client is not None:client.close();peer.close()
+    for pair in extra:
+        for sock in pair:sock.close()
     if not moved:os.close(low)
 '''
 
@@ -1912,9 +1930,138 @@ def exercise(executable,label,repaired):
         (case/'holder.stderr').write_text(holder.stderr.read())
         holder.stdin.close();holder.stdout.close();holder.stderr.close()
 
+def exercise_partial(executable,label,repaired):
+    executable=str(Path(executable).resolve(strict=True))
+    case=root/label;case.mkdir();database=case/'events.sqlite'
+    holder=subprocess.Popen(['python3','-u','-c',holder_code,'claude'],executable=sys.executable,
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+    monitor=None;failure=case/'fail-unrelated-fd';probe=case/'failed-reads'
+    result={'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),'repaired':repaired}
+    def receive():
+        assert select.select([holder.stdout],[],[],10)[0], f'{label}: holder did not respond'
+        line=holder.stdout.readline();assert line, f'{label}: holder exited unexpectedly'
+        return json.loads(line)
+    def command(value):
+        holder.stdin.write(value+'\n');holder.stdin.flush();return receive()
+    def records(path):
+        if not path.exists():return []
+        return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')]
+    def events(kind):return [row for row in records(case/'stdout.jsonl') if row.get('event')==kind]
+    def alerts():return [row for row in records(case/'stdout.jsonl') if row.get('type')=='alert']
+    def failed_reads():return probe.stat().st_size if probe.exists() else 0
+    def poll():
+        with sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=1) as conn:
+            return conn.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+    def stored_connects():
+        with sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=1) as conn:
+            return conn.execute("SELECT COUNT(*) FROM events WHERE event='connect'").fetchone()[0]
+    def wait_until(predicate,description):
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            assert monitor.poll() is None, f'{label}: observer exited before {description}'
+            try:
+                if predicate():return
+            except sqlite3.OperationalError:pass
+            time.sleep(.01)
+        raise AssertionError(f'{label}: timed out waiting for {description}; '+(case/'stderr').read_text())
+    try:
+        ready=receive();result['ready']=ready
+        assert ready['pid']==holder.pid and ready['tasks']==[holder.pid] and len(ready['inodes'])==2
+        unrelated=f'/proc/{holder.pid}/task/{holder.pid}/fd/{ready["low_fd"]}'
+        assert os.readlink(unrelated)=='/dev/null', 'failure must affect an unrelated non-socket descriptor'
+        environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_FD_LOW=unrelated,
+            RANO_TEST_FD_FAIL=str(failure),RANO_TEST_FD_FAIL_PROBE=str(probe))
+        argv=[executable,'--no-config','--pid',str(holder.pid),'--no-descendants','--no-dns',
+            '--no-banner','--json','--interval-ms','100','--stats-interval-ms','0',
+            '--db-batch-size','1','--db-flush-ms','10','--sqlite',str(database),
+            '--log-file',str(case/'file.jsonl'),'--log-format','json',
+            '--alert-max-connections','3','--alert-max-per-provider','3','--alert-cooldown-ms','60000']
+        result['command']=argv
+        with (case/'stdout.jsonl').open('w') as output,(case/'stderr').open('w') as errors:
+            monitor=subprocess.Popen(argv,stdout=output,stderr=errors,env=environment)
+            wait_until(lambda:len(events('connect'))==2 and poll()[1:]==(2,1),'initial held endpoints')
+            failure.write_text('keep one unrelated descriptor unreadable')
+            wait_until(lambda:failed_reads()>=2 and poll()[1:]==(2,0),'persistent partial descriptor scans')
+            initial_failures=failed_reads()
+            expanded=command('extra');result['expanded']=expanded
+            assert len(set(expanded['inodes']))==4 and set(ready['inodes'])<set(expanded['inodes'])
+            assert expanded['start_time']==ready['start_time'] and expanded['tasks']==ready['tasks']
+            expected=4 if repaired else 2
+            wait_until(lambda:failed_reads()>=initial_failures+3 and len(events('connect'))==expected
+                and poll()[1:]==(expected,0) and stored_connects()==expected,
+                'new verified endpoints during repeated incomplete polls')
+            assert not events('close'), 'partial ownership invented a close of a held socket'
+            assert not alerts(), 'incomplete ownership supplied a concurrency threshold proof'
+            live=events('connect')
+            assert {json.loads(row['ownership_json'])['inode'] for row in live}==set(
+                expanded['inodes'] if repaired else ready['inodes'])
+            assert all(row['pid']==holder.pid and row['provider']=='anthropic' for row in live)
+            result.update(partial_poll=poll(),partial_connects=len(live),partial_failed_reads=failed_reads())
+            assert len([row for row in records(case/'file.jsonl') if row.get('event')=='connect'])==expected
+
+            # Restore only descriptor visibility. The same four live sockets
+            # now establish concurrency, without reopening previously observed
+            # endpoints or retroactively treating incomplete polls as complete.
+            failure.rename(case/'failure-retired')
+            wait_until(lambda:poll()[1:]==(4,1) and len(events('connect'))==4
+                and stored_connects()==4 and len(alerts())==2,'complete observation recovery')
+            proof=command('proof');result['proof_after_recovery']=proof
+            assert proof['inodes']==expanded['inodes'] and proof['endpoints']==expanded['endpoints']
+            assert proof['payload_roundtrips']>expanded['payload_roundtrips']
+            assert not events('close')
+            command('close')
+            wait_until(lambda:len(events('close'))==4 and poll()[1:]==(0,1),'real endpoint closures')
+            monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+        live=records(case/'stdout.jsonl');summaries=[row['summary'] for row in live if 'summary' in row]
+        assert len(summaries)==1
+        summary=summaries[0];result.update(summary=summary,exit_code=monitor.returncode)
+        assert (summary['connects'],summary['closes'],summary['active'],summary['peak_active'])==(4,4,0,4), summary
+        assert summary['incomplete_polls']>=5 and summary['observation_errors']>=5
+        assert summary['observation_failed'] and monitor.returncode==1
+        assert not summary['log_failed'] and not summary['stdout_failed']
+        durable=summary['sqlite']
+        assert (durable['observed'],durable['persisted'],durable['queue_lost'],durable['write_lost'],durable['metadata_lost'])==(10,10,0,0,0)
+        assert not durable['failed'] and summary['alerts']==2
+        observed=[row for row in live if row.get('event') in ('connect','close')]
+        assert len(observed)==8 and [row for row in records(case/'file.jsonl') if row.get('event') in ('connect','close')]==observed
+        episodes={}
+        for row in observed:
+            owner=json.loads(row['ownership_json'])
+            assert owner['pid']==owner['root_pid']==holder.pid and owner['inode'] in expanded['inodes']
+            episodes.setdefault(owner['observation_id'],[]).append(row['event'])
+        assert len(episodes)==4 and all(events==['connect','close'] for events in episodes.values())
+        with sqlite3.connect(database) as conn:
+            stored=conn.execute("SELECT event,pid,provider,ownership_json FROM events WHERE event IN ('connect','close') ORDER BY id").fetchall()
+            assert len(stored)==8
+            for row,event in zip(stored,observed):
+                assert row[:3]==(event['event'],holder.pid,'anthropic') and json.loads(row[3])==json.loads(event['ownership_json'])
+            assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(10,10,0,0,0,0)
+            assert conn.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()==(0,1)
+            assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+        result['passed']=True;(case/'result.json').write_text(json.dumps(result,indent=2))
+        detail=('verified new sockets observed during partial scans; prior episodes and failure health preserved'
+            if repaired else 'unrelated unreadable descriptor hides both verified new endpoints until recovery')
+        print(f'  PASS {label}: {detail}',flush=True)
+    except BaseException as error:
+        result['failure']=str(error);(case/'result.json').write_text(json.dumps(result,indent=2));raise
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        if holder.poll() is None:
+            holder.stdin.write('quit\n');holder.stdin.flush()
+            try:holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        (case/'holder.stderr').write_text(holder.stderr.read())
+        holder.stdin.close();holder.stdout.close();holder.stderr.close()
+
 baseline=os.environ.get('RANO_FD_RELOCATION_BASELINE')
 if baseline:exercise(baseline,'baseline-fd-relocation',False)
 exercise(sys.argv[1],'candidate-fd-relocation',True)
+partial_baseline=os.environ.get('RANO_PARTIAL_FD_BASELINE')
+if partial_baseline:exercise_partial(partial_baseline,'baseline-partial-fds',False)
+exercise_partial(sys.argv[1],'candidate-partial-fds',True)
 PY
 else
     e2e_info "SKIP descriptor relocation fixture: requires Linux procfs descriptors"

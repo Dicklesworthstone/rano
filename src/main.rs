@@ -1429,9 +1429,20 @@ struct ConnInfo {
     ancestry: Option<Vec<String>>,
     ancestry_path: Option<String>,
     opened_at: SystemTime,
+    opened_monotonic: Instant,
     last_seen: SystemTime,
     // The opening row can carry one receipt. Later alerts need their own row.
     alert_recorded: bool,
+}
+
+impl ConnInfo {
+    /// Wall-clock timestamps locate capture evidence; elapsed observation time
+    /// must not jump with NTP/manual clock adjustments or become a false alert.
+    fn observed_duration_ms(&self, observed_at: Instant) -> Option<u64> {
+        observed_at
+            .checked_duration_since(self.opened_monotonic)
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3292,8 +3303,8 @@ fn main() {
         }
     }
 
-    let mut last_stats = SystemTime::now();
-    let mut last_cycle = SystemTime::now();
+    let mut last_stats = Instant::now();
+    let mut last_cycle = last_stats;
     let mut stats_view_index: usize = 0;
     let mut reported_observation_errors = HashSet::new();
     // A requested PID that has never been seen is still an unsatisfied target.
@@ -3480,6 +3491,7 @@ fn main() {
             break;
         }
         let now = SystemTime::now();
+        let observed_monotonic = Instant::now();
         // Keep the previous socket generations independent of entry order.
         // A delayed capture may not have created a cache inode binding before
         // its old socket disappears and another inode reuses the same tuple.
@@ -3509,29 +3521,19 @@ fn main() {
                 None => continue,
                 _ => continue,
             };
-            // Lowest PID is the deterministic primary owner of an inherited/shared fd.
-            let identity = owners[0];
-            let pid = identity.pid;
-            if !targets.contains(&pid) || unattributable.contains(&pid) {
-                continue;
-            }
-            let Some(meta) = pid_meta.get(&pid) else {
-                continue;
-            };
-
-            let key = ConnKey {
-                inode: entry.inode,
-                process: identity,
-                root: monitored_roots[&pid],
-                provider: meta.provider,
-                provider_origin: meta.provider_origin,
+            let Some((key, meta)) = observed_socket_attribution(
                 proto,
-                socket_kind: kind,
-                local_ip: entry.local_ip,
-                local_port: entry.local_port,
-                remote_ip: entry.remote_ip,
-                remote_port: entry.remote_port,
+                &entry,
+                kind,
+                owners,
+                &monitored_roots,
+                &pid_meta,
+                &unattributable,
+            ) else {
+                continue;
             };
+            let identity = key.process;
+            let pid = identity.pid;
 
             seen_keys.insert(key.clone());
             let new_capture_floor =
@@ -3616,6 +3618,7 @@ fn main() {
                     ancestry: ancestry.clone(),
                     ancestry_path: ancestry_path.clone(),
                     opened_at: now,
+                    opened_monotonic: observed_monotonic,
                     last_seen: now,
                     alert_recorded: false,
                 };
@@ -3818,10 +3821,7 @@ fn main() {
                 }
                 let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
                 retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
-                let duration_ms = now
-                    .duration_since(info.opened_at)
-                    .map(|d| d.as_millis() as u64)
-                    .ok();
+                let duration_ms = info.observed_duration_ms(observed_monotonic);
 
                 let ts = now_rfc3339();
                 // A closed attribution episode is not a retry when the same
@@ -3990,30 +3990,29 @@ fn main() {
             );
         }
 
-        if args.stats_interval_ms > 0 && !args.json {
-            if let Ok(elapsed) = now.duration_since(last_stats) {
-                if elapsed >= Duration::from_millis(args.stats_interval_ms) {
-                    if args.stats_cycle_ms > 0 && args.stats_views.len() > 1 && !args.summary_only {
-                        let cycle_due = now
-                            .duration_since(last_cycle)
-                            .map(|d| d >= Duration::from_millis(args.stats_cycle_ms))
-                            .unwrap_or(true);
-                        if cycle_due {
-                            stats_view_index = (stats_view_index + 1) % args.stats_views.len();
-                            last_cycle = now;
-                        }
-                    }
-
-                    let width = resolve_stats_width(&args);
-                    let view = args
-                        .stats_views
-                        .get(stats_view_index)
-                        .copied()
-                        .unwrap_or(StatsView::Provider);
-                    print_stats(&stats, width, args.stats_top, style, view);
-                    last_stats = now;
-                }
+        if args.stats_interval_ms > 0
+            && !args.json
+            && observed_monotonic.duration_since(last_stats)
+                >= Duration::from_millis(args.stats_interval_ms)
+        {
+            if args.stats_cycle_ms > 0
+                && args.stats_views.len() > 1
+                && !args.summary_only
+                && observed_monotonic.duration_since(last_cycle)
+                    >= Duration::from_millis(args.stats_cycle_ms)
+            {
+                stats_view_index = (stats_view_index + 1) % args.stats_views.len();
+                last_cycle = observed_monotonic;
             }
+
+            let width = resolve_stats_width(&args);
+            let view = args
+                .stats_views
+                .get(stats_view_index)
+                .copied()
+                .unwrap_or(StatsView::Provider);
+            print_stats(&stats, width, args.stats_top, style, view);
+            last_stats = observed_monotonic;
         }
 
         if args.once {
@@ -7983,7 +7982,7 @@ fn sqlite_writer_loop(
     let _ = ready_tx.send(Ok(()));
 
     let mut batch: Vec<SqliteEvent> = Vec::with_capacity(batch_size);
-    let mut last_flush = SystemTime::now();
+    let mut last_flush = Instant::now();
     let flush_interval = Duration::from_millis(flush_ms);
     let mut shutdown: Option<(String, u64, u64, ObservationOutcome)> = None;
 
@@ -7996,13 +7995,13 @@ fn sqlite_writer_loop(
                 flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
                 batch.clear();
                 publish_session_poll(&mut conn, &poll, &counters, log_writer.as_ref());
-                last_flush = SystemTime::now();
+                last_flush = Instant::now();
             }
             Ok(SqliteMsg::DomainUpdate(update)) => {
                 flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
                 batch.clear();
                 write_domain_update(&mut conn, &update, &counters, log_writer.as_ref());
-                last_flush = SystemTime::now();
+                last_flush = Instant::now();
             }
             Ok(SqliteMsg::Shutdown {
                 run_id,
@@ -8017,13 +8016,8 @@ fn sqlite_writer_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        let now = SystemTime::now();
-        if batch.len() >= batch_size
-            || now
-                .duration_since(last_flush)
-                .map(|d| d >= flush_interval)
-                .unwrap_or(true)
-        {
+        let now = Instant::now();
+        if batch.len() >= batch_size || now.duration_since(last_flush) >= flush_interval {
             flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
             batch.clear();
             last_flush = now;
@@ -8574,6 +8568,44 @@ struct PidMeta {
     provider_origin: Option<ProcessIdentity>,
 }
 
+/// Attribute a positively observed socket using this poll's complete process
+/// evidence. Descriptor completeness governs closes separately: an unrelated
+/// disappearing descriptor must not hide a socket whose owner was verified.
+fn observed_socket_attribution<'a>(
+    proto: Proto,
+    entry: &NetEntry,
+    kind: SocketKind,
+    owners: &[ProcessIdentity],
+    roots: &HashMap<u32, ProcessIdentity>,
+    metadata: &'a HashMap<u32, PidMeta>,
+    unattributable: &HashSet<u32>,
+) -> Option<(ConnKey, &'a PidMeta)> {
+    // Lowest PID remains the deterministic primary owner of a shared fd. An
+    // uncertain primary cannot be replaced by a conveniently visible co-owner.
+    let identity = *owners.first()?;
+    if unattributable.contains(&identity.pid) {
+        return None;
+    }
+    let root = *roots.get(&identity.pid)?;
+    let meta = metadata.get(&identity.pid)?;
+    Some((
+        ConnKey {
+            inode: entry.inode,
+            process: identity,
+            root,
+            provider: meta.provider,
+            provider_origin: meta.provider_origin,
+            proto,
+            socket_kind: kind,
+            local_ip: entry.local_ip,
+            local_port: entry.local_port,
+            remote_ip: entry.remote_ip,
+            remote_port: entry.remote_port,
+        },
+        meta,
+    ))
+}
+
 fn find_root_pids(
     patterns: &[String],
     excluded: &HashSet<u32>,
@@ -8843,7 +8875,8 @@ fn unobservable_processes(
 
 /// One poll's socket evidence for the target processes: which processes own each
 /// socket, the TCP/UDP endpoints (an `Err` means the endpoint evidence is missing, so
-/// earlier sockets cannot be closed), and per-PID visibility failures.
+/// earlier sockets cannot be closed), and per-PID visibility failures. Returned
+/// owners are individually verified even when other descriptors were unreadable.
 struct SocketScan {
     owners: HashMap<u64, Vec<ProcessIdentity>>,
     entries: Result<Vec<(Proto, NetEntry)>, String>,
@@ -8985,11 +9018,10 @@ fn scan_process_task_inodes(
     own_namespace: &io::Result<PathBuf>,
     mut inspect_task: impl FnMut(&Path, u32) -> Option<TaskStat>,
 ) -> (HashSet<u64>, Vec<String>) {
-    let mut inodes = HashSet::new();
     let mut errors = Vec::new();
     let tasks = match process_task_ids(process_dir, pid) {
         Ok(tasks) => tasks,
-        Err(error) => return (inodes, vec![error]),
+        Err(error) => return (HashSet::new(), vec![error]),
     };
     let mut observed_tasks = Vec::new();
     // Retain only one supporting task per distinct inode, even when thousands
@@ -9007,7 +9039,7 @@ fn scan_process_task_inodes(
             ));
             continue;
         };
-        observed_tasks.push((task_dir.clone(), before.process.identity));
+        observed_tasks.push((task_dir.clone(), before.process.identity, before.terminal));
         // A main thread may exit while its workers continue using the process's
         // sockets. Terminal tasks have released their descriptors and namespace
         // references; those absent links are not an access failure. Still check
@@ -9053,11 +9085,11 @@ fn scan_process_task_inodes(
         };
         let (task_inodes, fd_errors) = scan_task_fd_inodes(&fd_dir, entries);
         errors.extend(fd_errors);
-        if inspect_task(&task_dir, *tid).map(|stat| stat.process.identity)
-            != Some(before.process.identity)
+        if inspect_task(&task_dir, *tid)
+            .is_none_or(|stat| stat.process.identity != before.process.identity || stat.terminal)
         {
             errors.push(format!(
-                "PID {pid} task {tid} identity changed or became unreadable during fd scan; socket ownership rejected"
+                "PID {pid} task {tid} identity changed, became terminal or became unreadable during fd scan; socket ownership rejected"
             ));
             continue;
         }
@@ -9076,8 +9108,10 @@ fn scan_process_task_inodes(
         Err(error) => errors.push(error),
     }
     let mut verified_tasks = HashSet::new();
-    for (task_dir, before) in observed_tasks {
-        if inspect_task(&task_dir, before.pid).map(|stat| stat.process.identity) != Some(before) {
+    for (task_dir, before, was_terminal) in observed_tasks {
+        if inspect_task(&task_dir, before.pid)
+            .is_none_or(|stat| stat.process.identity != before || (!was_terminal && stat.terminal))
+        {
             errors.push(format!(
                 "PID {pid} task {} changed before fd scan completed; socket observations incomplete",
                 before.pid
@@ -9086,11 +9120,10 @@ fn scan_process_task_inodes(
             verified_tasks.insert(before);
         }
     }
-    inodes.extend(
-        inode_tasks
-            .into_iter()
-            .filter_map(|(inode, task)| verified_tasks.contains(&task).then_some(inode)),
-    );
+    let inodes = inode_tasks
+        .into_iter()
+        .filter_map(|(inode, task)| verified_tasks.contains(&task).then_some(inode))
+        .collect();
     (inodes, errors)
 }
 
@@ -17839,6 +17872,53 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn final_task_validation_keeps_only_independently_verified_socket_owners() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        for (tid, inodes) in [
+            (42, vec![100, 101]),
+            (43, vec![101, 102]),
+            (44, vec![103]),
+            (45, vec![104]),
+            (46, vec![105]),
+        ] {
+            task_socket_fixture(&process, tid, "net:[same]", Some(&inodes));
+        }
+        let namespace = Ok(PathBuf::from("net:[same]"));
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
+        assert_eq!(inodes, HashSet::from([100, 101, 102, 103, 104, 105]));
+        assert!(errors.is_empty());
+
+        // These changes happen after the descriptor observations, but before
+        // the whole-process scan's final validation. Shared inode 101 still
+        // has a surviving owner; private inodes of changed tasks do not.
+        let mut reads = HashMap::new();
+        let (inodes, errors) =
+            scan_process_task_inodes(&process, 42, &namespace, |task_dir, tid| {
+                let count = reads.entry(tid).or_insert(0);
+                *count += 1;
+                if *count == 3 {
+                    match tid {
+                        43 => task_stat_fixture(&task_dir.join("stat"), tid, "S", 101),
+                        44 => fs::write(task_dir.join("stat"), "unreadable identity").unwrap(),
+                        45 => fs::rename(task_dir, process.join("retired-task-45")).unwrap(),
+                        46 => task_stat_fixture(&task_dir.join("stat"), tid, "Z", 100),
+                        _ => {}
+                    }
+                }
+                read_task_stat(task_dir, tid)
+            });
+        assert_eq!(inodes, HashSet::from([100, 101]));
+        assert_eq!(errors.len(), 4);
+        for tid in [43, 44, 45, 46] {
+            assert!(errors.iter().any(|error| {
+                error.contains(&format!("task {tid} changed before fd scan completed"))
+            }));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn task_socket_scan_fences_positive_evidence_before_publication() {
         for failure_read in [1, 2, 3] {
             for unreadable in [false, true] {
@@ -17883,6 +17963,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn task_socket_scan_rejects_tasks_that_become_terminal_after_fd_collection() {
+        for terminal_read in [2, 3] {
+            for state in ["Z", "X", "x"] {
+                let process = tempfile::tempdir().unwrap().keep();
+                fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+                task_socket_fixture(&process, 42, "net:[same]", Some(&[100, 300]));
+                task_socket_fixture(&process, 43, "net:[same]", Some(&[101, 300]));
+                task_socket_fixture(&process, 44, "net:[same]", Some(&[102]));
+                let namespace = Ok(PathBuf::from("net:[same]"));
+                let mut reads = HashMap::new();
+                let (inodes, errors) =
+                    scan_process_task_inodes(&process, 42, &namespace, |task_dir, tid| {
+                        let count = reads.entry(tid).or_insert(0);
+                        *count += 1;
+                        if tid == 43 && *count == terminal_read {
+                            task_stat_fixture(&task_dir.join("stat"), tid, state, 100);
+                        }
+                        read_task_stat(task_dir, tid)
+                    });
+                // Generation identity survives thread exit, but its released
+                // private descriptors are no longer positive owner evidence.
+                // A stable task still proves the shared inode independently.
+                assert_eq!(
+                    inodes,
+                    HashSet::from([100, 102, 300]),
+                    "terminal_read={terminal_read}, state={state}"
+                );
+                assert_eq!(reads[&43], 3);
+                assert!(!errors.is_empty());
+                assert!(errors.iter().all(|error| error.contains("task 43")));
+                if terminal_read == 2 {
+                    assert!(errors[0].contains("became terminal"));
+                } else {
+                    assert_eq!(errors.len(), 1);
+                    assert!(errors[0].contains("before fd scan completed"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn partial_descriptor_scan_admits_positive_sockets_but_not_uncertain_attribution() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        task_socket_fixture(&process, 42, "net:[same]", Some(&[500, 501]));
+        task_socket_fixture(&process, 43, "net:[same]", None);
+        let (inodes, errors) = scan_process_task_inodes(
+            &process,
+            42,
+            &Ok(PathBuf::from("net:[same]")),
+            read_task_stat,
+        );
+        assert_eq!(inodes, HashSet::from([500, 501]));
+        assert!(
+            !errors.is_empty(),
+            "the inaccessible task is still a failed poll"
+        );
+
+        let mut snapshot = topology_fixture(&[(42, 0, 100, "claude")]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        let targets = HashSet::from([42]);
+        let roots = monitored_roots(&[42], true, &snapshot, &HashSet::new());
+        let metadata = resolve_provider_meta(&roots, &snapshot);
+        let identity = snapshot.stat[&42].identity;
+        let identities = [(identity, identity, Some(identity))];
+        let unattributable: HashSet<_> =
+            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect();
+        assert!(unattributable.is_empty());
+        let incomplete = HashSet::from([42]);
+        let entry = NetEntry {
+            local_ip: "127.0.0.1".parse().unwrap(),
+            local_port: 40000,
+            remote_ip: "127.0.0.1".parse().unwrap(),
+            remote_port: 443,
+            inode: 499,
+            state: "01".to_string(),
+        };
+        let (prior, _) = observed_socket_attribution(
+            Proto::Tcp,
+            &entry,
+            SocketKind::Connection,
+            &[identity],
+            &roots,
+            &metadata,
+            &unattributable,
+        )
+        .unwrap();
+        let retained = preserve_unobservable_keys([prior.clone()].iter(), &incomplete, &snapshot);
+        assert!(
+            retained.contains(&prior),
+            "missing fd evidence cannot close a prior socket"
+        );
+        let mut admitted = Vec::new();
+        for inode in inodes {
+            let entry = NetEntry {
+                inode,
+                ..entry.clone()
+            };
+            let (key, _) = observed_socket_attribution(
+                Proto::Tcp,
+                &entry,
+                SocketKind::Connection,
+                &[identity],
+                &roots,
+                &metadata,
+                &unattributable,
+            )
+            .expect("a verified socket survives another task's inaccessible descriptors");
+            assert_eq!(key.provider, Provider::Anthropic);
+            assert_eq!(key.provider_origin, Some(identity));
+            assert_eq!(key.root, identity);
+            admitted.push(key.inode);
+        }
+        admitted.sort_unstable();
+        assert_eq!(admitted, [500, 501]);
+
+        snapshot.unreadable_arguments.insert(42);
+        let unattributable: HashSet<_> =
+            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect();
+        assert_eq!(unattributable, HashSet::from([42]));
+        assert!(
+            observed_socket_attribution(
+                Proto::Tcp,
+                &entry,
+                SocketKind::Connection,
+                &[identity],
+                &roots,
+                &metadata,
+                &unattributable,
+            )
+            .is_none(),
+            "known fd ownership cannot repair unknown provider/root evidence"
+        );
     }
 
     #[test]
@@ -22852,10 +23076,67 @@ mod tests {
             ancestry: None,
             ancestry_path: opening.ancestry_path.clone(),
             opened_at: UNIX_EPOCH,
+            opened_monotonic: Instant::now(),
             last_seen: UNIX_EPOCH,
             alert_recorded: false,
         };
         (opening, info)
+    }
+
+    #[test]
+    fn observation_durations_ignore_wall_clock_steps_and_keep_alert_boundaries() {
+        let (_, mut info) = alert_test_connection();
+        let opened = Instant::now();
+        info.opened_monotonic = opened;
+        let wall = SystemTime::now();
+        let alert = AlertConfig {
+            duration_threshold_ms: Some(2000),
+            ..AlertConfig::default()
+        };
+        for (opening, closing) in [
+            (wall, wall + Duration::from_secs(86_400)),
+            (wall, wall - Duration::from_secs(86_400)),
+        ] {
+            info.opened_at = opening;
+            info.last_seen = closing;
+            assert_eq!(info.observed_duration_ms(opened), Some(0));
+            let at_boundary = info.observed_duration_ms(opened + Duration::from_secs(2));
+            assert_eq!(at_boundary, Some(2000));
+            assert!(!would_trigger_duration_alert(&alert, at_boundary));
+            let past_boundary = info.observed_duration_ms(opened + Duration::from_millis(2001));
+            assert_eq!(past_boundary, Some(2001));
+            assert!(would_trigger_duration_alert(&alert, past_boundary));
+        }
+        assert_eq!(
+            info.observed_duration_ms(opened - Duration::from_millis(1)),
+            None,
+            "an inconsistent monotonic sample must not wrap into a huge duration"
+        );
+    }
+
+    #[test]
+    fn elapsed_close_duration_reaches_sqlite_reports_after_wall_clock_rollback() {
+        let (opening, mut info) = alert_test_connection();
+        info.opened_at = SystemTime::now();
+        info.last_seen = info.opened_at - Duration::from_secs(3600);
+        let mut closing = opening.clone();
+        closing.event = "close".to_string();
+        closing.duration_ms =
+            info.observed_duration_ms(info.opened_monotonic + Duration::from_millis(2250));
+        let mut conn = setup_test_db();
+        write_sqlite_batch(&mut conn, &[opening, closing]).unwrap();
+        let summary = query_summary(
+            &conn,
+            &ReportFilter {
+                run_id: None,
+                since: None,
+                until: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.duration_samples, 1);
+        assert_eq!(summary.avg_duration_ms, Some(2250.0));
+        assert_eq!(summary.max_duration_ms, Some(2250));
     }
 
     #[test]
@@ -23156,6 +23437,7 @@ mod tests {
             ancestry: None,
             ancestry_path: None,
             opened_at: std::time::SystemTime::now(),
+            opened_monotonic: Instant::now(),
             last_seen: std::time::SystemTime::now(),
             alert_recorded: false,
         };

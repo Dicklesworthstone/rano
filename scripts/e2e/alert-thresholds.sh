@@ -865,6 +865,153 @@ for name, binary, baseline in variants:
 PY
 # END OBSERVATION_ALERT_REGRESSION
 
+# BEGIN WALL_CLOCK_REGRESSION
+e2e_section "Elapsed durations and live stats survive wall-clock adjustments"
+e2e_run "real socket lifetimes with isolated wall-clock steps" python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "wall-clock adjustment regression"
+import datetime, json, os, signal, sqlite3, subprocess, sys, tempfile, time
+from pathlib import Path
+
+if sys.platform != 'linux':
+    print('SKIP: process-local clock interception requires Linux')
+    sys.exit(0)
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='wall-clock-', dir=sys.argv[2]))
+print(f'retained fixtures={root}', flush=True)
+source = root / 'wall_clock.c'
+source.write_text(r'''
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+int clock_gettime(clockid_t clock_id, struct timespec *value) {
+    int result = syscall(SYS_clock_gettime, clock_id, value);
+    if (result != 0 || clock_id != CLOCK_REALTIME) return result;
+    int saved_errno = errno;
+    const char *path = getenv("RANO_TEST_WALL_OFFSET");
+    if (path) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buffer[32] = {0};
+            ssize_t length = read(fd, buffer, sizeof(buffer) - 1);
+            close(fd);
+            if (length > 0) value->tv_sec += strtol(buffer, NULL, 10);
+        }
+    }
+    errno = saved_errno;
+    return result;
+}
+''')
+library = root / 'wall_clock.so'
+subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', '-o', str(library), str(source)], check=True)
+holder_code = r'''
+import json, os, socket, sys
+server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
+client=socket.create_connection(server.getsockname());peer,_=server.accept();server.close()
+print(json.dumps({'pid':os.getpid()}),flush=True)
+sys.stdin.readline();client.close();peer.close()
+print('closed',flush=True);sys.stdin.readline()
+'''
+
+def query(database, sql):
+    try:
+        connection = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=.2)
+        try: return connection.execute(sql).fetchone()
+        finally: connection.close()
+    except sqlite3.OperationalError:
+        return None
+
+def wait_for(check, label, monitor, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assert monitor.poll() is None, f'{label}: observer exited early'
+        result = check()
+        if result: return result
+        time.sleep(.02)
+    raise AssertionError(f'timed out waiting for {label}')
+
+def exercise(executable, label, shift, baseline=False):
+    directory = root / label
+    directory.mkdir()
+    offset = directory / 'offset'
+    offset.write_text('0')
+    database = directory / 'history.sqlite'
+    output_path, error_path = directory / 'stdout', directory / 'stderr'
+    holder = subprocess.Popen([sys.executable, '-u', '-c', holder_code, 'claude'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    ready = json.loads(holder.stdout.readline())
+    environment = dict(os.environ, LD_PRELOAD=str(library), RANO_TEST_WALL_OFFSET=str(offset))
+    monitor = None
+    with output_path.open('w') as stdout, error_path.open('w') as stderr:
+        try:
+            monitor = subprocess.Popen([executable, '--no-config', '--pid', str(ready['pid']),
+                '--no-descendants', '--no-dns', '--no-banner', '--no-color', '--interval-ms', '30',
+                '--stats-interval-ms', '50', '--stats-cycle-ms', '50', '--stats-view', 'provider',
+                '--stats-view', 'domain', '--alert-duration-ms', '30000', '--sqlite', str(database),
+                '--log-file', str(directory / 'events.jsonl'), '--log-format', 'json'],
+                env=environment, stdout=stdout, stderr=stderr)
+            wait_for(lambda: query(database, "SELECT count(*) FROM events WHERE event='connect'") == (2,), 'two real opens', monitor)
+            wait_for(lambda: 'Live Stats [provider]' in output_path.read_text(), 'initial live stats', monitor)
+            offset.write_text(str(shift))
+            def clock_stepped():
+                row = query(database, 'SELECT last_poll_ts FROM sessions')
+                if not row or not row[0]: return False
+                timestamp = datetime.datetime.fromisoformat(row[0].replace('Z', '+00:00')).timestamp()
+                return abs(timestamp - time.time() - shift) < 5
+            wait_for(clock_stepped, 'poll after the clock step', monitor)
+            stats_begin = output_path.stat().st_size
+            def fresh_views():
+                tail = output_path.read_bytes()[stats_begin:].decode()
+                return all(f'Live Stats [{view}]' in tail for view in ('provider', 'domain'))
+            if baseline and shift < 0:
+                time.sleep(.3)
+                assert not fresh_views(), 'baseline unexpectedly kept rotating after rollback'
+            else:
+                wait_for(fresh_views, 'both live views after the clock step', monitor)
+            holder.stdin.write('close\n'); holder.stdin.flush()
+            assert holder.stdout.readline().strip() == 'closed'
+            wait_for(lambda: query(database, "SELECT count(*) FROM events WHERE event='close'") == (2,), 'two real closes', monitor)
+            monitor.send_signal(signal.SIGTERM)
+            assert monitor.wait(timeout=10) == 0, error_path.read_text()
+            rows = [json.loads(line) for line in (directory / 'events.jsonl').read_text().splitlines()]
+            closes = [row for row in rows if row.get('event') == 'close']
+            alerts = [row for row in rows if row.get('type') == 'alert']
+            report = json.loads(subprocess.check_output([executable, 'report', '--sqlite', str(database), '--latest', '--json'], text=True))
+            summary = report['summary']
+            if baseline:
+                if shift > 0:
+                    assert summary['avg_duration_ms'] > 80_000_000 and len(alerts) == 2, 'baseline did not reproduce inflated duration alerts'
+                else:
+                    assert summary['duration_samples'] == 0 and summary['avg_duration_ms'] is None, 'baseline did not reproduce missing duration samples'
+            else:
+                assert len(closes) == 2 and not alerts, 'clock adjustment created false long-duration alerts'
+                assert all(0 < row['duration_ms'] < 30_000 for row in closes), closes
+                assert summary['duration_samples'] == 2 and 0 < summary['avg_duration_ms'] < 30_000, summary
+                assert summary['max_duration_ms'] == max(row['duration_ms'] for row in closes)
+                accounting = report['session']['sqlite']
+                assert accounting['observed'] == accounting['persisted'] == 4 and not accounting['failed'], accounting
+            print(f'PASS {label}: clock step {shift}s, duration_samples={summary["duration_samples"]}, alerts={len(alerts)}', flush=True)
+        finally:
+            if monitor is not None and monitor.poll() is None:
+                monitor.send_signal(signal.SIGTERM)
+                try: monitor.wait(timeout=10)
+                except subprocess.TimeoutExpired: monitor.kill(); monitor.wait(timeout=5)
+            holder.stdin.write('exit\n'); holder.stdin.flush()
+            try: holder.wait(timeout=5)
+            except subprocess.TimeoutExpired: holder.kill(); holder.wait(timeout=5)
+            holder.stdin.close(); holder.stdout.close()
+
+baseline = os.environ.get('RANO_TIME_BASELINE')
+if baseline:
+    for shift, name in [(86_400, 'forward'), (-86_400, 'backward')]:
+        exercise(str(Path(baseline).resolve()), f'baseline-{name}', shift, True)
+for shift, name in [(86_400, 'forward'), (-86_400, 'backward')]:
+    exercise(binary, f'candidate-{name}', shift)
+PY
+# END WALL_CLOCK_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E alert threshold tests passed"
@@ -880,3 +1027,4 @@ e2e_info "  - Held-socket provider changes preserve episodes without false retry
 e2e_info "  - Retry histories and cooldowns remain independent across TCP/UDP"
 e2e_info "  - SIGTERM promptly finalizes durable sinks during a long poll interval"
 e2e_info "  - Partial process visibility suppresses concurrency alerts/peaks and recovers without losing episodes (Linux)"
+e2e_info "  - Wall-clock steps do not inflate durations, trigger false duration alerts, or pause live stats (Linux)"

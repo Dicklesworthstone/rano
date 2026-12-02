@@ -64,6 +64,12 @@ not uninterruptible storage I/O or the time an individual SQL operation spends
 already executing. A lock released within the grace period can still allow a
 lossless drain.
 
+Batch-flush intervals and live-statistics deadlines also use monotonic time.
+Socket close durations measure monotonic elapsed time independently of the
+wall-clock timestamps retained for queries and capture evidence. Clock steps
+cannot pause scheduled work or manufacture long-duration alerts; this is a
+correctness guarantee, not a throughput or polling-latency measurement.
+
 The revised benchmark's two batch arms use a counted, accepted workload paced by durable readiness: each pair remains held until its two opens persist, then must produce two persisted closes before the next pair. Generation therefore keeps progressing, and final opens/closes, observed/persisted rows, actual SQLite rows and all loss counters must agree. Retained samples include each open/close operation's completion time. This measures a paced end-to-end workload, not maximum writer capacity or queue-saturation behavior.
 
 ## Memory soak (`scripts/e2e/soak-memory.sh`)
