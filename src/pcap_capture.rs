@@ -61,6 +61,26 @@ const COOKED_CAPTURE_FILTER: &str = concat!(
     "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60)) ",
     "or ether proto 0x8100 or ether proto 0x88a8 or ether proto 0x9100"
 );
+const IP_CAPTURE_FILTER: &str = concat!(
+    "udp port 53 or tcp port 53 or tcp port 443 or ",
+    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))"
+);
+// NULL/LOOP savefiles can use a different capture-host byte order and IPv6
+// family number from this host. libpcap's ordinary ip/ip6 primitives can test
+// the local AF_* value instead. Select ports at the fixed four-byte payload
+// offset, respecting IPv4 IHL; the parser separately validates the family and
+// IP version. IPv6 extensions retain the same bounded-parser admission policy.
+const LOOPBACK_CAPTURE_FILTER: &str = concat!(
+    "((link[4] & 0xf0 = 0x40) and (link[13] = 6 or link[13] = 17) and (",
+    "link[4 + ((link[4] & 0x0f) << 2):2] = 53 or ",
+    "link[6 + ((link[4] & 0x0f) << 2):2] = 53 or ",
+    "(link[13] = 6 and (link[4 + ((link[4] & 0x0f) << 2):2] = 443 or ",
+    "link[6 + ((link[4] & 0x0f) << 2):2] = 443)))) or ",
+    "((link[4] & 0xf0 = 0x60) and (",
+    "((link[10] = 6 or link[10] = 17) and (link[44:2] = 53 or link[46:2] = 53 or ",
+    "(link[10] = 6 and (link[44:2] = 443 or link[46:2] = 443)))) or ",
+    "link[10] = 0 or link[10] = 43 or link[10] = 44 or link[10] = 51 or link[10] = 60))"
+);
 
 #[cfg(feature = "pcap")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +88,11 @@ enum CaptureLinkType {
     Ethernet,
     LinuxSll,
     LinuxSll2,
+    Null,
+    Loop,
+    Raw,
+    Ipv4,
+    Ipv6,
 }
 
 #[cfg(feature = "pcap")]
@@ -76,6 +101,8 @@ impl CaptureLinkType {
         match self {
             Self::Ethernet => CAPTURE_FILTER,
             Self::LinuxSll | Self::LinuxSll2 => COOKED_CAPTURE_FILTER,
+            Self::Null | Self::Loop => LOOPBACK_CAPTURE_FILTER,
+            Self::Raw | Self::Ipv4 | Self::Ipv6 => IP_CAPTURE_FILTER,
         }
     }
 
@@ -85,6 +112,33 @@ impl CaptureLinkType {
                 let header = data.get(..14)?;
                 return Some((14, u16::from_be_bytes([header[12], header[13]])));
             }
+            Self::Null | Self::Loop => {
+                let header: [u8; 4] = data.get(..4)?.try_into().ok()?;
+                let family_protocol = |family| match family {
+                    2 => Some(0x0800),
+                    24 | 28 | 30 => Some(0x86dd),
+                    _ => None,
+                };
+                let protocol = family_protocol(u32::from_be_bytes(header)).or_else(|| {
+                    // NULL uses the capture host's order, not necessarily this
+                    // reader's. LOOP always uses network order. The supported
+                    // family values cannot be valid in both byte orders.
+                    (self == Self::Null)
+                        .then(|| family_protocol(u32::from_le_bytes(header)))
+                        .flatten()
+                })?;
+                return Some((4, protocol));
+            }
+            Self::Raw => {
+                let protocol = match data.first()? >> 4 {
+                    4 => 0x0800,
+                    6 => 0x86dd,
+                    _ => return None,
+                };
+                return Some((0, protocol));
+            }
+            Self::Ipv4 => return Some((0, 0x0800)),
+            Self::Ipv6 => return Some((0, 0x86dd)),
             Self::LinuxSll => {
                 let header = data.get(..16)?;
                 (
@@ -1145,8 +1199,16 @@ fn validate_datalink(link: pcap::Linktype) -> Result<CaptureLinkType, String> {
         pcap::Linktype::ETHERNET => Ok(CaptureLinkType::Ethernet),
         pcap::Linktype::LINUX_SLL => Ok(CaptureLinkType::LinuxSll),
         pcap::Linktype::LINUX_SLL2 => Ok(CaptureLinkType::LinuxSll2),
+        pcap::Linktype::NULL => Ok(CaptureLinkType::Null),
+        pcap::Linktype::IPV4 => Ok(CaptureLinkType::Ipv4),
+        pcap::Linktype::IPV6 => Ok(CaptureLinkType::Ipv6),
+        // pcap 2.5.0's RAW/LOOP constants are savefile LINKTYPE values, but
+        // pcap_datalink() returns platform DLT values (RAW is 12 on Linux,
+        // whereas LINKTYPE_RAW is 101). Ask the linked libpcap for its values.
+        _ if pcap::Linktype::from_name("RAW").ok() == Some(link) => Ok(CaptureLinkType::Raw),
+        _ if pcap::Linktype::from_name("LOOP").ok() == Some(link) => Ok(CaptureLinkType::Loop),
         _ => Err(format!(
-            "unsupported pcap datalink {} ({}); only Ethernet, Linux SLL and Linux SLL2 with up to two VLAN tags are parsed; select a supported interface or capture file",
+            "unsupported pcap datalink {} ({}); supported formats are Ethernet/Linux SLL/SLL2 with up to two VLAN tags, NULL/LOOP, and raw IPv4/IPv6; select a supported interface or capture file",
             link.0,
             link.get_name().unwrap_or_else(|_| "unknown".to_string())
         )),
@@ -2774,19 +2836,29 @@ mod tests {
             (pcap::Linktype::ETHERNET, CaptureLinkType::Ethernet),
             (pcap::Linktype::LINUX_SLL, CaptureLinkType::LinuxSll),
             (pcap::Linktype::LINUX_SLL2, CaptureLinkType::LinuxSll2),
+            (pcap::Linktype::NULL, CaptureLinkType::Null),
+            (pcap::Linktype::IPV4, CaptureLinkType::Ipv4),
+            (pcap::Linktype::IPV6, CaptureLinkType::Ipv6),
+            (
+                pcap::Linktype::from_name("RAW").unwrap(),
+                CaptureLinkType::Raw,
+            ),
+            (
+                pcap::Linktype::from_name("LOOP").unwrap(),
+                CaptureLinkType::Loop,
+            ),
         ] {
             assert_eq!(validate_datalink(link).unwrap(), expected);
         }
         for link in [
-            pcap::Linktype(0),
-            pcap::Linktype(101),
-            pcap::Linktype(105),
-            pcap::Linktype(228),
+            pcap::Linktype::PPP,
+            pcap::Linktype::IEEE802_11,
+            pcap::Linktype::USER0,
         ] {
             assert!(
                 validate_datalink(link)
                     .unwrap_err()
-                    .contains("only Ethernet")
+                    .contains("supported formats")
             );
         }
     }
@@ -2836,9 +2908,171 @@ mod tests {
                 header
             }
             CaptureLinkType::Ethernet => return ethernet.to_vec(),
+            _ => panic!("expected Ethernet or cooked framing"),
         };
         header.extend_from_slice(&ethernet[14..]);
         header
+    }
+
+    #[cfg(feature = "pcap")]
+    fn loopback_raw_test_frames(ethernet: &[u8]) -> Vec<(CaptureLinkType, Vec<u8>)> {
+        let ipv6 = ethernet[14] >> 4 == 6;
+        let families: &[u32] = if ipv6 { &[24, 28, 30] } else { &[2] };
+        let mut frames = Vec::new();
+        for family in families {
+            for (link, header) in [
+                (CaptureLinkType::Null, family.to_le_bytes()),
+                (CaptureLinkType::Null, family.to_be_bytes()),
+                (CaptureLinkType::Loop, family.to_be_bytes()),
+            ] {
+                let mut frame = header.to_vec();
+                frame.extend_from_slice(&ethernet[14..]);
+                frames.push((link, frame));
+            }
+        }
+        frames.push((CaptureLinkType::Raw, ethernet[14..].to_vec()));
+        frames.push((
+            if ipv6 {
+                CaptureLinkType::Ipv6
+            } else {
+                CaptureLinkType::Ipv4
+            },
+            ethernet[14..].to_vec(),
+        ));
+        frames
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn loopback_raw_headers_preserve_both_ip_versions_and_reject_truncation() {
+        let udp = build_test_udp_packet_ipv4();
+        let tcp = build_test_tcp_packet_ipv4();
+        let mut options = udp.clone();
+        options.splice(34..34, [1, 1, 1, 1]);
+        options[14] = 0x46;
+        let length = u16::try_from(options.len() - 14).unwrap();
+        options[16..18].copy_from_slice(&length.to_be_bytes());
+        for ethernet in [
+            udp.clone(),
+            tcp.clone(),
+            options,
+            build_ipv6_transport_packet(&[], 17, &udp[34..]),
+            build_ipv6_transport_packet(&[0, 60], 17, &udp[34..]),
+            build_ipv6_transport_packet(&[43], 6, &tcp[34..]),
+        ] {
+            let expected = parse_transport_packet(&ethernet).unwrap();
+            for (link, frame) in loopback_raw_test_frames(&ethernet) {
+                let packet = super::parse_transport_packet(&frame, link).unwrap();
+                assert_eq!(
+                    (packet.src_ip, packet.src_port),
+                    (expected.src_ip, expected.src_port)
+                );
+                assert_eq!(
+                    (packet.dst_ip, packet.dst_port),
+                    (expected.dst_ip, expected.dst_port)
+                );
+                assert_eq!(packet.payload, expected.payload);
+                assert_eq!(packet.tcp_sequence, expected.tcp_sequence);
+                for end in 0..frame.len() {
+                    assert!(
+                        super::parse_transport_packet(&frame[..end], link).is_none(),
+                        "accepted truncated {link:?} at {end}/{}",
+                        frame.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn loopback_raw_filters_select_ports_without_host_family_or_vlan_assumptions() {
+        let udp = build_test_udp_packet_ipv4();
+        let tcp = build_test_tcp_packet_ipv4();
+        let mut frames = vec![udp.clone(), tcp.clone()];
+        let mut options = udp.clone();
+        options.splice(34..34, [1, 1, 1, 1]);
+        options[14] = 0x46;
+        let length = u16::try_from(options.len() - 14).unwrap();
+        options[16..18].copy_from_slice(&length.to_be_bytes());
+        frames.push(options);
+        for headers in [
+            vec![],
+            vec![0],
+            vec![43],
+            vec![44],
+            vec![51],
+            vec![60],
+            vec![0, 60],
+        ] {
+            frames.push(build_ipv6_transport_packet(&headers, 17, &udp[34..]));
+            frames.push(build_ipv6_transport_packet(&headers, 6, &tcp[34..]));
+        }
+        for name in ["NULL", "LOOP", "RAW", "IPV4", "IPV6"] {
+            let native = pcap::Linktype::from_name(name).unwrap();
+            let link = validate_datalink(native).unwrap();
+            let capture = pcap::Capture::dead(native).unwrap();
+            let filter = capture.compile(link.filter(), true).unwrap();
+            for ethernet in &frames {
+                for (framing, frame) in loopback_raw_test_frames(ethernet) {
+                    if framing != link {
+                        continue;
+                    }
+                    assert!(
+                        filter.filter(&frame),
+                        "filtered supported {name} frame {frame:?}"
+                    );
+                    assert!(super::parse_transport_packet(&frame, link).is_some());
+                }
+            }
+            let mut unrelated = udp.clone();
+            unrelated[34..36].copy_from_slice(&40_000u16.to_be_bytes());
+            unrelated[36..38].copy_from_slice(&40_001u16.to_be_bytes());
+            for ethernet in [
+                unrelated.clone(),
+                build_ipv6_transport_packet(&[], 17, &unrelated[34..]),
+            ] {
+                for (framing, frame) in loopback_raw_test_frames(&ethernet) {
+                    if framing == link {
+                        assert!(!filter.filter(&frame), "admitted unrelated {name} ports");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn loopback_raw_family_version_and_non_ip_headers_cannot_forge_evidence() {
+        let ipv4 = build_test_udp_packet_ipv4()[14..].to_vec();
+        let ipv6 = build_ipv6_transport_packet(&[], 17, &build_test_udp_packet_ipv4()[34..])[14..]
+            .to_vec();
+        for family in [0u32, 7, 10, 23, u32::MAX] {
+            for header in [family.to_le_bytes(), family.to_be_bytes()] {
+                let frame = [header.as_slice(), &ipv4].concat();
+                for link in [CaptureLinkType::Null, CaptureLinkType::Loop] {
+                    assert!(super::parse_transport_packet(&frame, link).is_none());
+                }
+            }
+        }
+        for (family, payload) in [(2u32, &ipv6), (24, &ipv4), (28, &ipv4), (30, &ipv4)] {
+            for header in [family.to_le_bytes(), family.to_be_bytes()] {
+                let frame = [header.as_slice(), payload].concat();
+                assert!(super::parse_transport_packet(&frame, CaptureLinkType::Null).is_none());
+                assert!(super::parse_transport_packet(&frame, CaptureLinkType::Loop).is_none());
+            }
+        }
+        for (family, payload) in [(2u32, &ipv4), (24, &ipv6), (28, &ipv6), (30, &ipv6)] {
+            let frame = [family.to_le_bytes().as_slice(), payload].concat();
+            assert!(super::parse_transport_packet(&frame, CaptureLinkType::Loop).is_none());
+        }
+        assert!(super::parse_transport_packet(&ipv6, CaptureLinkType::Ipv4).is_none());
+        assert!(super::parse_transport_packet(&ipv4, CaptureLinkType::Ipv6).is_none());
+        for version in [0u8, 1, 5, 15] {
+            let mut frame = ipv4.clone();
+            frame[0] = (version << 4) | 5;
+            assert!(super::parse_transport_packet(&frame, CaptureLinkType::Raw).is_none());
+        }
     }
 
     #[cfg(feature = "pcap")]
@@ -3032,24 +3266,62 @@ mod tests {
         tls.extend_from_slice(&build_tls_client_hello("cooked-native.test"));
         let ip_len = u16::try_from(tls.len() - 14).unwrap();
         tls[16..18].copy_from_slice(&ip_len.to_be_bytes());
-        let parsed = parse_transport_packet(&tls).unwrap();
-        let flow = FlowKey {
-            local_ip: parsed.src_ip,
-            local_port: parsed.src_port,
-            remote_ip: parsed.dst_ip,
-            remote_port: parsed.dst_port,
+        let flow_for = |ethernet: &[u8]| {
+            let parsed = parse_transport_packet(ethernet).unwrap();
+            FlowKey {
+                local_ip: parsed.src_ip,
+                local_port: parsed.src_port,
+                remote_ip: parsed.dst_ip,
+                remote_port: parsed.dst_port,
+            }
         };
-        for native in [
+        let mut fixtures: Vec<_> = [
             pcap::Linktype::ETHERNET,
             pcap::Linktype::LINUX_SLL,
             pcap::Linktype::LINUX_SLL2,
-        ] {
+        ]
+        .into_iter()
+        .map(|native| {
             let link = validate_datalink(native).unwrap();
+            (
+                native.0 as u32,
+                link,
+                [cooked_test_frame(&dns, link), cooked_test_frame(&tls, link)],
+                flow_for(&tls),
+            )
+        })
+        .collect();
+        for (dns, tls) in [
+            (dns.clone(), tls.clone()),
+            (
+                build_ipv6_transport_packet(&[0, 60], 17, &dns[34..]),
+                build_ipv6_transport_packet(&[43], 6, &tls[34..]),
+            ),
+        ] {
+            let flow = flow_for(&tls);
+            for ((link, dns), (tls_link, tls)) in loopback_raw_test_frames(&dns)
+                .into_iter()
+                .zip(loopback_raw_test_frames(&tls))
+            {
+                assert_eq!(link, tls_link);
+                // Savefiles use standardized LINKTYPE numbers even where the
+                // reader's native DLT value differs, notably RAW and LOOP.
+                let file_link = match link {
+                    CaptureLinkType::Null => 0,
+                    CaptureLinkType::Loop => 108,
+                    CaptureLinkType::Raw => 101,
+                    CaptureLinkType::Ipv4 => 228,
+                    CaptureLinkType::Ipv6 => 229,
+                    _ => unreachable!(),
+                };
+                fixtures.push((file_link, link, [dns, tls], flow));
+            }
+        }
+        for (index, (file_link, link, frames, flow)) in fixtures.into_iter().enumerate() {
             let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             let path = std::env::temp_dir().join(format!(
-                "rano-cooked-{}-{}-{}.pcap",
+                "rano-link-{}-{file_link}-{index}-{}.pcap",
                 std::process::id(),
-                native.0,
                 timestamp.as_nanos()
             ));
             let mut file = std::fs::OpenOptions::new()
@@ -3060,11 +3332,10 @@ mod tests {
             file.write_all(&0xa1b2c3d4u32.to_le_bytes()).unwrap();
             file.write_all(&2u16.to_le_bytes()).unwrap();
             file.write_all(&4u16.to_le_bytes()).unwrap();
-            for word in [0u32, 0, 65_535, native.0 as u32] {
+            for word in [0u32, 0, 65_535, file_link] {
                 file.write_all(&word.to_le_bytes()).unwrap();
             }
-            for ethernet in [&dns, &tls] {
-                let frame = cooked_test_frame(ethernet, link);
+            for frame in frames {
                 for word in [
                     timestamp.as_secs() as u32,
                     timestamp.subsec_micros(),
@@ -3111,10 +3382,27 @@ mod tests {
             let dns_evidence = cache.lookup_dns("93.184.216.34".parse().unwrap());
             assert_eq!(dns_evidence.hostname.as_deref(), Some("example.com"));
             assert_eq!(dns_evidence.source, Some(DomainSource::Dns));
+            // The actual capture worker delivered exactly one SniMapping,
+            // retaining its hostname and complete directional tuple.
+            assert_eq!(cache.by_flow.keys().copied().collect::<Vec<_>>(), [flow]);
+            let sni = cache.by_flow[&flow].mapping.as_ref().unwrap();
+            assert_eq!(sni.hostname, "cooked-native.test");
+            assert_eq!(sni.source, DomainSource::Sni);
+            assert!(sni.offline);
             let tls_evidence = cache.lookup(flow, 1, UNIX_EPOCH);
             assert_eq!(tls_evidence.hostname.as_deref(), Some("cooked-native.test"));
             assert_eq!(tls_evidence.source, Some(DomainSource::Sni));
             assert!(tls_evidence.offline);
+            let reverse = FlowKey {
+                local_ip: flow.remote_ip,
+                local_port: flow.remote_port,
+                remote_ip: flow.local_ip,
+                remote_port: flow.local_port,
+            };
+            assert_ne!(
+                cache.lookup(reverse, 2, UNIX_EPOCH).source,
+                Some(DomainSource::Sni)
+            );
             eprintln!("native replay fixture retained at {}", path.display());
         }
     }

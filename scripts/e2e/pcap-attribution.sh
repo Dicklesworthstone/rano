@@ -584,6 +584,225 @@ finally:
     for sock in sockets:sock.close()
 PY
 
+# BEGIN LOOPBACK_RAW_LINK_REGRESSION
+e2e_section "Loopback and raw-IP captures preserve real socket hostname evidence"
+python3 - "${RANO}" "${RANO_PCAP_LINK_BASELINE:-}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "loopback/raw-IP capture proof failed; inspect retained fixtures"
+import hashlib,json,os
+from pathlib import Path
+import select,socket,sqlite3,ssl,struct,subprocess,sys,tempfile,time
+
+binary=str(Path(sys.argv[1]).resolve())
+baseline=str(Path(sys.argv[2]).resolve()) if sys.argv[2] else None
+root=Path(tempfile.mkdtemp(prefix='pcap-ip-links-',dir=sys.argv[3]))
+print(f'retained loopback/raw-IP fixtures={root}',flush=True)
+hashes={path:hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        for path in [binary,baseline] if path is not None}
+holders={};ready={};results=[]
+holder_source=r'''
+import json,os,socket,sys
+family=socket.AF_INET6 if sys.argv[1]=='v6' else socket.AF_INET
+address='::1' if family==socket.AF_INET6 else '127.77.0.1'
+listener=socket.socket(family);listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+if family==socket.AF_INET6:listener.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+listener.bind((address,0));listener.listen()
+client=socket.socket(family);client.bind((address,0));client.connect(listener.getsockname())
+peer,_=listener.accept()
+client.sendall(b'held');assert peer.recv(4)==b'held'
+peer.sendall(b'live');assert client.recv(4)==b'live'
+print(json.dumps({'pid':os.getpid(),'address':address,'local':client.getsockname(),
+                  'remote':client.getpeername()}),flush=True)
+sys.stdin.read(1)
+peer.close();client.close();listener.close()
+'''
+
+def wire_name(name):
+    return b''.join(bytes([len(label)])+label.encode('ascii') for label in name.split('.'))+b'\0'
+
+def ip_packet(family,protocol,payload):
+    address=ready[family]['address']
+    if family=='v4':
+        # Exercise variable IPv4 IHL, including the loopback BPF port offsets.
+        ip=struct.pack('!BBHHHBBH4s4s',0x46,0,24+len(payload),1,0x4000,64,protocol,0,
+                       socket.inet_aton(address),socket.inet_aton(address))
+        return ip+b'\x01'*4+payload
+    # The port primitives alone cannot see through these extension headers.
+    for extension in (60,0):
+        payload=bytes([protocol,0])+bytes(6)+payload
+        protocol=extension
+    packed=socket.inet_pton(socket.AF_INET6,address)
+    return struct.pack('!IHBB16s16s',6<<28,len(payload),protocol,64,packed,packed)+payload
+
+def packets(family):
+    address=ready[family]['address'];rtype=28 if family=='v6' else 1
+    packed=socket.inet_pton(socket.AF_INET6 if family=='v6' else socket.AF_INET,address)
+    name=f'dns-{family}.fixture.test'
+    dns=(struct.pack('!HHHHHH',1,0x8180,1,1,0,0)+wire_name(name)+struct.pack('!HH',rtype,1)
+         +b'\xc0\x0c'+struct.pack('!HHIH',rtype,1,300,len(packed))+packed)
+    dns=ip_packet(family,17,struct.pack('!HHHH',53,53000,8+len(dns),0)+dns)
+    output=ssl.MemoryBIO()
+    session=ssl.create_default_context().wrap_bio(ssl.MemoryBIO(),output,
+                                                 server_hostname=f'sni-{family}.fixture.test')
+    try:session.do_handshake()
+    except ssl.SSLWantReadError:pass
+    hello=output.read();assert hello,'standard TLS implementation emitted no ClientHello'
+    # The visible ClientHello deliberately belongs to a different tuple from
+    # both real high-port sockets. It must be delivered without naming either.
+    tcp=struct.pack('!HHIIBBHHH',ready[family]['local'][1],443,1,0,0x50,0x18,65535,0,0)+hello
+    return [dns,ip_packet(family,6,tcp)]
+
+def capture(label,link,frames,order='<'):
+    path=root/f'{label}.pcap'
+    with path.open('wb') as output:
+        output.write(struct.pack(order+'IHHIIII',0xa1b2c3d4,2,4,0,0,65535,link))
+        for frame in frames:
+            now=time.time()-1;seconds=int(now);micros=int((now-seconds)*1_000_000)
+            output.write(struct.pack(order+'IIII',seconds,micros,len(frame),len(frame)))
+            output.write(frame)
+    return path
+
+def run(label,family,fixture,executable=binary,durable=False):
+    args=[executable,'--no-config','--pid',str(ready[family]['pid']),'--no-descendants',
+          '--no-udp','--once','--json','--no-banner','--stats-interval-ms','0','--no-dns','--pcap']
+    if durable:
+        args+=['--sqlite',str(root/f'{label}.sqlite'),'--log-file',str(root/f'{label}.file.jsonl'),
+               '--log-format','json','--db-batch-size','1']
+    else:args+=['--no-sqlite']
+    result=subprocess.run(args,env=dict(os.environ,RANO_PCAP_FILE=str(fixture)),
+                          capture_output=True,text=True,timeout=20)
+    (root/f'{label}.stdout.jsonl').write_text(result.stdout)
+    (root/f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode==0,f'{label}: {result.returncode}: {result.stderr}'
+    rows=[json.loads(line) for line in result.stdout.splitlines()]
+    summaries=[row['summary'] for row in rows if 'summary' in row]
+    assert len(summaries)==1,f'{label}: missing final summary'
+    summary=summaries[0]
+    connects=[row for row in rows if row.get('event')=='connect']
+    assert len(connects)==2 and summary['connects']==summary['active']==2 and summary['closes']==0,(label,summary,connects)
+    endpoint=lambda value:(value.rsplit(':',1)[0],int(value.rsplit(':',1)[1]))
+    assert {(endpoint(row['local']),endpoint(row['remote'])) for row in connects}==endpoint_pairs(family),(label,connects)
+    assert all(row['pid']==ready[family]['pid'] and row['proto']=='tcp' for row in connects),(label,connects)
+    return result,connects,summary
+
+def endpoint_pairs(family):
+    local=tuple(ready[family]['local'][:2]);remote=tuple(ready[family]['remote'][:2])
+    return {(local,remote),(remote,local)}
+
+def dns_rows(rows,family):
+    actual=sorted((row.get('domain'),row.get('domain_source')) for row in rows)
+    expected=[(f'dns-{family}.fixture.test','dns')]*2
+    assert actual==expected,(actual,expected)
+    for row in rows:
+        ownership=json.loads(row['ownership_json'])
+        assert ownership['pid']==ready[family]['pid'],ownership
+        evidence=ownership['domain_evidence']
+        assert evidence['capture_kind']=='offline' and evidence['captured_at'],evidence
+        assert evidence['scope']=='host-ip' and not evidence['sni_ambiguous'],evidence
+        assert evidence['dns_candidate_count']==1 and evidence['dns_candidates']==[expected[0][0]],evidence
+
+def positive(label,family,fixture):
+    _,connects,summary=run(label,family,fixture,durable=True)
+    dns_rows(connects,family)
+    health=summary['pcap']
+    assert summary['domain_mode']=='pcap' and health['state']=='complete' and health['offline'],health
+    assert health['packets']==health['mappings']==health['delivered']==health['drained']==2,health
+    assert health['rejected_frames']==health['mapping_lost']==0 and not health['unhealthy'],health
+    persistence=summary['sqlite']
+    assert persistence['observed']==persistence['persisted']==2 and not persistence['failed'],persistence
+    assert persistence['queue_lost']==persistence['write_lost']==persistence['metadata_lost']==0,persistence
+    logged=[json.loads(line) for line in (root/f'{label}.file.jsonl').read_text().splitlines()]
+    assert next(row['summary'] for row in logged if 'summary' in row)['pcap']==health
+    logged=[row for row in logged if row.get('event')=='connect'];dns_rows(logged,family)
+    with sqlite3.connect(root/f'{label}.sqlite') as conn:
+        conn.row_factory=sqlite3.Row
+        stored=[dict(row) for row in conn.execute("SELECT pid,proto,local_ip,local_port,remote_ip,remote_port,domain,domain_source,ownership_json FROM events WHERE event='connect'")]
+        assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]==2
+        assert {((row['local_ip'],row['local_port']),(row['remote_ip'],row['remote_port'])) for row in stored}==endpoint_pairs(family),stored
+        assert all(row['pid']==ready[family]['pid'] and row['proto']=='tcp' for row in stored),stored
+        assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+        assert tuple(conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone())==(2,2,0,0,0,0)
+        assert json.loads(conn.execute('SELECT pcap_json FROM session_observation_outcomes').fetchone()[0])==health
+    dns_rows(stored,family)
+    identities=lambda rows:sorted(json.loads(row['ownership_json'])['observation_id'] for row in rows)
+    assert identities(connects)==identities(logged)==identities(stored),label
+    result={'label':label,'binary_sha256':hashes[binary],'summary':summary,'passed':True}
+    if baseline:
+        old,old_connects,old_summary=run('baseline-'+label,family,fixture,executable=baseline)
+        assert 'unsupported pcap datalink' in old.stderr and old_summary['domain_mode']=='disabled',old.stderr
+        assert all(row['domain']=='unknown' and not row.get('domain_source') for row in old_connects),old_connects
+        result['baseline_sha256']=hashes[baseline];result['baseline_domain_mode']=old_summary['domain_mode']
+    results.append(result)
+
+try:
+    for family in ['v4','v6']:
+        holder=subprocess.Popen([sys.executable,'-u','-c',holder_source,family,'claude'],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        holders[family]=holder
+        assert select.select([holder.stdout],[],[],5)[0],f'{family}: socket holder did not become ready'
+        line=holder.stdout.readline()
+        assert line,f'{family}: socket holder failed: {holder.stderr.read()}'
+        ready[family]=json.loads(line)
+        assert ready[family]['pid']==holder.pid and all(ready[family][endpoint][1]>1024 for endpoint in ['local','remote'])
+    wire={family:packets(family) for family in ready}
+    if baseline:
+        control=capture('baseline-ethernet-control',1,[bytes(12)+b'\x08\x00'+packet for packet in wire['v4']])
+        _,connects,summary=run('baseline-ethernet-control','v4',control,executable=baseline)
+        dns_rows(connects,'v4')
+        assert summary['domain_mode']=='pcap' and summary['pcap']['mappings']==2,'baseline must contain working pcap support'
+    for family,families in [('v4',[2]),('v6',[24,28,30])]:
+        for af in families:
+            for order,label in [('<','le'),('>','be')]:
+                name=f'null-{family}-af{af}-{label}'
+                positive(name,family,capture(name,0,[struct.pack(order+'I',af)+packet for packet in wire[family]],order))
+            name=f'loop-{family}-af{af}'
+            positive(name,family,capture(name,108,[struct.pack('!I',af)+packet for packet in wire[family]],'>' if family=='v6' else '<'))
+        name=f'raw-{family}'
+        positive(name,family,capture(name,101,wire[family]))
+        name=f'raw-fixed-{family}'
+        positive(name,family,capture(name,228 if family=='v4' else 229,wire[family]))
+
+    # Well-formed inner DNS/SNI must not override a conflicting or unknown
+    # encapsulation. Other negatives exercise short headers and IP truncation.
+    negative=[
+        ('null-unknown-family',0,'v4',[struct.pack('<I',7)+packet for packet in wire['v4']]),
+        ('null-v4-family-v6-payload',0,'v6',[struct.pack('<I',2)+packet for packet in wire['v6']]),
+        ('null-v6-family-v4-payload',0,'v4',[struct.pack('<I',30)+packet for packet in wire['v4']]),
+        ('null-short-header',0,'v4',[b'\x02\x00\x00']),
+        ('loop-wrong-byte-order',108,'v4',[struct.pack('<I',2)+packet for packet in wire['v4']]),
+        ('loop-unknown-family',108,'v4',[struct.pack('!I',23)+packet for packet in wire['v4']]),
+        ('loop-family-version-mismatch',108,'v6',[struct.pack('!I',2)+packet for packet in wire['v6']]),
+        ('loop-short-header',108,'v4',[b'\0\0\0']),
+        ('raw-unknown-version',101,'v4',[bytes([0x56])+packet[1:] for packet in wire['v4']]),
+        ('raw-fixed-v4-wrong-version',228,'v6',wire['v6']),
+        ('raw-fixed-v6-wrong-version',229,'v4',wire['v4']),
+    ]
+    for link,family,header in [(0,'v4',struct.pack('<I',2)),(108,'v6',struct.pack('!I',30)),
+                               (101,'v4',b''),(228,'v4',b''),(229,'v6',b'')]:
+        negative.append((f'truncated-ip-{link}',link,family,[header+packet[:-1] for packet in wire[family]]))
+    for label,link,family,frames in negative:
+        _,connects,summary=run(label,family,capture(label,link,frames))
+        assert summary['domain_mode']=='pcap' and summary['pcap']['state']=='complete',summary
+        assert summary['pcap']['mappings']==summary['pcap']['delivered']==summary['pcap']['drained']==0,summary
+        assert not summary['pcap']['unhealthy'],summary
+        assert all(row['domain']=='unknown' and not row.get('domain_source') for row in connects),(label,connects)
+        results.append({'label':label,'binary_sha256':hashes[binary],'summary':summary,'passed':True})
+    unknown=capture('unsupported-user0',147,wire['v4'])
+    rejected,connects,summary=run('unsupported-user0','v4',unknown)
+    assert 'unsupported pcap datalink' in rejected.stderr and summary['domain_mode']=='disabled',rejected.stderr
+    assert all(row['domain']=='unknown' and not row.get('domain_source') for row in connects),connects
+    (root/'results.json').write_text(json.dumps({'binaries':hashes,'holders':ready,'cases':results,
+        'qualification':'real high-port DNS attribution and unmatched SNI delivery; real :443 association and native interfaces remain unqualified'},indent=2)+'\n')
+    print('PASS actual libpcap NULL both byte orders/all BSD IPv6 families, LOOP, RAW and fixed IPv4/IPv6: real DNS attribution, unmatched SNI delivery without false socket attribution, selective options/extension filters, exact durable receipts and malformed/unsupported rejection',flush=True)
+finally:
+    for family,holder in holders.items():
+        if holder.poll() is None:
+            holder.stdin.write('\n');holder.stdin.flush()
+            try:holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        (root/f'holder-{family}.stderr').write_text(holder.stderr.read())
+        holder.stdin.close();holder.stdout.close();holder.stderr.close()
+PY
+# END LOOPBACK_RAW_LINK_REGRESSION
+
 e2e_section "Actual libpcap replay, loss, frame and fallback checks"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "pcap attribution/health proof failed"
 import json,os,pathlib,select,signal,socket,sqlite3,ssl,struct,subprocess,sys,tempfile,time
@@ -902,7 +1121,7 @@ try:
         print('PASS declared baseline executes same3001-packet replay and misses the last relevant mapping; candidate retains it',flush=True)
 
     for label,fixture,expected in [
-        ('unsupported-link',capture('raw-ip.pcap',[dns_packet()[14:]],101),'unsupported pcap datalink'),
+        ('unsupported-link',capture('unsupported-user0.pcap',[dns_packet()[14:]],147),'unsupported pcap datalink'),
         ('missing-file',root/'missing.pcap','pcap file metadata failed')]:
         result,_,summary=run(label,['--no-sqlite'],fixture)
         assert expected in result.stderr and summary['domain_mode']=='disabled','startup refusal did not report honest fallback'
@@ -912,7 +1131,7 @@ try:
     result,records,summary=run('runtime-read-error',['--no-sqlite'],broken,False)
     assert summary['pcap']['state']=='failed' and summary['pcap']['error'] and summary['domain_mode']=='disabled','fatal libpcap read error did not degrade visibly'
     assert 'pcap capture degraded' in result.stderr and len([row for row in records if row.get('event')=='connect'])==2,'fatal capture error hid valid socket observations'
-    print('PASS unsupported raw link, absent file/interface, real truncated-dump read failure and continuing valid socket observations',flush=True)
+    print('PASS unsupported user-defined link, absent file/interface, real truncated-dump read failure and continuing valid socket observations',flush=True)
 
     # The ordinary unprivileged process must retain the original permission
     # warning and PTR fallback behavior; select no targets to isolate capture.

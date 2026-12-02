@@ -1,6 +1,7 @@
-> **As-built note (updated 2026-11-30):** Capture filters UDP/TCP 53 and TCP 443.
-> Ethernet, Linux cooked SLL and SLL2 with up to two VLAN tags are supported;
-> other datalink types refuse with fallback. Explicit `--pcap-interface any`
+> **As-built note (updated 2026-12-01):** Capture filters UDP/TCP 53 and TCP 443.
+> Ethernet, Linux cooked SLL and SLL2 with up to two VLAN tags, BSD NULL/LOOP,
+> and headerless RAW/IPV4/IPV6 are supported. Other datalink types refuse with
+> fallback. Explicit `--pcap-interface any`
 > captures across interfaces visible in the current network namespace.
 > `--pcap-interface` and `--pcap-cache-max` work. DNS uses observed answer TTL,
 > capped at 300 seconds; SNI cache TTL remains 600 seconds. Lazy cleanup and the
@@ -86,6 +87,32 @@ types carrying non-EtherType payloads are rejected. The cooked address-length
 field may exceed its eight-byte storage, as specified by the formats. Packet
 direction and interface indices do not establish process identity or change
 the existing tuple/inode and host-IP evidence scopes.
+
+[NULL](https://www.tcpdump.org/linktypes/LINKTYPE_NULL.html) and
+[LOOP](https://www.tcpdump.org/linktypes/LINKTYPE_LOOP.html) prefix IP packets
+with a four-byte address family: `2` for IPv4 and `24`, `28` or `30` for IPv6.
+NULL uses the capture host's byte order, so replay accepts either order; LOOP
+requires network byte order. Unknown families, incomplete headers and a family
+that disagrees with the IP version are rejected. Headerless
+[RAW](https://www.tcpdump.org/linktypes/LINKTYPE_RAW.html) selects IPv4 or IPv6
+from the packet's version field. The fixed
+[IPV4](https://www.tcpdump.org/linktypes/LINKTYPE_IPV4.html) and
+[IPV6](https://www.tcpdump.org/linktypes/LINKTYPE_IPV6.html) formats require
+their declared version. All these formats use the same bounded transport,
+DNS and TLS decoders as Ethernet and cooked captures.
+
+Runtime datalink selection resolves RAW and LOOP through the linked libpcap's
+name lookup. Savefile LINKTYPE numbers can differ from native DLT numbers;
+for example, libpcap reads RAW savefile type `101` as native type `12` on Linux.
+The CLI replay regression uses real held IPv4/IPv6 sockets on high ports and
+checks DNS attribution plus live, file and SQLite receipts across these formats.
+A separate visible ClientHello is delivered for an unmatched port-443 tuple;
+neither real socket may acquire its SNI hostname. The native libpcap replay unit
+test checks the emitted SNI hostname and exact directional tuple through the
+capture worker, channel and cache for every supported format. This is offline
+format coverage. Real port-443 socket association through the new formats,
+native macOS capture and individual live interfaces still need their own
+runtime qualification; the existing privileged flow-attribution gate remains.
 
 ## Dataflow Diagram
 
@@ -430,7 +457,7 @@ network namespace. The automatic default-device selection remains unchanged.
    unresolved fallback, preserved valid socket observations and nonzero exit
 5. **Offline EOF**: Successful `complete` state; original timestamps retained
 6. **Unsupported datalink**: Startup warning names the unsupported type and the
-   accepted Ethernet/SLL/SLL2 formats, then PTR fallback
+   accepted Ethernet/SLL/SLL2, NULL/LOOP and raw-IP formats, then PTR fallback
 
 Regular-file replay streams through bounded backpressure before the first socket
 poll, including `--once`; fixtures larger than the 1000-message queue retain their
@@ -468,6 +495,13 @@ the record-count, handshake-size and shared wire-buffer limits above.
    selective; outer 802.1Q, 802.1ad and 0x9100 EtherTypes admit tagged traffic
    for bounded decoding. The same two-tag limit, IP validation and DNS/TLS port
    selection run before any hostname is extracted, including on `any`.
+   NULL/LOOP filters read IP fields after the fixed four-byte header, using
+   IPv4 IHL for port offsets and admitting supported IPv6 extension headers.
+   This preserves selection across capture byte orders and BSD family numbers
+   that differ from the reader's local address-family constants. The decoder
+   checks the family and IP version before producing evidence. RAW/IPV4/IPV6
+   use an IP filter without Ethernet VLAN branches, with the same port and
+   extension-header admission policy.
 2. **Minimal parsing**: Extract hostname, full tuple, capture time and DNS TTL
 3. **Bounded cache**: Prevent unbounded memory growth
 4. **Lazy eviction**: Amortize cleanup cost

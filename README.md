@@ -388,9 +388,15 @@ lookup can still leave a one-poll run unresolved.
 
 Pcap capture supports Ethernet and Linux cooked SLL/SLL2 frames, including up to
 two VLAN tags. This enables `--pcap-interface any` for host-wide Linux capture and
-offline replay of captures made with `tcpdump -i any`. Capture filters select
-DNS/TLS traffic for the actual datalink; the bounded parsers validate packet
-framing before accepting hostname evidence. Other datalink types produce an
+offline replay of captures made with `tcpdump -i any`. BSD NULL/LOOP and headerless
+RAW/IPV4/IPV6 formats also support DNS/SNI attribution. NULL replay handles either
+capture byte order and the documented BSD IPv6 family values; LOOP requires
+network byte order. Offline checks cover real DNS observations and SNI mapping
+delivery. Real TLS socket association through these new formats, native macOS
+capture and individual live interfaces still require runtime qualification.
+Capture filters select DNS/TLS traffic for the actual datalink; the bounded
+parsers validate packet framing and IP version before accepting hostname
+evidence. Other datalink types produce an
 actionable startup warning and fallback. Live idle timeouts keep
 the capture worker running. Final summaries expose `pcap` packet/mapping/delivery/
 drain/loss counters, kernel/interface drop snapshots, state and errors. Mapping
