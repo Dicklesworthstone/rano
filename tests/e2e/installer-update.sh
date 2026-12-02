@@ -236,7 +236,7 @@ PY
 e2e_section "Updater transport failure and installer environment/argv routing"
 python3 - "$RANO_BIN" <<'PY' || e2e_fail "Updater transport/environment/argv matrix failed"
 import json,os,pathlib,subprocess,sys,tempfile
-binary=sys.argv[1];root=pathlib.Path(tempfile.mkdtemp(prefix='rano-updater-'));tools=root/'tools';tools.mkdir()
+binary=str(pathlib.Path(sys.argv[1]).resolve());root=pathlib.Path(tempfile.mkdtemp(prefix='rano-updater-'));tools=root/'tools';tools.mkdir()
 curl=tools/'curl'
 script='''#!/usr/bin/env bash
 python3 - "$@" <<'CAPTURE'
@@ -268,5 +268,70 @@ for label,mode,installer_exit,success in [('success','success','0',True),('curl-
         installed=json.loads(capture.read_text())
         assert (installed['owner'],installed['repo'])==('audited-owner','audited-repo'),'OWNER/REPO applied to transport rather than installer'
         assert installed['args']==['--version','v0.2.1','--easy-mode','--dest',destination,'--from-source','--verify','--quiet','--no-gum'],'literal arguments were changed or evaluated'
+
+# Use a real unrelated Git working tree: normal updater invocation must never
+# promote its origin into executable installation policy. The transport seam
+# only returns the harmless receipt script above; no network or install occurs.
+project=root/'unrelated-project';project.mkdir()
+git_env=os.environ.copy()
+for key in ('GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE'):
+    git_env.pop(key,None)
+subprocess.run(['git','init','--quiet','-b','main',str(project)],env=git_env,check=True)
+subprocess.run(['git','-C',str(project),'remote','add','origin','https://github.com/unrelated-fixture-owner/unrelated-fixture-project.git'],env=git_env,check=True)
+
+def source_case(label,arguments=(),overrides=None,expected=None,error=None,executable=binary):
+    capture=root/f'{label}-installer.json';curl_capture=root/f'{label}-curl.json'
+    env=git_env.copy()
+    for key in ('RANO_OWNER','RANO_REPO','RANO_BRANCH'):
+        env.pop(key,None)
+    env.update({'PATH':str(tools)+os.pathsep+env['PATH'],'OWNER':'ambient-installer-owner','REPO':'ambient-installer-repo',
+                'INSTALLER_CAPTURE':str(capture),'CURL_CAPTURE':str(curl_capture),
+                'CONTROLLED_INSTALLER':script,'CURL_MODE':'success','INSTALLER_EXIT':'0'})
+    if overrides:env.update(overrides)
+    result=subprocess.run([executable,'update',*arguments],cwd=project,capture_output=True,text=True,env=env,timeout=20)
+    (root/f'{label}.stdout').write_text(result.stdout);(root/f'{label}.stderr').write_text(result.stderr)
+    if error:
+        assert result.returncode!=0 and error in result.stderr,f'{label}: invalid source was accepted or diagnostic was unhelpful: {result}'
+        assert not curl_capture.exists() and not capture.exists(),f'{label}: invalid source reached transport or execution'
+    else:
+        assert result.returncode==0 and expected is not None,f'{label}: {result.stderr}'
+        downloaded=json.loads(curl_capture.read_text());installed=json.loads(capture.read_text())
+        owner,repo,reference=expected
+        assert downloaded['args'][downloaded['args'].index('--url')+1]==f'https://raw.githubusercontent.com/{owner}/{repo}/{reference}/install.sh',downloaded
+        assert (installed['owner'],installed['repo'])==(owner,repo),installed
+    return result
+
+official=('Dicklesworthstone','rano','main')
+source_case('fixed-default-inside-unrelated-project',expected=official)
+source_case('explicit-env-pair',overrides={'RANO_OWNER':'env-owner','RANO_REPO':'rano.fork_2','RANO_BRANCH':'feature/env'},expected=('env-owner','rano.fork_2','feature/env'))
+source_case('explicit-cli-overrides-partial-env',['--owner','cli-owner','--repo','cli-repo'],{'RANO_OWNER':'invalid/ignored'},('cli-owner','cli-repo','main'))
+source_case('explicit-cli-overrides-env-pair',['--owner','cli-owner','--repo','cli-repo','--branch','feature/cli'],{'RANO_OWNER':'env-owner','RANO_REPO':'env-repo','RANO_BRANCH':'feature/env'},('cli-owner','cli-repo','feature/cli'))
+source_case('partial-env-owner',overrides={'RANO_OWNER':'owner'},error='must be set together')
+source_case('partial-env-repo',overrides={'RANO_REPO':'repo'},error='must be set together')
+source_case('partial-cli-owner',['--owner','owner'],{'RANO_OWNER':'env-owner','RANO_REPO':'env-repo'},error='--repo')
+source_case('partial-cli-repo',['--repo','repo'],{'RANO_OWNER':'env-owner','RANO_REPO':'env-repo'},error='--owner')
+for index,invalid in enumerate(('', '..', 'owner/repo', 'owner%2Frepo', 'owner?query', 'owner#fragment', 'owner\\repo', 'owner name', 'owner\n', 'équipe')):
+    source_case(f'invalid-cli-owner-{index}',['--owner',invalid,'--repo','rano'],error='--owner')
+    source_case(f'invalid-cli-repo-{index}',['--owner','owner','--repo',invalid],error='--repo')
+    source_case(f'invalid-env-owner-{index}',overrides={'RANO_OWNER':invalid,'RANO_REPO':'rano'},error='RANO_OWNER')
+    source_case(f'invalid-env-repo-{index}',overrides={'RANO_OWNER':'owner','RANO_REPO':invalid},error='RANO_REPO')
+for index,reference in enumerate(('', '../other', 'main/../other', '/main', 'main//other', '.hidden', 'main.lock', 'main\n', 'main?query')):
+    source_case(f'invalid-cli-ref-{index}',['--branch',reference],error='--branch/RANO_BRANCH')
+    source_case(f'invalid-env-ref-{index}',overrides={'RANO_BRANCH':reference},error='--branch/RANO_BRANCH')
+for index,(reference,encoded) in enumerate((('feature/routing','feature/routing'),('refs/tags/v0.2.2','refs/tags/v0.2.2'),('topic#one','topic%23one'),('topic%2Fone','topic%252Fone'),('münchen/topic','m%C3%BCnchen/topic'))):
+    source_case(f'literal-ref-{index}',['--branch',reference],expected=('Dicklesworthstone','rano',encoded))
+if os.name=='posix':
+    non_utf8=os.fsdecode(b'\xff')
+    source_case('non-utf8-env-owner',overrides={'RANO_OWNER':non_utf8,'RANO_REPO':'repo'},error='RANO_OWNER must be valid UTF-8')
+    source_case('non-utf8-env-repo',overrides={'RANO_OWNER':'owner','RANO_REPO':non_utf8},error='RANO_REPO must be valid UTF-8')
+    source_case('non-utf8-env-ref',overrides={'RANO_BRANCH':non_utf8},error='RANO_BRANCH must be valid UTF-8')
+    source_case('explicit-cli-overrides-non-utf8-env',['--owner','cli-owner','--repo','cli-repo','--branch','chosen-ref'],{'RANO_OWNER':non_utf8,'RANO_REPO':non_utf8,'RANO_BRANCH':non_utf8},('cli-owner','cli-repo','chosen-ref'))
+baseline=os.environ.get('RANO_UPDATE_SOURCE_BASELINE')
+if baseline:
+    baseline=str(pathlib.Path(baseline).resolve())
+    source_case('baseline-executes-unrelated-origin',expected=('unrelated-fixture-owner','unrelated-fixture-project','main'),executable=baseline)
+    source_case('baseline-unescaped-ref',['--owner','chosen-owner','--repo','chosen-repo','--branch','topic#one'],expected=('chosen-owner','chosen-repo','topic#one'),executable=baseline)
+    print('PASS baseline discrimination: ambient working tree selected executable code and literal ref fragment changed URL meaning; candidate rejects implicit source selection and preserves ref bytes',flush=True)
+print('PASS fixed default source, explicit CLI/env precedence, early rejection before transport, and literal Git ref routing from an unrelated working tree',flush=True)
 print(f'PASS controlled updater transport/environment/literal argv and failure propagation; fixtures retained: {root}. No remote service or operator binary modified.',flush=True)
 PY

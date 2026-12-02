@@ -5706,7 +5706,7 @@ fn print_help() {
 
 fn print_update_help() {
     println!(
-        "rano update - update the binary\n\nUSAGE:\n  rano update [options]\n\nOPTIONS:\n  --version <v>     Install a specific version (e.g., v0.2.0)\n  --system          Install system-wide (/usr/local/bin)\n  --easy-mode       Auto-update PATH in shell rc files\n  --dest <path>     Install destination directory\n  --from-source     Build from source instead of downloading binaries\n  --verify          Verify installation after update\n  --quiet           Suppress non-error output\n  --no-gum          Disable gum formatting in installer\n  --owner <owner>   GitHub owner/org override\n  --repo <repo>     GitHub repo override\n  --branch <name>   GitHub branch (default: main)\n  -h, --help        Show this help\n  -V, --version     Show version\n"
+        "rano update - update the binary\n\nUSAGE:\n  rano update [options]\n\nSOURCE:\n  Defaults to Dicklesworthstone/rano, independent of the working directory.\n  Override with both --owner/--repo, or both RANO_OWNER/RANO_REPO.\n  A complete CLI pair takes precedence over environment settings.\n\nOPTIONS:\n  --version <v>     Install a specific version (e.g., v0.2.0)\n  --system          Install system-wide (/usr/local/bin)\n  --easy-mode       Auto-update PATH in shell rc files\n  --dest <path>     Install destination directory\n  --from-source     Build from source instead of downloading binaries\n  --verify          Verify installation after update\n  --quiet           Suppress non-error output\n  --no-gum          Disable gum formatting in installer\n  --owner <owner>   GitHub owner/org override (requires --repo)\n  --repo <repo>     GitHub repo override (requires --owner)\n  --branch <ref>    Installer Git ref (then RANO_BRANCH, default: main)\n  -h, --help        Show this help\n  -V               Show version\n"
     );
 }
 
@@ -8283,81 +8283,134 @@ fn write_sqlite_batch_checked<E: From<rusqlite::Error>>(
 
 fn self_update(update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> {
     let (owner, repo) = resolve_repo(&update)?;
-    let branch = update
-        .branch
-        .clone()
-        .or_else(|| env::var("RANO_BRANCH").ok())
-        .unwrap_or_else(|| "main".to_string());
+    let branch = resolve_update_branch(&update, env::var_os("RANO_BRANCH"))?;
 
     self_update_unix(&update, &owner, &repo, &branch)
 }
 
 fn resolve_repo(update: &UpdateCommand) -> Result<(String, String), Box<dyn std::error::Error>> {
+    resolve_repo_with_environment(update, env::var_os("RANO_OWNER"), env::var_os("RANO_REPO"))
+        .map_err(Into::into)
+}
+
+fn resolve_repo_with_environment(
+    update: &UpdateCommand,
+    environment_owner: Option<std::ffi::OsString>,
+    environment_repo: Option<std::ffi::OsString>,
+) -> Result<(String, String), String> {
     const DEFAULT_OWNER: &str = "Dicklesworthstone";
     const DEFAULT_REPO: &str = "rano";
 
-    if update.owner.is_some() || update.repo.is_some() {
-        let owner = update.owner.clone().ok_or_else(
-            || "Missing --owner (both --owner and --repo are required when overriding).",
-        )?;
-        let repo = update.repo.clone().ok_or_else(
-            || "Missing --repo (both --owner and --repo are required when overriding).",
-        )?;
-        return Ok((owner, repo));
-    }
-    if let (Ok(owner), Ok(repo)) = (env::var("RANO_OWNER"), env::var("RANO_REPO")) {
-        return Ok((owner, repo));
-    }
-    if let Some((owner, repo)) = repo_from_git() {
-        return Ok((owner, repo));
-    }
-    eprintln!(
-        "Using default update repo {}/{} (set RANO_OWNER/RANO_REPO to override).",
-        DEFAULT_OWNER, DEFAULT_REPO
-    );
-    Ok((DEFAULT_OWNER.to_string(), DEFAULT_REPO.to_string()))
+    let (owner, repo, owner_source, repo_source) =
+        if update.owner.is_some() || update.repo.is_some() {
+            let owner = update.owner.clone().ok_or_else(
+                || "Missing --owner (both --owner and --repo are required when overriding).",
+            )?;
+            let repo = update.repo.clone().ok_or_else(
+                || "Missing --repo (both --owner and --repo are required when overriding).",
+            )?;
+            (owner, repo, "--owner", "--repo")
+        } else {
+            match (environment_owner, environment_repo) {
+                (None, None) => (
+                    DEFAULT_OWNER.to_string(),
+                    DEFAULT_REPO.to_string(),
+                    "default owner",
+                    "default repo",
+                ),
+                (Some(owner), Some(repo)) => (
+                    owner
+                        .into_string()
+                        .map_err(|_| "RANO_OWNER must be valid UTF-8")?,
+                    repo.into_string()
+                        .map_err(|_| "RANO_REPO must be valid UTF-8")?,
+                    "RANO_OWNER",
+                    "RANO_REPO",
+                ),
+                _ => return Err("RANO_OWNER and RANO_REPO must be set together".to_string()),
+            }
+        };
+
+    // The working tree belongs to the observed project, not necessarily rano.
+    // It must never select code for the updater to download and execute.
+    validate_update_repo_component(&owner, owner_source)?;
+    validate_update_repo_component(&repo, repo_source)?;
+    Ok((owner, repo))
 }
 
-fn repo_from_git() -> Option<(String, String)> {
-    let output = ProcessCommand::new("git")
-        .arg("config")
-        .arg("--get")
-        .arg("remote.origin.url")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+fn validate_update_repo_component(value: &str, source: &str) -> Result<(), String> {
+    // Match install.sh's repository-name contract, before any transport starts.
+    if !value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "{source} must start with a letter or digit and contain only ASCII letters, digits, '.', '_' or '-'"
+        ));
     }
-    let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    parse_github_repo(&url)
+    Ok(())
 }
 
-fn parse_github_repo(url: &str) -> Option<(String, String)> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return None;
+fn resolve_update_branch(
+    update: &UpdateCommand,
+    environment_branch: Option<std::ffi::OsString>,
+) -> Result<String, String> {
+    if let Some(branch) = &update.branch {
+        return Ok(branch.clone());
     }
-    if let Some(stripped) = trimmed.strip_prefix("git@github.com:") {
-        return split_owner_repo(stripped);
-    }
-    if let Some(stripped) = trimmed.strip_prefix("https://github.com/") {
-        return split_owner_repo(stripped);
-    }
-    if let Some(stripped) = trimmed.strip_prefix("ssh://git@github.com/") {
-        return split_owner_repo(stripped);
-    }
-    None
+    environment_branch
+        .map(|branch| {
+            branch
+                .into_string()
+                .map_err(|_| "RANO_BRANCH must be valid UTF-8".to_string())
+        })
+        .transpose()
+        .map(|branch| branch.unwrap_or_else(|| "main".to_string()))
 }
 
-fn split_owner_repo(input: &str) -> Option<(String, String)> {
-    let trimmed = input.trim_end_matches(".git").trim_matches('/');
-    let mut iter = trimmed.splitn(2, '/');
-    let owner = iter.next()?.to_string();
-    let repo = iter.next()?.to_string();
-    if owner.is_empty() || repo.is_empty() {
-        return None;
+fn update_installer_url(owner: &str, repo: &str, reference: &str) -> Result<String, String> {
+    validate_update_repo_component(owner, "update owner")?;
+    validate_update_repo_component(repo, "update repo")?;
+    if reference.is_empty()
+        || reference == "@"
+        || reference.ends_with('.')
+        || reference.contains("..")
+        || reference.contains("@{")
+        || reference.bytes().any(|byte| {
+            byte <= b' '
+                || byte == 0x7f
+                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        || reference
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Err(
+            "--branch/RANO_BRANCH must be a valid Git ref without traversal or control characters"
+                .to_string(),
+        );
     }
-    Some((owner, repo))
+
+    // Preserve slash-containing refs, while treating literal '#'/'%' and UTF-8
+    // bytes as ref characters rather than URL fragments or encoded separators.
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(reference.len());
+    for byte in reference.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    Ok(format!(
+        "https://raw.githubusercontent.com/{owner}/{repo}/{encoded}/install.sh"
+    ))
 }
 
 fn update_installer_command(update: &UpdateCommand, owner: &str, repo: &str) -> ProcessCommand {
@@ -8406,10 +8459,7 @@ fn self_update_unix(
     repo: &str,
     branch: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let script_url = format!(
-        "https://raw.githubusercontent.com/{}/{}/{}/install.sh",
-        owner, repo, branch
-    );
+    let script_url = update_installer_url(owner, repo, branch)?;
     // Finish and verify the transport before starting an installer. A pipeline
     // can otherwise hide curl's failure behind a successful empty bash process.
     let download = ProcessCommand::new("curl")
@@ -17826,6 +17876,177 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn updater_repository_selection_requires_explicit_complete_overrides() {
+        let defaults = parse_update_args(&[]).unwrap();
+        assert_eq!(
+            resolve_repo_with_environment(&defaults, None, None).unwrap(),
+            ("Dicklesworthstone".to_string(), "rano".to_string())
+        );
+        assert_eq!(
+            resolve_repo_with_environment(
+                &defaults,
+                Some("env-owner".into()),
+                Some("rano.fork_2".into()),
+            )
+            .unwrap(),
+            ("env-owner".to_string(), "rano.fork_2".to_string())
+        );
+        for environment in [(Some("owner".into()), None), (None, Some("repo".into()))] {
+            assert!(
+                resolve_repo_with_environment(&defaults, environment.0, environment.1).is_err()
+            );
+        }
+        let explicit = parse_update_args(&[
+            "--owner".to_string(),
+            "cli-owner".to_string(),
+            "--repo".to_string(),
+            "cli-repo".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_repo_with_environment(&explicit, Some("invalid/ignored".into()), None).unwrap(),
+            ("cli-owner".to_string(), "cli-repo".to_string())
+        );
+        for option in ["--owner", "--repo"] {
+            let partial = parse_update_args(&[option.to_string(), "cli-only".to_string()]).unwrap();
+            assert!(
+                resolve_repo_with_environment(
+                    &partial,
+                    Some("env-owner".into()),
+                    Some("env-repo".into()),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn updater_rejects_invalid_repository_components_before_building_a_url() {
+        let defaults = parse_update_args(&[]).unwrap();
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../owner",
+            "owner/repo",
+            "owner?query",
+            "owner#fragment",
+            "owner%2Frepo",
+            "owner\\repo",
+            "owner name",
+            "owner\n",
+            "-owner",
+            "équipe",
+        ] {
+            for (owner, repo) in [(invalid, "rano"), ("good-owner", invalid)] {
+                assert!(
+                    resolve_repo_with_environment(&defaults, Some(owner.into()), Some(repo.into()))
+                        .is_err(),
+                    "invalid repository source was accepted: {owner:?}/{repo:?}"
+                );
+                assert!(update_installer_url(owner, repo, "main").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn updater_preserves_explicit_refs_as_literal_url_paths() {
+        let defaults = parse_update_args(&[]).unwrap();
+        assert_eq!(resolve_update_branch(&defaults, None).unwrap(), "main");
+        assert_eq!(
+            resolve_update_branch(&defaults, Some("env/topic".into())).unwrap(),
+            "env/topic"
+        );
+        let explicit =
+            parse_update_args(&["--branch".to_string(), "cli/topic".to_string()]).unwrap();
+        assert_eq!(
+            resolve_update_branch(&explicit, Some("env/topic".into())).unwrap(),
+            "cli/topic"
+        );
+        for (reference, encoded) in [
+            ("main", "main"),
+            ("feature/routing", "feature/routing"),
+            ("refs/tags/v0.2.2", "refs/tags/v0.2.2"),
+            ("topic#one", "topic%23one"),
+            ("topic%2Fone", "topic%252Fone"),
+            ("münchen/topic", "m%C3%BCnchen/topic"),
+            (
+                "a97b22e9cddfbbb40fde3a4d1573045e82e0486d",
+                "a97b22e9cddfbbb40fde3a4d1573045e82e0486d",
+            ),
+        ] {
+            assert_eq!(
+                update_installer_url("chosen-owner", "chosen-repo", reference).unwrap(),
+                format!(
+                    "https://raw.githubusercontent.com/chosen-owner/chosen-repo/{encoded}/install.sh"
+                )
+            );
+        }
+        for invalid in [
+            "",
+            "@",
+            "../main",
+            "main/../other",
+            "foo..bar",
+            "/main",
+            "main/",
+            "main//child",
+            ".hidden",
+            "main.lock",
+            "refs/heads/topic.lock",
+            "a@{b",
+            "a b",
+            "a\\b",
+            "a~1",
+            "a^1",
+            "a?b",
+            "a*b",
+            "a[b",
+            "main\n",
+            "main.",
+        ] {
+            assert!(
+                update_installer_url("owner", "repo", invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updater_does_not_silently_drop_non_utf8_environment_overrides() {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        let defaults = parse_update_args(&[]).unwrap();
+        assert!(
+            resolve_repo_with_environment(&defaults, Some(invalid.clone()), Some("repo".into()))
+                .is_err()
+        );
+        assert!(
+            resolve_repo_with_environment(&defaults, Some("owner".into()), Some(invalid.clone()))
+                .is_err()
+        );
+        assert!(resolve_update_branch(&defaults, Some(invalid.clone())).is_err());
+        let explicit = parse_update_args(&[
+            "--owner".to_string(),
+            "chosen-owner".to_string(),
+            "--repo".to_string(),
+            "chosen-repo".to_string(),
+            "--branch".to_string(),
+            "chosen-ref".to_string(),
+        ])
+        .unwrap();
+        assert!(
+            resolve_repo_with_environment(&explicit, Some(invalid.clone()), Some(invalid.clone()))
+                .is_ok()
+        );
+        assert_eq!(
+            resolve_update_branch(&explicit, Some(invalid)).unwrap(),
+            "chosen-ref"
+        );
     }
 
     #[test]

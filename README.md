@@ -465,6 +465,18 @@ rano update --system
 rano update --owner your-org --repo rano --branch main
 ```
 
+The update source defaults to `Dicklesworthstone/rano` in every working directory.
+A project's Git remotes do not select the installer that rano downloads and runs.
+To select a different source, provide both `--owner` and `--repo`, or set both
+`RANO_OWNER` and `RANO_REPO`. A complete CLI pair takes precedence over environment
+settings; incomplete or invalid selected overrides fail before any download.
+
+The installer ref comes from `--branch`, then `RANO_BRANCH`, then `main`.
+Slash-containing refs such as `feature/routing` and full tag refs are supported.
+Literal URL characters and UTF-8 ref names are encoded as part of the ref;
+traversal, empty components and invalid Git ref syntax are rejected before
+transport. `--version` still selects the release installed by that installer.
+
 ### `rano report`
 
 Generate reports from SQLite event history.
