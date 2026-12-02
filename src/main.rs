@@ -1304,6 +1304,8 @@ struct DiffArgs {
     threshold_pct: f64,
     /// Output in JSON format
     json: bool,
+    /// Require finalized observation and persistence receipts without recorded failures
+    strict: bool,
     /// Color mode
     color: ColorMode,
 }
@@ -1316,6 +1318,7 @@ impl Default for DiffArgs {
             sqlite_path: "observer.sqlite".to_string(),
             threshold_pct: 50.0,
             json: false,
+            strict: false,
             color: ColorMode::Auto,
         }
     }
@@ -1345,18 +1348,18 @@ impl Default for StatusArgs {
 /// Default format for status output
 const STATUS_DEFAULT_FORMAT: &str = "{active} active | anthropic:{anthropic} openai:{openai}";
 
-/// Result of comparing two sessions.
+/// Set and count differences between the stored observations of two sessions.
 #[derive(Clone, Debug)]
 struct DiffResult {
-    /// Domains present in new session but not in old
+    /// Domains retained only in the new session's event history
     new_domains: Vec<String>,
-    /// Domains present in old session but not in new
+    /// Domains retained only in the old session's event history
     removed_domains: Vec<String>,
     /// Domains with count change exceeding threshold: (domain, old_count, new_count)
     changed_domains: Vec<(String, i64, i64)>,
-    /// Process names that appeared in new session
+    /// Process names retained only in the new session's event history
     new_processes: Vec<String>,
-    /// Process names that were removed from old session
+    /// Process names retained only in the old session's event history
     removed_processes: Vec<String>,
     /// Provider count changes: provider -> (old_count, new_count)
     provider_changes: HashMap<String, (i64, i64)>,
@@ -1364,6 +1367,9 @@ struct DiffResult {
     old_run_id: String,
     /// New session run_id
     new_run_id: String,
+    /// Validated whole-session receipts from the same snapshot as the event counts
+    old_quality: ReportQuality,
+    new_quality: ReportQuality,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -2311,7 +2317,7 @@ struct DropState {
     dropped_since_warn: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct SqliteOutcome {
     observed: u64,
     persisted: u64,
@@ -4938,6 +4944,10 @@ fn parse_diff_args(argv: &[String]) -> Result<DiffArgs, String> {
                 args.json = true;
                 i += 1;
             }
+            "--strict" => {
+                args.strict = true;
+                i += 1;
+            }
             "--color" => {
                 i += 1;
                 let value = require_value(argv, i, "--color")?;
@@ -5792,20 +5802,24 @@ OPTIONS:\n\
   --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
   --threshold <N>   Percentage change threshold for 'significant' (default: 50)\n\
   --json            Output in JSON format\n\
+  --strict          Require both finalized receipts with no recorded failures\n\
   --color <mode>    Color output: auto|always|never (default: auto)\n\
   --no-color        Disable color output\n\
   -h, --help        Show this help\n\
   -V, --version     Show version\n\n\
 OUTPUT SECTIONS:\n\
-  New domains       Domains in new session but not in old\n\
-  Removed domains   Domains in old session but not in new\n\
-  Changed domains   Domains with count change exceeding threshold\n\
-  New processes     Process names that appeared in new session\n\
-  Provider changes  Significant count changes per provider\n\n\
+  Basis and quality Stored observations and validated receipts for each session\n\
+  Domains           Domains retained only in old/new history, and count changes\n\
+  Processes         Process names retained only in old/new history\n\
+  Providers         Changes in stored event counts per provider\n\n\
+Missing observations do not establish absence or unchanged behavior. Default\n\
+comparisons remain available for legacy, unfinished, and degraded histories.\n\
+--strict rejects these histories before output; it does not prove complete capture.\n\n\
 EXAMPLES:\n\
   rano diff --old abc123 --new def456\n\
   rano diff --old morning-claude-audit-2026-01-20 --new afternoon-claude-audit-2026-01-20\n\
-  rano diff --old abc123 --new def456 --threshold 25 --json\n"
+  rano diff --old abc123 --new def456 --threshold 25 --json\n\
+  rano diff --old abc123 --new def456 --strict --json\n"
     );
 }
 
@@ -12281,6 +12295,9 @@ fn run_diff(args: DiffArgs) -> Result<(), String> {
 
     // Compute the diff
     let result = compute_session_diff(&conn, &args.old_id, &args.new_id, args.threshold_pct)?;
+    if args.strict {
+        require_strict_diff_quality(&result)?;
+    }
 
     // Output
     let color_enabled = resolve_color_mode(args.color);
@@ -12293,7 +12310,7 @@ fn run_diff(args: DiffArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Compute a diff between two sessions identified by run_id.
+/// Compare stored observations and validate their session receipts in one snapshot.
 fn compute_session_diff(
     conn: &Connection,
     old_id: &str,
@@ -12303,14 +12320,27 @@ fn compute_session_diff(
     if !threshold_pct.is_finite() || !(0.0..=100.0).contains(&threshold_pct) {
         return Err("diff threshold must be finite and between 0 and 100".to_string());
     }
-    // Resolve both sessions and aggregate their domains, processes and
-    // providers from the same read snapshot while the monitor keeps writing.
+    // Resolve both sessions, validate receipts, and aggregate domains, processes
+    // and providers from the same snapshot while the monitor keeps writing.
     let snapshot = conn
         .unchecked_transaction()
         .map_err(|error| format!("Failed to start diff snapshot: {error}"))?;
     let conn: &Connection = &snapshot;
     let old_id = resolve_session_reference(conn, old_id)?;
     let new_id = resolve_session_reference(conn, new_id)?;
+    let session_quality = |side: &str, run_id: &str| {
+        query_report_quality(
+            conn,
+            &ReportFilter {
+                run_id: Some(run_id.to_string()),
+                since: None,
+                until: None,
+            },
+        )
+        .map_err(|error| format!("Failed to validate {side} session '{run_id}': {error}"))
+    };
+    let old_quality = session_quality("old", &old_id)?;
+    let new_quality = session_quality("new", &new_id)?;
 
     // Get domain counts for each session
     let old_domains = get_session_domain_counts(conn, &old_id)?;
@@ -12404,7 +12434,45 @@ fn compute_session_diff(
         provider_changes,
         old_run_id: old_id.to_string(),
         new_run_id: new_id.to_string(),
+        old_quality,
+        new_quality,
     })
+}
+
+fn require_strict_diff_quality(result: &DiffResult) -> Result<(), String> {
+    for (side, run_id, quality) in [
+        ("old", &result.old_run_id, &result.old_quality),
+        ("new", &result.new_run_id, &result.new_quality),
+    ] {
+        if quality.state() == "no_recorded_failures"
+            && quality.sessions == 1
+            && quality.sqlite_accounted == 1
+            && quality.observation_accounted == 1
+        {
+            continue;
+        }
+        return Err(format!(
+            "--strict rejected {side} session '{run_id}': quality={} (unfinished={}); \
+             finalized SQLite receipts={}/{} (failed={}, queue_lost={}, write_lost={}, metadata_lost={}); \
+             finalized observation receipts={}/{} (failed={}, incomplete_polls={}, observation_errors={}). \
+             Select finalized sessions with both receipts and no recorded failures; \
+             rerun monitoring if needed, or omit --strict to inspect stored observations",
+            quality.state(),
+            quality.unfinished_sessions,
+            quality.sqlite_accounted,
+            quality.sessions,
+            quality.sqlite_failed,
+            quality.sqlite.queue_lost,
+            quality.sqlite.write_lost,
+            quality.sqlite.metadata_lost,
+            quality.observation_accounted,
+            quality.sessions,
+            quality.observation_failed,
+            quality.observation.incomplete_polls,
+            quality.observation.observation_errors,
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_session_reference(conn: &Connection, reference: &str) -> Result<String, String> {
@@ -12542,16 +12610,32 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     let reset = if color_enabled { "\x1b[0m" } else { "" };
 
     println!(
-        "{}Session Diff{}\n  old: {}\n  new: {}\n",
+        "{}Session Diff{}\n  old: {}\n  new: {}\n  Basis: stored_observations\n",
         bold,
         reset,
         display_text(&result.old_run_id),
         display_text(&result.new_run_id)
     );
+    println!(
+        "{}Old session quality:{}\n{}",
+        bold,
+        reset,
+        result.old_quality.pretty()
+    );
+    println!(
+        "{}New session quality:{}\n{}",
+        bold,
+        reset,
+        result.new_quality.pretty()
+    );
+    println!(
+        "Counts and set differences describe stored event rows. Missing observations cannot \
+         establish actual absence or unchanged behavior.\n"
+    );
 
     // Provider changes
     if !result.provider_changes.is_empty() {
-        println!("{}Provider Changes:{}", cyan, reset);
+        println!("{}Stored provider event counts:{}", cyan, reset);
         let mut sorted_providers: Vec<_> = result.provider_changes.iter().collect();
         sorted_providers.sort_by(|a, b| a.0.cmp(b.0));
         for (provider, (old, new)) in sorted_providers {
@@ -12575,7 +12659,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     // New domains
     if !result.new_domains.is_empty() {
         println!(
-            "{}New Domains:{} ({} added)",
+            "{}Domains observed only in new history:{} ({})",
             green,
             reset,
             result.new_domains.len()
@@ -12589,7 +12673,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     // Removed domains
     if !result.removed_domains.is_empty() {
         println!(
-            "{}Removed Domains:{} ({} removed)",
+            "{}Domains observed only in old history:{} ({})",
             red,
             reset,
             result.removed_domains.len()
@@ -12602,7 +12686,10 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
 
     // Changed domains (significant count changes)
     if !result.changed_domains.is_empty() {
-        println!("{}Changed Domains:{} (count changes)", yellow, reset);
+        println!(
+            "{}Domain count changes in stored observations:{}",
+            yellow, reset
+        );
         for (domain, old, new) in &result.changed_domains {
             let diff = new - old;
             let sign = if diff > 0 { "+" } else { "" };
@@ -12624,7 +12711,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     // New processes
     if !result.new_processes.is_empty() {
         println!(
-            "{}New Processes:{} ({} appeared)",
+            "{}Processes observed only in new history:{} ({})",
             green,
             reset,
             result.new_processes.len()
@@ -12638,7 +12725,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     // Removed processes
     if !result.removed_processes.is_empty() {
         println!(
-            "{}Removed Processes:{} ({} disappeared)",
+            "{}Processes observed only in old history:{} ({})",
             red,
             reset,
             result.removed_processes.len()
@@ -12658,7 +12745,10 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
         || !result.provider_changes.is_empty();
 
     if !has_changes {
-        println!("{}No significant differences found.{}", cyan, reset);
+        println!(
+            "{}No differences in stored observations at the selected threshold.{}",
+            cyan, reset
+        );
     }
 
     Ok(())
@@ -12675,6 +12765,12 @@ fn output_diff_json(result: &DiffResult) -> Result<(), String> {
     json.push_str(&format!(
         "  \"new_run_id\": \"{}\",\n",
         escape_json(&result.new_run_id)
+    ));
+    json.push_str("  \"basis\": \"stored_observations\",\n");
+    json.push_str(&format!(
+        "  \"quality\": {{\"old\": {}, \"new\": {}}},\n",
+        result.old_quality.json(),
+        result.new_quality.json()
     ));
 
     // new_domains array
@@ -14662,7 +14758,7 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
 /// Final receipts cover a whole monitoring session, even when the event report
 /// selects a smaller time window. Keep availability separate from zero loss:
 /// an interrupted observer or a legacy archive cannot establish a clean run.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct ReportQuality {
     sessions: u64,
     degraded_sessions: u64,
@@ -14777,6 +14873,8 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
         .map_err(|error| format!("Failed to count events without run identity: {error}"))?;
 
     let has_sessions = table_exists(conn, "sessions")?;
+    let has_start = has_sessions && column_exists(conn, "sessions", "start_ts")?;
+    let has_end = has_sessions && column_exists(conn, "sessions", "end_ts")?;
     let has_sqlite = table_exists(conn, "session_sqlite_outcomes")?;
     let has_observation = table_exists(conn, "session_observation_outcomes")?;
     let mut selected = String::from("SELECT run_id FROM events WHERE 1=1");
@@ -14793,7 +14891,10 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             selected.push_str(" AND run_id=?");
             params.push(run_id.clone());
         }
-        if let Some(since) = &filter.since {
+        if let Some(since) = &filter.since
+            && has_start
+            && has_end
+        {
             // Wall-clock correction can put a finalized end before its start.
             // Their normalized minimum/maximum conservatively bound the two
             // recorded endpoints; assuming a forward clock would hide even
@@ -14804,7 +14905,10 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             );
             params.push(since.clone());
         }
-        if let Some(until) = &filter.until {
+        if let Some(until) = &filter.until
+            && has_start
+            && has_end
+        {
             selected.push_str(
                 " AND (CASE WHEN end_ts IS NULL THEN rano_utc(start_ts) \
                  ELSE MIN(rano_utc(start_ts),rano_utc(end_ts)) END)<rano_utc(?)",
@@ -14812,8 +14916,14 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             params.push(until.clone());
         }
     }
-    let metadata = if has_sessions {
+    // Older archives may contain only session identities. Without both time
+    // columns there is no sound metadata-only overlap bound; retain possible
+    // matches. A missing end column is unavailable finalization evidence, not
+    // evidence that a monitor is still running.
+    let metadata = if has_end {
         "s.run_id,s.end_ts"
+    } else if has_sessions {
+        "s.run_id,NULL"
     } else {
         "NULL,NULL"
     };
@@ -14867,7 +14977,7 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             add_quality_count(&mut quality.unknown_sessions, 1)?;
             if metadata.is_none() {
                 add_quality_count(&mut quality.legacy_sessions, 1)?;
-            } else {
+            } else if has_end {
                 add_quality_count(&mut quality.unfinished_sessions, 1)?;
             }
             continue;
@@ -20695,6 +20805,10 @@ mod tests {
         assert!(result.new_processes.is_empty());
         assert!(result.removed_processes.is_empty());
         assert!(result.provider_changes.is_empty());
+        assert_eq!(result.old_quality.state(), "unknown");
+        assert_eq!(result.new_quality.state(), "unknown");
+        assert_eq!(result.old_quality.unfinished_sessions, 0);
+        assert_eq!(result.new_quality.unfinished_sessions, 0);
         assert_eq!(
             reader
                 .query_row("SELECT COUNT(*) FROM observed_events", [], |row| row
@@ -21856,6 +21970,39 @@ mod tests {
         filter.run_id = Some("legacy".to_string());
         let quality = query_report_quality(&conn, &filter).unwrap();
         assert_eq!((quality.sessions, quality.unidentified_events), (1, 0));
+    }
+
+    #[test]
+    fn report_quality_missing_time_columns_preserves_unknown_finalization() {
+        for columns in ["", ",start_ts TEXT"] {
+            let conn = Connection::open_in_memory().unwrap();
+            configure_query_connection(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE sessions(run_id TEXT PRIMARY KEY{columns});
+                 INSERT INTO sessions(run_id) VALUES('skeletal');
+                 CREATE TABLE events(ts TEXT,run_id TEXT);
+                 CREATE TABLE session_sqlite_outcomes(
+                    run_id TEXT PRIMARY KEY,observed INTEGER,persisted INTEGER,
+                    queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+                 INSERT INTO session_sqlite_outcomes VALUES('skeletal',99,99,0,0,0,0);"
+            ))
+            .unwrap();
+            for window in [false, true] {
+                let filter = ReportFilter {
+                    run_id: Some("skeletal".to_string()),
+                    since: window.then(|| "2026-01-01T00:00:00Z".to_string()),
+                    until: window.then(|| "2026-01-02T00:00:00Z".to_string()),
+                };
+                let quality = query_report_quality(&conn, &filter).unwrap();
+                assert_eq!(quality.state(), "unknown");
+                assert_eq!(quality.sessions, 1);
+                assert_eq!(quality.unknown_sessions, 1);
+                assert_eq!(quality.unfinished_sessions, 0);
+                assert_eq!(quality.legacy_sessions, 0);
+                assert_eq!(quality.sqlite_accounted, 0);
+                assert_eq!(quality.sqlite.observed, 0);
+            }
+        }
     }
 
     #[test]
@@ -27850,6 +27997,120 @@ mod tests {
     // Session diff tests
 
     #[test]
+    fn session_diff_retains_loss_receipts_and_strict_requires_both_final_outcomes() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('healthy','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('empty','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('lost','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('poll-failed','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('missing-sqlite','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('missing-observation','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('missing-both','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+             ('unfinished','2026-01-01T00:00:00Z',NULL);
+             INSERT INTO session_sqlite_outcomes VALUES
+             ('healthy',1,1,0,0,0,0), ('empty',0,0,0,0,0,0),
+             ('lost',1,0,0,1,0,1), ('poll-failed',0,0,0,0,0,0),
+             ('missing-observation',0,0,0,0,0,0), ('unfinished',99,99,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES
+             ('healthy',2,0,0,0,NULL,NULL), ('empty',2,0,0,0,NULL,NULL),
+             ('lost',2,0,0,0,NULL,NULL), ('poll-failed',2,1,1,1,NULL,NULL),
+             ('missing-sqlite',2,0,0,0,NULL,NULL), ('unfinished',99,0,0,0,NULL,NULL);
+             INSERT INTO events(ts,run_id,event,provider,comm,remote_ip,remote_port,domain) VALUES
+             ('2026-01-01T00:01:00Z','healthy','connect','anthropic','claude','1.1.1.1',443,'api.example.test'),
+             ('2026-01-01T00:01:00Z','events-only','connect','anthropic','claude','1.1.1.1',443,'api.example.test');",
+        )
+        .unwrap();
+        let comparison = compute_session_diff(&conn, "healthy", "lost", 0.0).unwrap();
+        assert_eq!(comparison.removed_domains, ["api.example.test"]);
+        assert_eq!(comparison.removed_processes, ["claude"]);
+        assert_eq!(comparison.provider_changes["anthropic"], (1, 0));
+        assert_eq!(comparison.new_quality.sqlite.write_lost, 1);
+        assert_eq!(comparison.new_quality.degraded_sessions, 1);
+        assert_eq!(comparison.new_quality.unknown_sessions, 0);
+        for (old, new) in [("healthy", "empty"), ("empty", "healthy")] {
+            let comparison = compute_session_diff(&conn, old, new, 0.0).unwrap();
+            require_strict_diff_quality(&comparison).unwrap();
+        }
+        for (run_id, state) in [
+            ("lost", "degraded"),
+            ("poll-failed", "degraded"),
+            ("missing-sqlite", "unknown"),
+            ("missing-observation", "unknown"),
+            ("missing-both", "unknown"),
+            ("unfinished", "unknown"),
+            ("events-only", "unknown"),
+        ] {
+            for side in ["old", "new"] {
+                let (old, new) = if side == "old" {
+                    (run_id, "healthy")
+                } else {
+                    ("healthy", run_id)
+                };
+                let comparison = compute_session_diff(&conn, old, new, 0.0).unwrap();
+                let quality = if side == "old" {
+                    &comparison.old_quality
+                } else {
+                    &comparison.new_quality
+                };
+                assert_eq!(quality.state(), state, "{run_id}");
+                assert_eq!(quality.sessions, 1);
+                if run_id == "unfinished" {
+                    assert_eq!(quality.unfinished_sessions, 1);
+                    assert_eq!(quality.sqlite_accounted, 0);
+                    assert_eq!(quality.observation_accounted, 0);
+                    assert_eq!(quality.sqlite.observed, 0);
+                }
+                let error = require_strict_diff_quality(&comparison).unwrap_err();
+                assert!(
+                    error.contains(&format!("rejected {side} session '{run_id}'")),
+                    "{error}"
+                );
+                assert!(error.contains(&format!("quality={state}")), "{error}");
+                assert!(error.contains("omit --strict"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn session_diff_rejects_corrupt_receipts_on_either_side_before_formatting() {
+        for corruption in [
+            "UPDATE session_sqlite_outcomes SET observed=2 WHERE run_id='corrupt'",
+            "UPDATE session_sqlite_outcomes SET failed=2 WHERE run_id='corrupt'",
+            "UPDATE session_observation_outcomes SET incomplete_polls=1 WHERE run_id='corrupt'",
+            "UPDATE session_observation_outcomes SET ptr_json='{}' WHERE run_id='corrupt'",
+        ] {
+            // Each case needs its own committed fixture: the diff opens a read
+            // transaction, which cannot begin inside a test savepoint.
+            let conn = setup_test_db();
+            conn.execute_batch(
+                "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+                 ('healthy','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+                 ('corrupt','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z');
+                 INSERT INTO session_sqlite_outcomes VALUES
+                 ('healthy',1,1,0,0,0,0), ('corrupt',1,1,0,0,0,0);
+                 INSERT INTO session_observation_outcomes VALUES
+                 ('healthy',2,0,0,0,NULL,NULL), ('corrupt',2,0,0,0,NULL,NULL);",
+            )
+            .unwrap();
+            conn.execute(corruption, []).unwrap();
+            for side in ["old", "new"] {
+                let (old, new) = if side == "old" {
+                    ("corrupt", "healthy")
+                } else {
+                    ("healthy", "corrupt")
+                };
+                let error = compute_session_diff(&conn, old, new, 0.0).unwrap_err();
+                assert!(
+                    error.contains(&format!("Failed to validate {side} session 'corrupt'")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_diff_result_empty() {
         let result = DiffResult {
             new_domains: vec![],
@@ -27860,6 +28121,8 @@ mod tests {
             provider_changes: HashMap::new(),
             old_run_id: "old-123".to_string(),
             new_run_id: "new-456".to_string(),
+            old_quality: ReportQuality::default(),
+            new_quality: ReportQuality::default(),
         };
 
         assert!(result.new_domains.is_empty());
@@ -27885,6 +28148,8 @@ mod tests {
             provider_changes,
             old_run_id: "session-a".to_string(),
             new_run_id: "session-b".to_string(),
+            old_quality: ReportQuality::default(),
+            new_quality: ReportQuality::default(),
         };
 
         assert_eq!(result.new_domains.len(), 1);
@@ -27916,6 +28181,8 @@ mod tests {
             provider_changes: HashMap::new(),
             old_run_id: "1234-1705512345000".to_string(),
             new_run_id: "5678-1705598745000".to_string(),
+            old_quality: ReportQuality::default(),
+            new_quality: ReportQuality::default(),
         };
 
         assert_eq!(result.old_run_id, "1234-1705512345000");
@@ -27930,6 +28197,7 @@ mod tests {
         assert_eq!(args.sqlite_path, "observer.sqlite");
         assert!((args.threshold_pct - 50.0).abs() < f64::EPSILON);
         assert!(!args.json);
+        assert!(!args.strict);
         assert_eq!(args.color, ColorMode::Auto);
     }
 
@@ -27944,6 +28212,7 @@ mod tests {
             "--threshold".to_string(),
             "25".to_string(),
             "--json".to_string(),
+            "--strict".to_string(),
         ])
         .expect("should parse diff args");
 
@@ -27952,6 +28221,7 @@ mod tests {
         assert_eq!(args.color, ColorMode::Never);
         assert!((args.threshold_pct - 25.0).abs() < f64::EPSILON);
         assert!(args.json);
+        assert!(args.strict);
     }
 
     // Session name generation tests

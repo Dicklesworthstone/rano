@@ -576,10 +576,15 @@ Dates are checked against the Gregorian calendar. Timestamps accept a known nume
 
 ### `rano diff`
 
-Compare two monitoring sessions and highlight behavioral changes.
+Compare the stored observations of two monitoring sessions. Both pretty and JSON
+output identify the comparison basis as `stored_observations` and include validated
+quality accounting for the old and new sessions. A lost event can make a process or
+domain disappear from stored history while its connection remains open; a set
+difference therefore does not establish actual appearance or disappearance.
 
-Session resolution and all domain, process, and provider counts share one database
-snapshot, so an active monitor can keep writing while the comparison remains consistent.
+Session resolution, final quality receipts, and all domain, process, and provider
+counts share one database snapshot, so an active monitor can keep writing while the
+comparison remains consistent.
 
 ```bash
 # Compare two run IDs
@@ -590,16 +595,41 @@ rano diff --old "abc123" --new "def456" --threshold 25 --json
 
 # Compare named sessions
 rano diff --old "morning-claude-audit-2026-01-20" --new "afternoon-claude-audit-2026-01-20"
+
+# For automation: require finalized receipts with no recorded failures on either side
+rano diff --old "abc123" --new "def456" --strict --json
 ```
 
-**Diff sections**
+The default comparison remains available for degraded, unfinished, and legacy
+histories. In JSON, `quality.old` and `quality.new` use the report quality schema:
+`state`, session counts, final SQLite persistence counters, and observation counters.
+`degraded` means at least one final receipt records a failure; `unknown` means final
+accounting is unavailable. An absent `end_ts` column in an older archive is unknown
+finalization evidence, not proof that its session is unfinished. A session with an
+explicit NULL end timestamp is unfinished, and imported receipts for it are not
+treated as final.
 
-- **New domains**: domains present in new session but not old
-- **Removed domains**: domains present in old session but not new
-- **Changed domains**: domains whose counts change above threshold
-- **New processes**: process names that appear only in new session
-- **Removed processes**: process names that appear only in old session
-- **Provider changes**: significant per-provider count shifts
+`--strict` requires both sessions to have finalized, validated observation and SQLite
+receipts with no recorded failures. Unknown or degraded quality returns a nonzero
+status before any stdout, with the affected side, run ID, accounting details, and
+guidance to select a finalized session, rerun monitoring, or omit `--strict` for
+inspection. Corrupt or inconsistent receipts are errors in either mode. Passing
+strict mode means no failures were recorded; polling still cannot prove that every
+short-lived connection was observed.
+
+**Stored observation differences**
+
+- **Domains observed only in new/old history**: set differences between retained
+  endpoint observations (`new_domains` and `removed_domains` in JSON).
+- **Domain count changes**: changes in retained endpoint event counts at or above
+  `--threshold` (`changed_domains`).
+- **Processes observed only in new/old history**: process-name set differences in
+  retained event rows (`new_processes` and `removed_processes`).
+- **Stored provider event counts**: all per-provider count changes in retained
+  event rows (`provider_changes`); the domain threshold does not filter these.
+
+When no differences meet those rules, the result describes the stored observations
+at the selected threshold. Equal stored history does not establish unchanged behavior.
 
 ### `rano status`
 

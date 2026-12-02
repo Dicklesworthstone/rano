@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# This test verifies that `rano diff` compares two sessions correctly.
+# This test verifies that `rano diff` compares stored observations with quality evidence.
 # It seeds a temporary SQLite database with deterministic old/new run_ids and validates:
 # 1. Pretty output sections for provider/domain/process changes
 # 2. JSON output fields and changed entities
 # 3. Threshold filtering behavior
 # 4. Error handling for unknown session ids
+# 5. Strict mode, legacy/unfinished/corrupt accounting, and a real all-event-loss run
 
 TMP_DIR=$(mktemp -d)
 cleanup() {
@@ -99,16 +100,20 @@ e2e_assert_last_status 0
 e2e_assert_last_contains "Session Diff"
 e2e_assert_last_contains "old: diff-old-001"
 e2e_assert_last_contains "new: diff-new-001"
-e2e_assert_last_contains "Provider Changes:"
-e2e_assert_last_contains "New Domains:"
+e2e_assert_last_contains "Basis: stored_observations"
+e2e_assert_last_contains "Old session quality:"
+e2e_assert_last_contains "New session quality:"
+e2e_assert_last_contains "State: unknown"
+e2e_assert_last_contains "Stored provider event counts:"
+e2e_assert_last_contains "Domains observed only in new history:"
 e2e_assert_last_contains "new.example.com"
-e2e_assert_last_contains "Removed Domains:"
+e2e_assert_last_contains "Domains observed only in old history:"
 e2e_assert_last_contains "legacy.example.com"
-e2e_assert_last_contains "Changed Domains:"
+e2e_assert_last_contains "Domain count changes in stored observations:"
 e2e_assert_last_contains "shared.example.com"
-e2e_assert_last_contains "New Processes:"
+e2e_assert_last_contains "Processes observed only in new history:"
 e2e_assert_last_contains "gemini"
-e2e_assert_last_contains "Removed Processes:"
+e2e_assert_last_contains "Processes observed only in old history:"
 e2e_assert_last_contains "claude"
 
 e2e_section "Test 2: JSON output"
@@ -118,6 +123,8 @@ e2e_run "rano diff json" \
 e2e_assert_last_status 0
 e2e_assert_last_contains '"old_run_id": "diff-old-001"'
 e2e_assert_last_contains '"new_run_id": "diff-new-001"'
+e2e_assert_last_contains '"basis": "stored_observations"'
+e2e_assert_last_contains '"quality": {"old":'
 e2e_assert_last_contains '"new_domains"'
 e2e_assert_last_contains '"new.example.com"'
 e2e_assert_last_contains '"removed_domains"'
@@ -147,3 +154,256 @@ set -e
 e2e_assert_last_status 1
 e2e_assert_last_contains "Session 'missing-session' not found"
 e2e_assert_last_contains "stored run ID or an unambiguous session name"
+
+e2e_section "Test 5: Quality-aware history and strict-mode controls"
+# Optional incumbent comparison runs against the exact same live-produced archive.
+# A failure before quality assertions still preserves every command's stdout/stderr.
+e2e_run "rano diff quality controls and held-socket persistence loss" \
+  python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_DIFF_QUALITY_BASELINE:-}" claude <<'PY'
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+
+binary, directory, baseline = sys.argv[1:4]
+directory = Path(directory)
+sequence = 0
+
+
+def invoke(args, label, executable=binary):
+    global sequence
+    sequence += 1
+    result = subprocess.run(
+        [executable, *args], text=True, capture_output=True, timeout=30
+    )
+    stem = directory / f"quality-{sequence:03d}-{label}"
+    stem.with_suffix(".stdout").write_text(result.stdout)
+    stem.with_suffix(".stderr").write_text(result.stderr)
+    return result
+
+
+def compare(database, old, new, *, strict=False, pretty=False, executable=binary):
+    args = ["diff", "--sqlite", str(database), "--old", old, "--new", new]
+    args += ["--color", "never"] if pretty else ["--json"]
+    if strict:
+        args.append("--strict")
+    return invoke(args, f"{old}-to-{new}-{'strict' if strict else 'inspect'}", executable)
+
+
+def decoded(result):
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    assert result.stderr == "", result.stderr
+    value = json.loads(result.stdout)
+    assert value["basis"] == "stored_observations", value
+    assert set(value["quality"]) == {"old", "new"}, value
+    return value
+
+
+def reject(result, side, run_id, state=None):
+    assert result.returncode == 1, (result.returncode, result.stderr, result.stdout)
+    assert result.stdout == "", result.stdout
+    assert f"{side} session '{run_id}'" in result.stderr, result.stderr
+    if state:
+        assert f"quality={state}" in result.stderr, result.stderr
+        assert "omit --strict" in result.stderr, result.stderr
+
+
+control_path = directory / "quality-controls.sqlite"
+with sqlite3.connect(control_path) as conn:
+    conn.executescript("""
+        CREATE TABLE events(
+            ts TEXT,run_id TEXT,event TEXT,provider TEXT,comm TEXT,domain TEXT);
+        CREATE TABLE sessions(run_id TEXT PRIMARY KEY,start_ts TEXT,end_ts TEXT);
+        CREATE TABLE session_sqlite_outcomes(
+            run_id TEXT PRIMARY KEY,observed INTEGER,persisted INTEGER,
+            queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+        CREATE TABLE session_observation_outcomes(
+            run_id TEXT PRIMARY KEY,polls INTEGER,incomplete_polls INTEGER,
+            observation_errors INTEGER,failed INTEGER,pcap_json TEXT,ptr_json TEXT);
+        INSERT INTO sessions VALUES
+            ('healthy','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('empty','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('legacy','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('unfinished','2026-01-01T00:00:00Z',NULL),
+            ('missing-sqlite','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('missing-observation','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('poll-failed','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('corrupt-sqlite','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('corrupt-observation','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z'),
+            ('corrupt-health','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z');
+        INSERT INTO session_sqlite_outcomes VALUES
+            ('healthy',1,1,0,0,0,0), ('empty',0,0,0,0,0,0),
+            ('unfinished',99,99,0,0,0,0), ('missing-observation',0,0,0,0,0,0),
+            ('poll-failed',0,0,0,0,0,0), ('corrupt-sqlite',1,0,0,1,0,0),
+            ('corrupt-observation',0,0,0,0,0,0), ('corrupt-health',0,0,0,0,0,0);
+        INSERT INTO session_observation_outcomes VALUES
+            ('healthy',2,0,0,0,NULL,NULL), ('empty',2,0,0,0,NULL,NULL),
+            ('unfinished',99,0,0,0,NULL,NULL), ('missing-sqlite',2,0,0,0,NULL,NULL),
+            ('poll-failed',2,1,1,1,NULL,NULL), ('corrupt-sqlite',2,0,0,0,NULL,NULL),
+            ('corrupt-observation',2,1,0,0,NULL,NULL), ('corrupt-health',2,0,0,0,NULL,'{}');
+        INSERT INTO events VALUES
+            ('2026-01-01T00:01:00Z','healthy','connect','anthropic','claude','api.example.test'),
+            ('2026-01-01T00:01:00Z','legacy','connect','anthropic','claude','api.example.test'),
+            ('2026-01-01T00:01:00Z','events-only','connect','anthropic','claude','api.example.test');
+    """)
+
+for old, new in [("healthy", "empty"), ("empty", "healthy")]:
+    value = decoded(compare(control_path, old, new, strict=True))
+    for quality in value["quality"].values():
+        assert quality["state"] == "no_recorded_failures", quality
+        assert quality["sqlite"]["accounted_sessions"] == 1, quality
+        assert quality["observation"]["accounted_sessions"] == 1, quality
+        assert quality["unknown_sessions"] == 0, quality
+
+for run_id, state in [
+    ("legacy", "unknown"),
+    ("events-only", "unknown"),
+    ("unfinished", "unknown"),
+    ("missing-sqlite", "unknown"),
+    ("missing-observation", "unknown"),
+    ("poll-failed", "degraded"),
+]:
+    for side in ["old", "new"]:
+        old, new = (run_id, "healthy") if side == "old" else ("healthy", run_id)
+        value = decoded(compare(control_path, old, new))
+        quality = value["quality"][side]
+        assert quality["state"] == state, quality
+        assert quality["sessions"] == 1, quality
+        if run_id == "unfinished":
+            assert quality["unfinished_sessions"] == 1, quality
+            assert quality["sqlite"]["observed"] == 0, quality
+            assert quality["sqlite"]["accounted_sessions"] == 0, quality
+            assert quality["observation"]["accounted_sessions"] == 0, quality
+        elif run_id == "events-only":
+            assert quality["legacy_sessions"] == 1, quality
+        elif run_id == "poll-failed":
+            assert quality["observation"]["incomplete_polls"] == 1, quality
+            assert quality["observation"]["failed_sessions"] == 1, quality
+        for pretty in [False, True]:
+            reject(compare(control_path, old, new, strict=True, pretty=pretty), side, run_id, state)
+
+for run_id in ["corrupt-sqlite", "corrupt-observation", "corrupt-health"]:
+    for side in ["old", "new"]:
+        old, new = (run_id, "healthy") if side == "old" else ("healthy", run_id)
+        for strict in [False, True]:
+            for pretty in [False, True]:
+                result = compare(control_path, old, new, strict=strict, pretty=pretty)
+                reject(result, side, run_id)
+                assert "Failed to validate" in result.stderr, result.stderr
+
+skeletal_path = directory / "quality-skeletal.sqlite"
+with sqlite3.connect(skeletal_path) as conn:
+    conn.executescript("""
+        CREATE TABLE sessions(run_id TEXT PRIMARY KEY);
+        INSERT INTO sessions VALUES('skeletal');
+        CREATE TABLE events(run_id TEXT,event TEXT,domain TEXT,comm TEXT,provider TEXT);
+        INSERT INTO events VALUES('skeletal','connect','api.example.test','claude','anthropic');
+    """)
+value = decoded(compare(skeletal_path, "skeletal", "skeletal"))
+for quality in value["quality"].values():
+    assert quality["state"] == "unknown", quality
+    assert quality["unknown_sessions"] == 1, quality
+    assert quality["unfinished_sessions"] == 0, quality
+reject(compare(skeletal_path, "skeletal", "skeletal", strict=True), "old", "skeletal", "unknown")
+print("PASS: healthy/empty strict controls; legacy, events-only, unfinished, missing receipts, poll failure, corrupt receipts, skeletal metadata")
+
+# The same connected endpoints stay open through both real monitor runs. The
+# second run sees them but loses every event to an actual SQLite trigger failure.
+live_path = directory / "quality-held-sockets.sqlite"
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+client = socket.create_connection(listener.getsockname())
+server, _ = listener.accept()
+try:
+    run_ids = {}
+    for name, expected_status in [("retained", 0), ("lost", 1)]:
+        if name == "lost":
+            with sqlite3.connect(live_path) as conn:
+                conn.executescript("""
+                    CREATE TRIGGER discard_events BEFORE INSERT ON events
+                    BEGIN SELECT RAISE(ABORT,'forced event persistence failure'); END;
+                """)
+        result = invoke([
+            "--no-config", "--pid", str(os.getpid()), "--no-descendants", "--once",
+            "--domain-mode", "ptr", "--no-banner", "--json", "--stats-interval-ms", "0",
+            "--sqlite", str(live_path), "--session-name", name,
+        ], f"monitor-{name}")
+        assert result.returncode == expected_status, (name, result.returncode, result.stderr)
+        summaries = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        summaries = [row["summary"] for row in summaries if "summary" in row]
+        assert len(summaries) == 1, (name, result.stdout)
+        assert summaries[0]["connects"] == 2, (name, summaries[0])
+        with sqlite3.connect(live_path) as conn:
+            run_id, connects, end_ts = conn.execute(
+                "SELECT run_id,connects,end_ts FROM sessions WHERE session_name=?", (name,)
+            ).fetchone()
+            run_ids[name] = run_id
+            assert connects == 2 and end_ts is not None, (name, connects, end_ts)
+            receipt = conn.execute(
+                "SELECT observed,persisted,queue_lost,write_lost,failed "
+                "FROM session_sqlite_outcomes WHERE run_id=?", (run_id,)
+            ).fetchone()
+            assert receipt == ((2, 2, 0, 0, 0) if name == "retained" else (2, 0, 0, 2, 1)), (name, receipt)
+            poll_receipt = conn.execute(
+                "SELECT failed FROM session_observation_outcomes WHERE run_id=?", (run_id,)
+            ).fetchone()
+            assert poll_receipt == (0,), (name, poll_receipt)
+    # Prove that the underlying connection still works after the failed run.
+    client.sendall(b"still-open")
+    assert server.recv(32) == b"still-open"
+    with sqlite3.connect(live_path) as conn:
+        process_names = sorted(row[0] for row in conn.execute(
+            "SELECT DISTINCT comm FROM events WHERE run_id=?", (run_ids["retained"],)
+        ))
+        assert process_names, "healthy run must retain the monitored process"
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE run_id=?", (run_ids["lost"],)).fetchone() == (0,)
+    if baseline:
+        result = compare(live_path, "retained", "lost", executable=baseline)
+        assert result.returncode == 0 and result.stderr == "", (result.returncode, result.stderr)
+        old_value = json.loads(result.stdout)
+        assert "basis" not in old_value and "quality" not in old_value, old_value
+        assert old_value["removed_processes"] == process_names, old_value
+        assert old_value["provider_changes"]["anthropic"] == {"old_count": 2, "new_count": 0}, old_value
+        print("BASELINE REPRODUCED: identical open sockets reported as process removal and provider 2 -> 0 without quality")
+    for side in ["old", "new"]:
+        old, new = ("lost", "retained") if side == "old" else ("retained", "lost")
+        value = decoded(compare(live_path, old, new))
+        quality = value["quality"][side]
+        assert quality["state"] == "degraded", quality
+        assert quality["sqlite"]["write_lost"] == 2, quality
+        assert quality["sqlite"]["observed"] == 2, quality
+        assert quality["sqlite"]["persisted"] == 0, quality
+        assert quality["observation"]["failed_sessions"] == 0, quality
+        healthy_side = "new" if side == "old" else "old"
+        assert value["quality"][healthy_side]["state"] == "no_recorded_failures", value
+        delta_key = "new_processes" if side == "old" else "removed_processes"
+        assert value[delta_key] == process_names, value
+        pretty = compare(live_path, old, new, pretty=True)
+        assert pretty.returncode == 0 and pretty.stderr == "", (pretty.returncode, pretty.stderr)
+        assert "Basis: stored_observations" in pretty.stdout, pretty.stdout
+        assert "State: degraded" in pretty.stdout and "write_lost=2" in pretty.stdout, pretty.stdout
+        assert f"Processes observed only in {healthy_side} history:" in pretty.stdout, pretty.stdout
+        assert "Missing observations cannot establish actual absence or unchanged behavior." in pretty.stdout, pretty.stdout
+        assert "Removed Processes:" not in pretty.stdout and "New Processes:" not in pretty.stdout, pretty.stdout
+        for pretty_mode in [False, True]:
+            result = compare(live_path, old, new, strict=True, pretty=pretty_mode)
+            reject(result, side, run_ids["lost"], "degraded")
+            assert "write_lost=2" in result.stderr, result.stderr
+    unchanged = compare(live_path, "lost", "lost", pretty=True)
+    assert unchanged.returncode == 0, unchanged.stderr
+    assert "No differences in stored observations at the selected threshold." in unchanged.stdout, unchanged.stdout
+    assert "No significant differences found." not in unchanged.stdout, unchanged.stdout
+    assert unchanged.stdout.count("State: degraded") == 2, unchanged.stdout
+    decoded(compare(live_path, "retained", "retained", strict=True))
+    print("PASS: actual all-event loss stays inspectable, exposes degraded quality, and strict mode rejects either side before stdout")
+    print(f"Retained quality fixtures: {directory}")
+finally:
+    server.close()
+    client.close()
+    listener.close()
+PY
+e2e_assert_last_status 0
