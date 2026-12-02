@@ -3384,6 +3384,11 @@ fn main() {
             scan_sockets(&targets, &snapshot, args.include_udp)
         };
         let mut unobservable: HashSet<_> = inode_errors.iter().map(|(pid, _)| *pid).collect();
+        // An incomplete descriptor scan cannot establish socket absence, but
+        // the owners it did confirm remain positive evidence. Attribution
+        // failures are different: their process/root/provider metadata cannot
+        // safely describe even a positively observed socket.
+        let mut unattributable = HashSet::new();
         let mut observation_errors: Vec<_> =
             inode_errors.into_iter().map(|(_, error)| error).collect();
         let pid_meta = resolve_provider_meta(&monitored_roots, &snapshot);
@@ -3405,6 +3410,7 @@ fn main() {
             process_exists,
         ) {
             unobservable.insert(pid);
+            unattributable.insert(pid);
             observation_errors.push(error);
         }
         for pid in &args.pids {
@@ -3414,6 +3420,7 @@ fn main() {
                 && (unseen_requested.contains(pid) || process_exists(*pid))
             {
                 unobservable.insert(*pid);
+                unattributable.insert(*pid);
                 observation_errors.push(format!("cannot observe requested PID {}: process absent, unreadable or changed during poll", pid));
             }
         }
@@ -3505,7 +3512,7 @@ fn main() {
             // Lowest PID is the deterministic primary owner of an inherited/shared fd.
             let identity = owners[0];
             let pid = identity.pid;
-            if !targets.contains(&pid) || unobservable.contains(&pid) {
+            if !targets.contains(&pid) || unattributable.contains(&pid) {
                 continue;
             }
             let Some(meta) = pid_meta.get(&pid) else {
@@ -8893,7 +8900,7 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
         }
         let process_dir = PathBuf::from(format!("/proc/{pid}"));
         let (process_inodes, task_errors) =
-            scan_process_task_inodes(&process_dir, *pid, &own_namespace);
+            scan_process_task_inodes(&process_dir, *pid, &own_namespace, read_task_stat);
         if read_proc_stat(*pid).as_ref() != Some(stat) {
             if process_exists(*pid) {
                 errors.push((*pid, format!("PID {} identity/topology changed or became unreadable during fd scan; socket ownership rejected", pid)));
@@ -8976,6 +8983,7 @@ fn scan_process_task_inodes(
     process_dir: &Path,
     pid: u32,
     own_namespace: &io::Result<PathBuf>,
+    mut inspect_task: impl FnMut(&Path, u32) -> Option<TaskStat>,
 ) -> (HashSet<u64>, Vec<String>) {
     let mut inodes = HashSet::new();
     let mut errors = Vec::new();
@@ -8984,9 +8992,16 @@ fn scan_process_task_inodes(
         Err(error) => return (inodes, vec![error]),
     };
     let mut observed_tasks = Vec::new();
+    // Retain only one supporting task per distinct inode, even when thousands
+    // of tasks share the same descriptor table. Until that task passes the
+    // final identity check, its earlier fd links are provisional evidence.
+    // A later task cannot replace an already sampled support. If that chosen
+    // task fails verification, conservatively defer the inode to a later poll
+    // instead of retaining an unbounded set of alternative task proofs.
+    let mut inode_tasks = HashMap::new();
     for tid in &tasks {
         let task_dir = process_dir.join("task").join(tid.to_string());
-        let Some(before) = read_task_stat(&task_dir, *tid) else {
+        let Some(before) = inspect_task(&task_dir, *tid) else {
             errors.push(format!(
                 "PID {pid} task {tid} changed or became unreadable before fd scan; socket observations incomplete"
             ));
@@ -9038,7 +9053,7 @@ fn scan_process_task_inodes(
         };
         let (task_inodes, fd_errors) = scan_task_fd_inodes(&fd_dir, entries);
         errors.extend(fd_errors);
-        if read_task_stat(&task_dir, *tid).map(|stat| stat.process.identity)
+        if inspect_task(&task_dir, *tid).map(|stat| stat.process.identity)
             != Some(before.process.identity)
         {
             errors.push(format!(
@@ -9046,7 +9061,9 @@ fn scan_process_task_inodes(
             ));
             continue;
         }
-        inodes.extend(task_inodes);
+        for inode in task_inodes {
+            inode_tasks.entry(inode).or_insert(before.process.identity);
+        }
     }
     // A vanished or newly created task may have transferred descriptors to a
     // private table that this traversal did not see. Let the next stable poll
@@ -9058,14 +9075,22 @@ fn scan_process_task_inodes(
         )),
         Err(error) => errors.push(error),
     }
+    let mut verified_tasks = HashSet::new();
     for (task_dir, before) in observed_tasks {
-        if read_task_stat(&task_dir, before.pid).map(|stat| stat.process.identity) != Some(before) {
+        if inspect_task(&task_dir, before.pid).map(|stat| stat.process.identity) != Some(before) {
             errors.push(format!(
                 "PID {pid} task {} changed before fd scan completed; socket observations incomplete",
                 before.pid
             ));
+        } else {
+            verified_tasks.insert(before);
         }
     }
+    inodes.extend(
+        inode_tasks
+            .into_iter()
+            .filter_map(|(inode, task)| verified_tasks.contains(&task).then_some(inode)),
+    );
     (inodes, errors)
 }
 
@@ -17734,14 +17759,14 @@ mod tests {
         task_socket_fixture(&process, 44, "net:[same]", Some(&[101, 103]));
         let namespace = Ok(PathBuf::from("net:[same]"));
         assert_eq!(process_task_ids(&process, 42).unwrap(), [42, 43, 44]);
-        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
         assert_eq!(inodes, HashSet::from([100, 101, 102, 103]));
         assert!(errors.is_empty(), "{errors:?}");
 
         // An explicitly selected TID must not acquire sockets belonging only
         // to its leader or siblings merely because /proc/TID/task lists them.
         assert_eq!(process_task_ids(&process, 43).unwrap(), [43]);
-        let (inodes, errors) = scan_process_task_inodes(&process, 43, &namespace);
+        let (inodes, errors) = scan_process_task_inodes(&process, 43, &namespace, read_task_stat);
         assert_eq!(inodes, HashSet::from([100, 101, 102]));
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -17757,7 +17782,7 @@ mod tests {
         task_socket_fixture(&process, 45, "net:[same]", None);
         fs::write(process.join("task/44/stat"), "unreadable task identity").unwrap();
         let namespace = Ok(PathBuf::from("net:[same]"));
-        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
         assert_eq!(inodes, HashSet::from([100]));
         assert!(
             errors
@@ -17776,7 +17801,7 @@ mod tests {
                 .any(|error| error.contains("task/45/fd") && error.contains("cannot inspect"))
         );
         fs::write(process.join("status"), "Tgid:\t0\n").unwrap();
-        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
         assert!(inodes.is_empty());
         assert!(errors[0].contains("invalid thread group identity"));
         fs::write(process.join("status"), "Tgid:\t99\n").unwrap();
@@ -17785,6 +17810,78 @@ mod tests {
                 .unwrap_err()
                 .contains("omitted its selected identity")
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn task_socket_scan_fences_positive_evidence_before_publication() {
+        for failure_read in [1, 2, 3] {
+            for unreadable in [false, true] {
+                if failure_read == 1 && !unreadable {
+                    // A coherent generation already present at the first
+                    // read is valid; only a later change invalidates it.
+                    continue;
+                }
+                let process = tempfile::tempdir().unwrap().keep();
+                fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+                task_socket_fixture(&process, 42, "net:[same]", Some(&[100, 300]));
+                task_socket_fixture(&process, 43, "net:[same]", Some(&[101, 300]));
+                task_socket_fixture(&process, 44, "net:[same]", Some(&[102]));
+                let namespace = Ok(PathBuf::from("net:[same]"));
+                let mut reads = HashMap::new();
+                let (inodes, errors) =
+                    scan_process_task_inodes(&process, 42, &namespace, |task_dir, tid| {
+                        let count = reads.entry(tid).or_insert(0);
+                        *count += 1;
+                        let mut stat = read_task_stat(task_dir, tid)?;
+                        if tid == 43 && *count >= failure_read {
+                            if unreadable {
+                                return None;
+                            }
+                            stat.process.identity.start_time += 1;
+                        }
+                        Some(stat)
+                    });
+                // A partial scan still proves the stable tasks' sockets. The
+                // rejected worker must neither publish its private socket nor
+                // erase the leader's independent proof of their shared inode.
+                assert_eq!(
+                    inodes,
+                    HashSet::from([100, 102, 300]),
+                    "failure_read={failure_read}, unreadable={unreadable}"
+                );
+                assert!(!errors.is_empty());
+                assert!(errors.iter().all(|error| error.contains("task 43")));
+                if failure_read == 3 {
+                    assert_eq!(reads[&43], 3);
+                    assert!(errors[0].contains("before fd scan completed"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn task_membership_changes_preserve_verified_positive_socket_evidence() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        task_socket_fixture(&process, 42, "net:[same]", Some(&[100]));
+        task_socket_fixture(&process, 43, "net:[same]", Some(&[101]));
+        let namespace = Ok(PathBuf::from("net:[same]"));
+        let mut added_task = false;
+        let (inodes, errors) =
+            scan_process_task_inodes(&process, 42, &namespace, |task_dir, tid| {
+                if tid == 43 && !added_task {
+                    task_socket_fixture(&process, 44, "net:[same]", Some(&[999]));
+                    added_task = true;
+                }
+                read_task_stat(task_dir, tid)
+            });
+        assert!(added_task);
+        assert_eq!(inodes, HashSet::from([100, 101]));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("tasks changed during fd scan"));
+        assert_eq!(process_task_ids(&process, 42).unwrap(), [42, 43, 44]);
     }
 
     #[test]
@@ -17854,20 +17951,21 @@ mod tests {
         for state in ["Z", "X", "x"] {
             // A terminal leader has neither namespace links nor descriptors.
             task_stat_fixture(&leader.join("stat"), 42, state, 100);
-            let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+            let (inodes, errors) =
+                scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
             assert_eq!(inodes, HashSet::from([101, 102]));
             assert!(errors.is_empty(), "{state}: {errors:?}");
         }
         task_stat_fixture(&leader.join("stat"), 42, "S", 100);
-        let (_, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        let (_, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
         assert!(errors.iter().any(|error| error.contains("task 42")));
         fs::write(leader.join("stat"), "unreadable identity").unwrap();
-        let (_, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        let (_, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
         assert!(errors.iter().any(|error| error.contains("before fd scan")));
 
         task_stat_fixture(&leader.join("stat"), 42, "Z", 100);
         fs::write(process.join("task/43/stat"), "unreadable live worker").unwrap();
-        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace);
+        let (inodes, errors) = scan_process_task_inodes(&process, 42, &namespace, read_task_stat);
         assert!(inodes.is_empty());
         assert!(errors.iter().any(|error| error.contains("task 43")));
     }

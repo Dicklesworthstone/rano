@@ -156,7 +156,12 @@ do not make the surviving workers unobservable.
 An explicit nonleader thread ID keeps its narrower, single-thread descriptor
 scope. Detected task changes or inaccessible tables make the poll incomplete;
 earlier socket episodes remain open until a later complete observation can
-establish their closure.
+establish their closure. Successfully read sockets can still create new events
+during an incomplete descriptor scan, provided their process and supporting
+thread identities remain verified. An unreadable unrelated descriptor therefore
+does not hide every other socket in the process. Uncertain process, ancestry or
+provider metadata still prevents new attribution, and incomplete polls cannot
+establish concurrent thresholds or a new active-connection peak.
 
 The running observer always excludes its own PID from monitored targets, including explicit PID selection and descendant expansion. Its `--pattern` arguments and PTR lookup sockets therefore cannot create apparent AI traffic. Monitored parents, siblings and other descendants remain observable.
 
