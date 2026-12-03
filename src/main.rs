@@ -12580,7 +12580,9 @@ fn get_session_provider_counts(
     conn: &Connection,
     run_id: &str,
 ) -> Result<HashMap<String, i64>, String> {
-    let sql = "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events WHERE run_id = ? GROUP BY provider";
+    // Imported archives may use both NULL and the explicit unknown label.
+    // Aggregate their canonical label together before collecting keyed counts.
+    let sql = "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events WHERE run_id = ? GROUP BY COALESCE(provider, 'unknown')";
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
@@ -14729,7 +14731,10 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
         })
     }) {
         Ok(mut session) => {
-            if table_exists(conn, "session_sqlite_outcomes")? {
+            // Imported unfinished sessions can contain stale receipts. They
+            // establish no final accounting until the session has ended, just
+            // as in the aggregate quality and observation receipt readers.
+            if session.end_ts.is_some() && table_exists(conn, "session_sqlite_outcomes")? {
                 session.sqlite = conn
                     .query_row(
                         "SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed
@@ -15379,13 +15384,20 @@ fn build_ips_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String
 
 fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     configure_query_connection(conn)?;
-    // Phase 1: pragmas + base tables only. Must not reference columns that older
-    // databases may lack, or CREATE INDEX/VIEW would fail before migration runs.
+    // Journal mode cannot be changed inside the schema transaction. Configure
+    // the busy policy before requesting this database-wide setting.
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+
+    // Serialize schema inspection with every schema change. Otherwise two
+    // monitors can both discover a missing legacy column and race to add it,
+    // disabling one writer. Roll back the complete upgrade if any step fails.
+    let migration = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let conn = &migration;
+
+    // Phase 1: base tables only. Must not reference columns that older databases
+    // may lack, or CREATE INDEX/VIEW would fail before migration runs.
     conn.execute_batch(
         "
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT NOT NULL,
@@ -15532,7 +15544,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
         RELEASE SAVEPOINT migrate_connection_views;
         ",
     ))?;
-    Ok(())
+    migration.commit()
 }
 
 fn open_history(path: &Path) -> Result<Connection, String> {
@@ -15666,7 +15678,7 @@ fn expect_single_row(changed: usize) -> rusqlite::Result<()> {
 }
 
 fn ensure_column(
-    conn: &mut Connection,
+    conn: &Connection,
     table: &str,
     column: &str,
     col_type: &str,
@@ -22263,6 +22275,69 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_session_reports_ignore_stale_sqlite_receipts_until_finalization() {
+        for corruption in [
+            None,
+            Some("observed=-1"),
+            Some("observed=5"),
+            Some("failed=2"),
+        ] {
+            let conn = setup_test_db();
+            conn.execute_batch(
+                "INSERT INTO sessions(run_id,start_ts) VALUES
+                 ('unfinished','2026-01-01T00:00:00Z');
+                 INSERT INTO session_sqlite_outcomes VALUES ('unfinished',4,4,0,0,0,0);
+                 INSERT INTO session_observation_outcomes VALUES ('unfinished',2,0,0,0,NULL,NULL);",
+            )
+            .unwrap();
+            if let Some(corruption) = corruption {
+                conn.execute(
+                    &format!("UPDATE session_sqlite_outcomes SET {corruption}"),
+                    [],
+                )
+                .unwrap();
+            }
+            let session = query_session(&conn, "unfinished").unwrap().unwrap();
+            assert!(session.sqlite.is_none());
+            assert!(session.observation.is_none());
+            let filter = ReportFilter {
+                run_id: Some("unfinished".to_string()),
+                since: None,
+                until: None,
+            };
+            let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
+            let quality: (String, String, i64, i64) = conn
+                .query_row(
+                    "SELECT json_type(?1,'$.session.sqlite'),json_extract(?1,'$.quality.state'), \
+                     json_extract(?1,'$.quality.sqlite.accounted_sessions'), \
+                     json_extract(?1,'$.quality.sqlite.observed')",
+                    [&report],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(quality, ("null".to_string(), "unknown".to_string(), 0, 0));
+
+            conn.execute("UPDATE sessions SET end_ts='2026-01-01T00:01:00Z'", [])
+                .unwrap();
+            if let Some(corruption) = corruption {
+                assert!(
+                    query_session(&conn, "unfinished").is_err(),
+                    "finalized session accepted {corruption}"
+                );
+                assert!(format_report_json(&conn, &filter, 5, true, true).is_err());
+            } else {
+                let session = query_session(&conn, "unfinished").unwrap().unwrap();
+                let outcome = session.sqlite.unwrap();
+                assert_eq!((outcome.observed, outcome.persisted), (4, 4));
+                assert_eq!(
+                    query_report_quality(&conn, &filter).unwrap().state(),
+                    "no_recorded_failures"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn observation_finalization_failure_rolls_back_end_and_both_receipts() {
         for table in ["session_sqlite_outcomes", "session_observation_outcomes"] {
             let mut conn = setup_test_db();
@@ -23654,6 +23729,315 @@ mod tests {
             name.is_some(),
             "session_name should be populated after migration"
         );
+    }
+
+    fn seed_legacy_migration_fixture(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,event TEXT NOT NULL,provider TEXT NOT NULL,
+                pid INTEGER,comm TEXT,cmdline TEXT,proto TEXT,
+                local_ip TEXT,local_port INTEGER,remote_ip TEXT,remote_port INTEGER,domain TEXT
+             );
+             CREATE TABLE sessions (
+                run_id TEXT PRIMARY KEY,start_ts TEXT NOT NULL,end_ts TEXT,
+                host TEXT,user TEXT,patterns TEXT,domain_mode TEXT,args TEXT,
+                interval_ms INTEGER,stats_interval_ms INTEGER,connects INTEGER,closes INTEGER
+             );
+             INSERT INTO events(id,ts,event,provider,cmdline,remote_ip,remote_port,domain)
+                VALUES(41,'2026-01-01T00:00:00Z','connect','unknown','retained legacy argv',
+                       '192.0.2.1',443,'legacy.test');
+             INSERT INTO sessions(run_id,start_ts) VALUES('legacy','2026-01-01T00:00:00Z');
+             CREATE VIEW provider_counts AS
+                SELECT provider,COUNT(*) AS events FROM events GROUP BY provider;
+             CREATE VIEW provider_last_hour AS
+                SELECT provider,COUNT(*) AS events FROM events GROUP BY provider;
+             CREATE VIEW session_summary AS SELECT run_id,-1 AS events FROM sessions;",
+        )
+        .unwrap();
+    }
+
+    fn assert_migrated_database_accepts_session(conn: &mut Connection, run_id: &str) {
+        for (table, column) in [
+            ("events", "domain_source"),
+            ("events", "run_id"),
+            ("events", "duration_ms"),
+            ("events", "ancestry_path"),
+            ("events", "alert_json"),
+            ("events", "ownership_json"),
+            ("events", "observation_id"),
+            ("sessions", "session_name"),
+            ("sessions", "observer_pid"),
+            ("sessions", "observer_start_time"),
+            ("sessions", "last_poll_ts"),
+            ("sessions", "active_at_poll"),
+            ("sessions", "poll_valid"),
+        ] {
+            assert!(
+                column_exists(conn, table, column).unwrap(),
+                "{table}.{column}"
+            );
+        }
+        let legacy: (String, String) = conn
+            .query_row("SELECT cmdline,domain FROM events WHERE id=41", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "retained legacy argv".to_string(),
+                "legacy.test".to_string()
+            )
+        );
+        let legacy_connects: i64 = conn
+            .query_row(
+                "SELECT connects FROM provider_counts WHERE provider='unknown'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_connects, 1);
+
+        let mut ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        ctx.run_id = run_id.to_string();
+        insert_session(conn, &ctx).unwrap();
+        let mut event = create_test_event("2026-01-01T01:00:00Z", "connect", Provider::Anthropic);
+        event.run_id = ctx.run_id.clone();
+        write_sqlite_batch(conn, &[event]).unwrap();
+        finalize_session(
+            conn,
+            &ctx.run_id,
+            1,
+            0,
+            &SqliteOutcome {
+                observed: 1,
+                persisted: 1,
+                ..SqliteOutcome::default()
+            },
+            &ObservationOutcome::default(),
+        )
+        .unwrap();
+        let stored: (i64, i64) = conn
+            .query_row(
+                "SELECT events,connects FROM session_summary WHERE run_id=?",
+                [&ctx.run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (1, 1));
+        let session = query_session(conn, &ctx.run_id).unwrap().unwrap();
+        assert_eq!(session.sqlite.unwrap().persisted, 1);
+        assert!(!session.observation.unwrap().failed);
+    }
+
+    #[test]
+    fn init_sqlite_rolls_back_failed_legacy_migration_and_can_retry() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let path = directory.join("failed-migration.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        seed_legacy_migration_fixture(&conn);
+        let schema = |conn: &Connection| {
+            let mut statement = conn
+                .prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before = schema(&conn);
+        let denied = Arc::new(AtomicBool::new(false));
+        let denied_hook = Arc::clone(&denied);
+        conn.authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::CreateView {
+                    view_name: "session_summary"
+                }
+            ) {
+                denied_hook.store(true, Ordering::SeqCst);
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .unwrap();
+        assert!(init_sqlite(&mut conn).is_err());
+        assert!(
+            denied.load(Ordering::SeqCst),
+            "late failure was not reached"
+        );
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+
+        // Check the failed writer's own connection and a separate reader. A
+        // pending savepoint must not conceal an already partially committed
+        // schema, and the prior views must remain usable after the failure.
+        assert_eq!(schema(&conn), before);
+        let reader = Connection::open(&path).unwrap();
+        assert_eq!(schema(&reader), before);
+        for connection in [&conn, &reader] {
+            let saved: (i64, String, String) = connection
+                .query_row("SELECT id,cmdline,domain FROM events", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(
+                saved,
+                (
+                    41,
+                    "retained legacy argv".to_string(),
+                    "legacy.test".to_string()
+                )
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT events FROM session_summary WHERE run_id='legacy'",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                -1
+            );
+        }
+        init_sqlite(&mut conn).expect("retry after fault removal must upgrade the whole schema");
+        assert_migrated_database_accepts_session(&mut conn, "after-failed-upgrade");
+    }
+
+    #[test]
+    fn init_sqlite_serializes_concurrent_legacy_upgrades() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let path = directory.join("concurrent-migration.sqlite");
+        let seed = Connection::open(&path).unwrap();
+        seed.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        seed_legacy_migration_fixture(&seed);
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (second_started_tx, second_started_rx) = mpsc::channel();
+        let first_schema_complete = Arc::new(AtomicBool::new(false));
+        let inspected_too_early = Arc::new(AtomicBool::new(false));
+
+        let first_path = path.clone();
+        let first_complete = Arc::clone(&first_schema_complete);
+        let first = std::thread::spawn(move || {
+            let mut conn = Connection::open(first_path).unwrap();
+            let mut paused = false;
+            conn.authorizer(Some(move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::AlterTable {
+                        table_name: "events",
+                        ..
+                    } if !paused => {
+                        paused = true;
+                        // ensure_column has already read that this column is
+                        // missing, but its ALTER has not executed yet.
+                        let _ = paused_tx.send(());
+                        if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                            return Authorization::Deny;
+                        }
+                    }
+                    AuthAction::CreateView {
+                        view_name: "session_summary",
+                    } => {
+                        first_complete.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+            let result = init_sqlite(&mut conn);
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            (conn, result)
+        });
+        paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let second_complete = Arc::clone(&first_schema_complete);
+        let second_early = Arc::clone(&inspected_too_early);
+        let second = std::thread::spawn(move || {
+            let mut conn = Connection::open(path).unwrap();
+            let mut announced = false;
+            conn.authorizer(Some(move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } if !announced => {
+                        announced = true;
+                        let _ = second_started_tx.send("begin");
+                    }
+                    AuthAction::Pragma {
+                        pragma_name: "table_info",
+                        ..
+                    } => {
+                        if !announced {
+                            announced = true;
+                            let _ = second_started_tx.send("inspect");
+                        }
+                        if !second_complete.load(Ordering::SeqCst) {
+                            second_early.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+            let result = init_sqlite(&mut conn);
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            (conn, result)
+        });
+        let second_started = second_started_rx.recv_timeout(Duration::from_secs(10));
+        // Release before making assertions so an incorrect baseline still
+        // unwinds both independent migrators without leaving a blocked thread.
+        let legacy_visible = !column_exists(&seed, "events", "domain_source").unwrap();
+        release_tx.send(()).unwrap();
+        let (mut first_conn, first_result) = first.join().unwrap();
+        let (mut second_conn, second_result) = second.join().unwrap();
+        assert_eq!(second_started.unwrap(), "begin");
+        assert!(
+            legacy_visible,
+            "uncommitted migration leaked into another connection"
+        );
+        assert!(
+            !inspected_too_early.load(Ordering::SeqCst),
+            "second migrator inspected a partial schema"
+        );
+        assert!(first_schema_complete.load(Ordering::SeqCst));
+        first_result.expect("first concurrent upgrade failed");
+        second_result.expect("second concurrent upgrade failed");
+
+        assert_migrated_database_accepts_session(&mut first_conn, "first-upgrader");
+        assert_migrated_database_accepts_session(&mut second_conn, "second-upgrader");
+        for table in ["events", "sessions"] {
+            let count: i64 = seed
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 3, "both writers must retain the legacy {table} row");
+        }
+        let receipt_count: i64 = seed
+            .query_row("SELECT COUNT(*) FROM session_sqlite_outcomes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(receipt_count, 2);
     }
 
     #[test]
@@ -27995,6 +28379,49 @@ mod tests {
     }
 
     // Session diff tests
+
+    #[test]
+    fn session_diff_merges_null_and_explicit_unknown_provider_counts() {
+        // Nullable providers occur in imported history even though the current
+        // monitor's schema writes a non-null provider label for every event.
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(ts TEXT,run_id TEXT,event TEXT,provider TEXT,comm TEXT,domain TEXT);
+             INSERT INTO events VALUES
+             ('2026-01-01T00:00:00Z','old','connect',NULL,'helper',NULL),
+             ('2026-01-01T00:00:01Z','old','close',NULL,'helper',NULL),
+             ('2026-01-01T00:00:02Z','old','connect',NULL,'helper',NULL),
+             ('2026-01-01T00:00:03Z','old','connect','unknown','helper',NULL),
+             ('2026-01-01T00:00:04Z','old','connect','anthropic','claude','stable.test'),
+             ('2026-01-01T01:00:00Z','new','connect',NULL,'helper',NULL),
+             ('2026-01-01T01:00:01Z','new','connect','unknown','helper',NULL),
+             ('2026-01-01T01:00:02Z','new','connect','anthropic','claude','stable.test');",
+        )
+        .unwrap();
+        assert_eq!(
+            get_session_provider_counts(&conn, "old").unwrap(),
+            HashMap::from([("unknown".to_string(), 4), ("anthropic".to_string(), 1)])
+        );
+        assert_eq!(
+            get_session_provider_counts(&conn, "new").unwrap(),
+            HashMap::from([("unknown".to_string(), 2), ("anthropic".to_string(), 1)])
+        );
+        let comparison = compute_session_diff(&conn, "old", "new", 0.0).unwrap();
+        assert_eq!(
+            comparison.provider_changes,
+            HashMap::from([("unknown".to_string(), (4, 2))])
+        );
+        assert!(comparison.new_domains.is_empty());
+        assert!(comparison.removed_domains.is_empty());
+        assert!(comparison.changed_domains.is_empty());
+        assert!(
+            compute_session_diff(&conn, "old", "old", 0.0)
+                .unwrap()
+                .provider_changes
+                .is_empty()
+        );
+    }
 
     #[test]
     fn session_diff_retains_loss_receipts_and_strict_requires_both_final_outcomes() {
