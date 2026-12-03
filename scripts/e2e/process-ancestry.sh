@@ -2400,7 +2400,8 @@ sockets=endpoints() if mode=='direct' else []
 child_pid=None
 if mode!='direct':
     if stage=='0':
-        child=subprocess.Popen([sys.executable,'-u',__file__,'plain_',mode,directory,'leaf'])
+        child=subprocess.Popen(['python3','-u',sys.argv[0],'plain_',mode,directory,'leaf'],
+            executable=sys.executable)
         child_pid=child.pid
     else:child_pid=json.loads((case/'before.json').read_text())['leaf']['pid']
     leaf=ready_leaf()
@@ -2412,7 +2413,7 @@ while not (case/'stop').exists():
         try:replacement=json.loads((case/'switch').read_text())['marker']
         except json.JSONDecodeError:
             time.sleep(.005);continue
-        os.execv(sys.executable,[sys.executable,'-u',__file__,replacement,mode,directory,'1'])
+        os.execv(sys.executable,['python3','-u',sys.argv[0],replacement,mode,directory,'1'])
     time.sleep(.005)
 if child_pid is not None:os.waitpid(child_pid,0)
 ''')
@@ -2450,8 +2451,11 @@ def exercise(executable,kind,baseline=False,change=True):
     mode='direct' if kind in ('snapshot','descriptor') else 'parent'
     monitor=None
     holder_errors=(case/'holder.stderr').open('w')
-    holder=subprocess.Popen([sys.executable,'-u',str(holder_source),old_marker,mode,str(case),'0'],
-        stderr=holder_errors,start_new_session=True)
+    # A managed interpreter or checkout path can itself contain a provider name
+    # (for example /opt/codex). Keep those paths out of the observed argv while
+    # executing the actual interpreter and retaining the real same-name exec.
+    holder=subprocess.Popen(['python3','-u',os.path.relpath(holder_source,case),old_marker,mode,'.','0'],
+        executable=sys.executable,cwd=case,stderr=holder_errors,start_new_session=True)
     release=case/'gate-release';gate=case/'gate-entered';captured=case/'captured-argv.bin'
     try:
         before=wait_until(lambda:json.loads((case/'before.json').read_text()),'initial fixture missing',(holder,))
