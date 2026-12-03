@@ -46,8 +46,13 @@
 > One ClientHello can span up to 256 consecutive handshake records and 256 KiB of
 > handshake content. Its record headers also count against the shared wire-buffer
 > budget; completed multi-record decoding uses at most one additional 256 KiB
-> temporary buffer. The complete-packet path remains available when no SYN was
-> observed. Out-of-order buffering remains unsupported.
+> temporary buffer. Complete-packet fallback remains available for previously
+> unseen directions. A bounded history of 4096 directions prevents retired,
+> rejected or completed streams from regaining that fallback after eviction,
+> expiry or closure. If history fills, SYN-less fallback is disabled for the
+> rest of that capture; observed SYNs can still establish streams. Discarded
+> unfinished buffers and suppressed payloads increment `rejected_frames`.
+> Out-of-order buffering remains unsupported.
 
 # Pcap Domain Attribution Design
 
@@ -312,8 +317,9 @@ boundary; it does not authenticate the peer or establish that a TLS handshake
 succeeded. Unknown server-name types remain unresolved. A ClientHello spanning
 multiple records or ordered TCP segments is assembled within the limits above;
 cross-packet assembly requires an observed connection SYN. A complete multi-record
-ClientHello in one packet also works without a captured SYN. Single-record decoding
-does not allocate a handshake-copy buffer.
+ClientHello in one packet also works without a captured SYN when its direction is
+previously unseen and connection history has not overflowed. Single-record
+decoding does not allocate a handshake-copy buffer.
 
 ### Minimal Parsing Approach
 

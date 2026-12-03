@@ -420,9 +420,14 @@ content. All retained TLS record headers count against the shared wire-buffer
 budget; completed multi-record decoding uses one temporary copy of at most
 256 KiB. Identical retransmissions are accepted; gaps, conflicting overlaps and
 inconsistent connection generations cannot supply assembled hostname evidence.
-Starting capture midstream still permits complete messages in one packet, but
-fragmented messages require a captured SYN. These fixed reassembly limits are
-separate from the DNS/SNI cache controlled by `--pcap-cache-max`.
+Starting capture midstream permits complete messages in one packet for previously
+unseen directions; fragmented messages require a captured SYN. Connection history
+retains up to 4096 directions independently of payload buffers, so retiring a
+known stream cannot restore midstream fallback. When that history fills, SYN-less
+fallback stops for the rest of the capture, while observed SYNs can still establish
+streams. Rejected payloads and discarded unfinished buffers are counted in
+`rejected_frames`. These limits are separate from the DNS/SNI cache controlled by
+`--pcap-cache-max`.
 Examples:
 
 ```bash
