@@ -173,6 +173,11 @@ unknown          0       5        2     2
 
 Source: filtered event aggregates plus distinct known endpoint domains and peer IPs. Empty/unknown domains and absent-peer sentinels are excluded. The displayed table also includes all stored events, so it retains local socket observations and alerts even though they do not increase its connection counts or endpoint diversity.
 
+Imported rows whose provider is SQL `NULL` join the literal `unknown` provider
+group in the breakdown, hourly activity and domain rankings. Distinct counts
+and provenance are computed across the combined group. Empty and custom provider
+labels remain distinct, and provider grouping preserves stored letter case.
+
 ### Top Domains
 
 ```

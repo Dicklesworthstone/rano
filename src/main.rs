@@ -2887,10 +2887,25 @@ struct ProcessSnapshot {
     stat: HashMap<u32, ProcStat>,
     meta: HashMap<u32, PidMeta>,
     unreadable_arguments: HashSet<u32>,
+    rejected_scope: HashMap<u32, RejectedScopedProcess>,
     enumeration_error: Option<String>,
 }
 
+struct RejectedScopedProcess {
+    before: ProcStat,
+    after: Option<ProcStat>,
+}
+
 impl ProcessSnapshot {
+    /// A rejected metadata sample cannot supply ownership or ancestry, but an
+    /// observed replacement generation still proves that the old PID exited.
+    fn observed_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        self.stat
+            .get(&pid)
+            .or_else(|| self.rejected_scope.get(&pid)?.after.as_ref())
+            .map(|stat| stat.identity)
+    }
+
     fn parent_link(&self, child: &ProcStat) -> ParentLink {
         if child.ppid == 0 {
             return ParentLink::Root;
@@ -3419,17 +3434,25 @@ fn main() {
                 pid_meta.get(pid)?.provider_origin,
             ))
         });
-        for (pid, error) in unobservable_processes(
+        let attribution_errors = unobservable_processes(
             active_processes.chain(selected_processes),
             &snapshot,
             &targets,
             (!args.exclude_patterns.is_empty()).then_some(&excluded),
             process_exists,
             |stat, meta| process_meta_is_current(stat, meta, read_proc_stat, read_argv),
-        ) {
+        );
+        let scope_errors = unobservable_scope_processes(
+            &snapshot,
+            &args.pids,
+            &args.exclude_patterns,
+            process_exists,
+        );
+        for (pid, error) in attribution_errors.into_iter().chain(scope_errors) {
             unobservable.insert(pid);
-            unattributable.insert(pid);
-            observation_errors.push(error);
+            if unattributable.insert(pid) {
+                observation_errors.push(error);
+            }
         }
         for pid in &args.pids {
             if snapshot.stat.contains_key(pid) {
@@ -3438,8 +3461,9 @@ fn main() {
                 && (unseen_requested.contains(pid) || process_exists(*pid))
             {
                 unobservable.insert(*pid);
-                unattributable.insert(*pid);
-                observation_errors.push(format!("cannot observe requested PID {}: process absent, unreadable or changed during poll", pid));
+                if unattributable.insert(*pid) {
+                    observation_errors.push(format!("cannot observe requested PID {}: process absent, unreadable or changed during poll", pid));
+                }
             }
         }
         let mut seen_keys = preserve_unobservable_keys(active.keys(), &unobservable, &snapshot);
@@ -8730,7 +8754,21 @@ fn excluded_processes(patterns: &[String], snapshot: &ProcessSnapshot) -> HashSe
         .iter()
         .filter_map(|(&pid, meta)| matches_process(meta, &lowered).then_some(pid))
         .collect();
-    collect_descendants(&roots, snapshot)
+    if snapshot.rejected_scope.is_empty() {
+        return collect_descendants(&roots, snapshot);
+    }
+    // Only coherent metadata establishes an exclusion root. Retain its known
+    // descendant edges when a later metadata read fails, so the same exclusion
+    // governs selection, diagnostics and prior episodes. These earlier records
+    // never supply positive socket ownership or provider attribution.
+    let mut topology = ProcessSnapshot {
+        stat: snapshot.stat.clone(),
+        ..ProcessSnapshot::default()
+    };
+    for (&pid, rejected) in &snapshot.rejected_scope {
+        topology.stat.insert(pid, rejected.before.clone());
+    }
+    collect_descendants(&roots, &topology)
 }
 
 fn collect_descendants(roots: &[u32], snapshot: &ProcessSnapshot) -> HashSet<u32> {
@@ -8832,13 +8870,71 @@ fn preserve_unobservable_keys<'a>(
                 .flatten()
                 .all(|identity| {
                     snapshot
-                        .stat
-                        .get(&identity.pid)
-                        .is_none_or(|stat| stat.identity == identity)
+                        .observed_identity(identity.pid)
+                        .is_none_or(|observed| observed == identity)
                 })
     })
     .cloned()
     .collect()
+}
+
+/// The topology pass can discover a selected descendant before its metadata
+/// becomes unreadable. It has no active episode on a first poll, and dropping
+/// it from the attribution snapshot must not turn missing coverage into a
+/// healthy empty observation. Reconstruct only the earlier selection here;
+/// rejected records never become socket owners or provider evidence.
+fn unobservable_scope_processes(
+    snapshot: &ProcessSnapshot,
+    roots: &[u32],
+    exclude_patterns: &[String],
+    mut exists: impl FnMut(u32) -> bool,
+) -> Vec<(u32, String)> {
+    if snapshot.rejected_scope.is_empty() {
+        return Vec::new();
+    }
+    let mut before = ProcessSnapshot {
+        stat: snapshot.stat.clone(),
+        meta: snapshot.meta.clone(),
+        ..ProcessSnapshot::default()
+    };
+    for (&pid, rejected) in &snapshot.rejected_scope {
+        before.stat.insert(pid, rejected.before.clone());
+    }
+    // A readable exclusion of the requested root or an intermediate parent
+    // also excludes its earlier descendants, even if a leaf's metadata failed.
+    let excluded = excluded_processes(exclude_patterns, &before);
+    let selected = monitored_roots(roots, false, &before, &excluded);
+    let current_selected = monitored_roots(roots, false, snapshot, &excluded);
+    let mut errors = BTreeMap::new();
+    for (pid, root) in selected {
+        if current_selected.contains_key(&pid) && !snapshot.rejected_scope.contains_key(&pid) {
+            continue;
+        }
+        if [before.stat[&pid].identity, root]
+            .into_iter()
+            .any(|identity| {
+                snapshot
+                    .observed_identity(identity.pid)
+                    .is_some_and(|observed| observed != identity)
+            })
+            || !exists(pid)
+        {
+            // A definite exit/replacement is not a visibility failure. A
+            // later coherent poll may select the replacement as a new process.
+            continue;
+        }
+        // A live descendant can also lose selection when an intermediate
+        // parent disappears. Its own readable record does not establish the
+        // missing ancestry, even when the parent is definitely gone.
+        errors.insert(
+            pid,
+            format!(
+                "cannot observe selected PID {} under requested PID {}: identity, ancestry or arguments changed or became unreadable during poll",
+                pid, root.pid
+            ),
+        );
+    }
+    errors.into_iter().collect()
 }
 
 /// Missing process evidence cannot establish that a held socket closed or that
@@ -8873,9 +8969,8 @@ fn unobservable_processes(
             .flatten()
             .any(|identity| {
                 snapshot
-                    .stat
-                    .get(&identity.pid)
-                    .is_some_and(|stat| stat.identity != identity)
+                    .observed_identity(identity.pid)
+                    .is_some_and(|observed| observed != identity)
             })
         {
             // A new generation cannot retain an old process's attribution.
@@ -9424,10 +9519,16 @@ fn populate_process_scope(
         read_process(pid, &mut observed);
         if observed.stat.get(&pid) != Some(expected) {
             // A new identity or parent cannot borrow the first phase's scope.
-            // Missing records cause the normal incomplete-poll path to retain
-            // prior observations until a coherent later poll resolves them.
+            // Retain its earlier selection for coverage diagnostics even when
+            // this is the first poll and it has no prior socket observations.
+            topology.rejected_scope.insert(
+                pid,
+                RejectedScopedProcess {
+                    before: expected.clone(),
+                    after: observed.stat.remove(&pid),
+                },
+            );
             topology.stat.remove(&pid);
-            observed.stat.remove(&pid);
             observed.meta.remove(&pid);
             observed.unreadable_arguments.remove(&pid);
         }
@@ -9822,8 +9923,13 @@ fn socket_close_is_observable(
     snapshot: &ProcessSnapshot,
     mut exists: impl FnMut(u32) -> bool,
 ) -> bool {
+    if snapshot
+        .observed_identity(process.pid)
+        .is_some_and(|observed| observed != process)
+    {
+        return true;
+    }
     match snapshot.stat.get(&process.pid) {
-        Some(current) if current.identity != process => true,
         Some(_) => targets.contains(&process.pid) && !unobservable.contains(&process.pid),
         None => !exists(process.pid),
     }
@@ -10610,9 +10716,6 @@ mod darwin_backend {
             );
             return topology;
         }
-        topology
-            .stat
-            .retain(|pid, stat| after.get(pid) == Some(stat));
         populate_process_scope(topology, roots, |pid, snapshot| {
             if let Some(stat) = after.get(&pid) {
                 let argv = arguments.remove(&pid).flatten();
@@ -12083,8 +12186,10 @@ fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<
 
     if !filter.providers.is_empty() {
         let placeholders: Vec<&str> = filter.providers.iter().map(|_| "?").collect();
+        // Imported archives can omit a provider. Match those rows as unknown
+        // without changing the raw value selected for export.
         sql.push_str(&format!(
-            " AND LOWER(provider) IN ({})",
+            " AND LOWER(COALESCE(provider, 'unknown')) IN ({})",
             placeholders.join(",")
         ));
         params.extend(filter.providers.clone());
@@ -14371,11 +14476,11 @@ fn query_hourly_activity(
     filter: &ReportFilter,
 ) -> Result<(Vec<HourlyActivity>, i64), String> {
     let mut sql = String::from(
-        "SELECT substr(rano_report_utc(ts),1,13)||':00:00Z',provider,COUNT(*) FROM events WHERE rano_report_utc(ts) IS NOT NULL",
+        "SELECT substr(rano_report_utc(ts),1,13)||':00:00Z',COALESCE(provider, 'unknown'),COUNT(*) FROM events WHERE rano_report_utc(ts) IS NOT NULL",
     );
     let mut params = Vec::new();
     append_report_filter(&mut sql, &mut params, filter);
-    sql.push_str(" GROUP BY 1,provider ORDER BY 1 ASC,provider ASC");
+    sql.push_str(" GROUP BY 1,COALESCE(provider, 'unknown') ORDER BY 1 ASC,2 ASC");
     let refs: Vec<&dyn rusqlite::ToSql> = params
         .iter()
         .map(|value| value as &dyn rusqlite::ToSql)
@@ -15177,7 +15282,7 @@ fn query_providers(conn: &Connection, filter: &ReportFilter) -> Result<Vec<Provi
 
 fn build_providers_query(filter: &ReportFilter, endpoint: &str) -> (String, Vec<String>) {
     let mut sql = format!(
-        "SELECT provider,
+        "SELECT COALESCE(provider, 'unknown') as provider,
                 COUNT(*) as events,
                 SUM(CASE WHEN ({endpoint}) AND event='connect' THEN 1 ELSE 0 END) as connects,
                 SUM(CASE WHEN ({endpoint}) AND event='close' THEN 1 ELSE 0 END) as closes,
@@ -15200,7 +15305,7 @@ fn build_providers_query(filter: &ReportFilter, endpoint: &str) -> (String, Vec<
         params.push(until.clone());
     }
 
-    sql.push_str(" GROUP BY provider ORDER BY events DESC, provider ASC");
+    sql.push_str(" GROUP BY COALESCE(provider, 'unknown') ORDER BY events DESC, provider ASC");
     (sql, params)
 }
 
@@ -15332,7 +15437,7 @@ fn build_domains_query(
     let mut sql = format!(
         "SELECT COALESCE(domain, 'unknown') as domain,
                 COUNT(*) as events,
-                provider,
+                COALESCE(provider, 'unknown') as provider,
                 {source} as source
          FROM events WHERE domain IS NOT NULL AND domain != '' AND ({endpoint})",
     );
@@ -15352,7 +15457,7 @@ fn build_domains_query(
     }
 
     sql.push_str(&format!(
-        " GROUP BY domain, provider ORDER BY events DESC, domain ASC, provider ASC LIMIT {}",
+        " GROUP BY domain, COALESCE(provider, 'unknown') ORDER BY events DESC, domain ASC, provider ASC LIMIT {}",
         top
     ));
     (sql, params)
@@ -20867,6 +20972,120 @@ mod tests {
     }
 
     #[test]
+    fn report_merges_null_providers_without_rewriting_imported_labels() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(
+                id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,provider TEXT,
+                remote_ip TEXT,remote_port INTEGER,domain TEXT,domain_source TEXT);
+             INSERT INTO events VALUES
+             (1,'2026-01-01T00:00:00Z','selected','connect',NULL,'1.1.1.1',443,'same.test','dns'),
+             (2,'2026-01-01T01:00:01+01:00','selected','connect','unknown','2.2.2.2',443,'same.test','sni'),
+             (3,'2026-01-01T00:00:02Z','selected','close',NULL,'1.1.1.1',443,'same.test','dns'),
+             (4,'2026-01-01T01:00:00Z','selected','close','unknown','2.2.2.2',443,'same.test','sni'),
+             (5,'2026-01-01T01:00:01Z','selected','alert',NULL,'3.3.3.3',443,'ignored.test','dns'),
+             (6,'2026-01-01T01:00:02Z','selected','listen','unknown','0.0.0.0',0,'ignored.test','dns'),
+             (7,'2026-01-01T00:00:03Z','selected','connect','openai','3.3.3.3',443,'known.test','ptr'),
+             (8,'2026-01-01T00:00:04Z','selected','connect','','4.4.4.4',443,'empty.test','dns'),
+             (9,'2026-01-01T00:00:05Z','selected','connect','custom','5.5.5.5',443,'custom.test','dns'),
+             (10,'2026-01-01T00:00:06Z','selected','connect','UNKNOWN','6.6.6.6',443,'uppercase.test','dns'),
+             (11,'2026-01-01T00:00:07Z','other','connect',NULL,'9.9.9.9',443,'other.test','dns');",
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: Some("selected".to_string()),
+            since: None,
+            until: None,
+        };
+        let providers = query_providers(&conn, &filter).unwrap();
+        assert_eq!(providers.len(), 5);
+        let counts: BTreeMap<_, _> = providers
+            .iter()
+            .map(|provider| {
+                (
+                    provider.provider.as_str(),
+                    (
+                        provider.events,
+                        provider.connects,
+                        provider.closes,
+                        provider.domains,
+                        provider.ips,
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                ("", (1, 1, 0, 1, 1)),
+                ("UNKNOWN", (1, 1, 0, 1, 1)),
+                ("custom", (1, 1, 0, 1, 1)),
+                ("openai", (1, 1, 0, 1, 1)),
+                ("unknown", (6, 2, 2, 1, 2)),
+            ])
+        );
+        let domains = query_top_domains(&conn, &filter, 20).unwrap();
+        assert_eq!(domains.len(), 5);
+        assert_eq!(
+            (
+                domains[0].domain.as_str(),
+                domains[0].provider.as_str(),
+                domains[0].events,
+                domains[0].source.as_deref(),
+            ),
+            ("same.test", "unknown", 4, Some("mixed"))
+        );
+        let (hours, unbucketed) = query_hourly_activity(&conn, &filter).unwrap();
+        assert_eq!(unbucketed, 0);
+        assert_eq!(hours.len(), 2);
+        assert_eq!(hours[0].hour, "2026-01-01T00:00:00Z");
+        assert_eq!(
+            hours[0].providers,
+            BTreeMap::from([
+                ("".to_string(), 1),
+                ("UNKNOWN".to_string(), 1),
+                ("custom".to_string(), 1),
+                ("openai".to_string(), 1),
+                ("unknown".to_string(), 3),
+            ])
+        );
+        assert_eq!(hours[1].hour, "2026-01-01T01:00:00Z");
+        assert_eq!(
+            hours[1].providers,
+            BTreeMap::from([("unknown".to_string(), 3)])
+        );
+        let window = ReportFilter {
+            run_id: filter.run_id,
+            since: Some("2026-01-01T00:00:01Z".to_string()),
+            until: Some("2026-01-01T01:00:00Z".to_string()),
+        };
+        let providers = query_providers(&conn, &window).unwrap();
+        let unknown = providers
+            .iter()
+            .find(|row| row.provider == "unknown")
+            .unwrap();
+        assert_eq!(
+            (unknown.events, unknown.connects, unknown.closes),
+            (2, 1, 1)
+        );
+        let domains = query_top_domains(&conn, &window, 20).unwrap();
+        assert_eq!(domains[0].events, 2);
+        assert_eq!(domains[0].source.as_deref(), Some("mixed"));
+        let (hours, _) = query_hourly_activity(&conn, &window).unwrap();
+        assert_eq!(hours.len(), 1);
+        assert_eq!(hours[0].providers["unknown"], 2);
+        let missing: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE provider IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(missing, 4);
+    }
+
+    #[test]
     fn latest_empty_metadata_wins_over_later_old_events_and_names_resolve() {
         let mut conn = setup_test_db();
         let mut older = RunContext::new(&MonitorArgs::default(), "off", None);
@@ -25716,9 +25935,78 @@ mod tests {
         };
         let fields = vec!["ts".to_string()];
         let (sql, params) = build_export_query(&filter, &fields);
-        assert!(sql.contains("LOWER(provider) IN (?,?)"));
+        assert!(sql.contains("LOWER(COALESCE(provider, 'unknown')) IN (?,?)"));
         assert!(params.contains(&"anthropic".to_string()));
         assert!(params.contains(&"openai".to_string()));
+    }
+
+    #[test]
+    fn export_unknown_provider_selects_null_without_rewriting_stored_values() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,provider TEXT,domain TEXT);
+             INSERT INTO events VALUES
+             (1,'2026-01-01T00:00:00Z','selected',NULL,'shared.test'),
+             (2,'2026-01-01T00:00:01Z','selected','unknown','shared.test'),
+             (3,'2026-01-01T00:00:02Z','selected','UNKNOWN','shared.test'),
+             (4,'2026-01-01T00:00:03Z','selected','openai','shared.test'),
+             (5,'2026-01-01T00:00:04Z','selected','','shared.test'),
+             (6,'2026-01-01T00:00:05Z','selected','custom','shared.test'),
+             (7,'2026-01-01T00:00:06Z','other',NULL,'shared.test'),
+             (8,'2025-12-31T23:59:59Z','selected',NULL,'shared.test'),
+             (9,'2026-01-01T00:00:07Z','selected',NULL,'other.test'),
+             (10,'2026-01-01T01:00:00Z','selected',NULL,'shared.test');",
+        )
+        .unwrap();
+        let mut filter = ExportFilter {
+            run_id: Some("selected".to_string()),
+            since: Some("2026-01-01T00:00:00Z".to_string()),
+            until: Some("2026-01-01T01:00:00Z".to_string()),
+            providers: vec!["unknown".to_string()],
+            domain_patterns: vec!["shared.*".to_string()],
+        };
+        let fields = vec!["ts".to_string(), "provider".to_string()];
+        let read = |filter: &ExportFilter| {
+            let (sql, params) = build_export_query(filter, &fields);
+            let refs: Vec<&dyn rusqlite::ToSql> = params
+                .iter()
+                .map(|value| value as &dyn rusqlite::ToSql)
+                .collect();
+            let mut statement = conn.prepare(&sql).unwrap();
+            let rows = statement
+                .query_map(refs.as_slice(), |row| row_to_values(row, &fields))
+                .unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let values = read(&filter);
+        assert_eq!(values.len(), 3);
+        assert_eq!(
+            values
+                .iter()
+                .map(|row| row[1].1.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                FieldValue::Null,
+                FieldValue::String("unknown".to_string()),
+                FieldValue::String("UNKNOWN".to_string()),
+            ]
+        );
+        assert_eq!(format_csv_row(&values[0]), "2026-01-01T00:00:00Z,\r\n");
+        assert_eq!(
+            format_jsonl_row(&values[0]),
+            "{\"ts\":\"2026-01-01T00:00:00Z\"}\n"
+        );
+        filter.providers.push("openai".to_string());
+        let values = read(&filter);
+        assert_eq!(values.len(), 4);
+        assert_eq!(values[3][1].1, FieldValue::String("openai".to_string()));
+        filter.providers.clear();
+        let values = read(&filter);
+        assert_eq!(values.len(), 6);
+        assert_eq!(values[0][1].1, FieldValue::Null);
+        assert_eq!(values[4][1].1, FieldValue::String(String::new()));
+        assert_eq!(values[5][1].1, FieldValue::String("custom".to_string()));
     }
 
     #[test]
@@ -27127,6 +27415,25 @@ mod tests {
                 |_| true,
                 |_, _| true,
             );
+            if change == "identity" {
+                assert!(errors.is_empty(), "a replacement is a definite exit");
+                assert!(
+                    preserve_unobservable_keys(
+                        [key.clone()].iter(),
+                        &HashSet::from([42]),
+                        &snapshot,
+                    )
+                    .is_empty()
+                );
+                assert!(socket_close_is_observable(
+                    key.process,
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &snapshot,
+                    |_| true,
+                ));
+                continue;
+            }
             assert_eq!(errors.len(), 1, "{change}: missing visibility failure");
             let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
             assert!(
@@ -27177,11 +27484,12 @@ mod tests {
 
     #[test]
     fn descendant_scope_rejects_changed_or_unreadable_processes_without_false_closes() {
-        for change in ["identity", "parent", "unreadable"] {
+        for change in ["identity", "parent", "comm", "unreadable"] {
             let mut topology = topology_fixture(&[
                 (1, 0, 1, "init"),
                 (10, 1, 10, "claude"),
                 (11, 10, 11, "helper"),
+                (12, 10, 12, "sibling"),
                 (20, 1, 2, "other-parent"),
             ]);
             topology.meta.clear();
@@ -27192,6 +27500,7 @@ mod tests {
                     match change {
                         "identity" => stat.identity.start_time += 1,
                         "parent" => stat.ppid = 20,
+                        "comm" => stat.comm = "other-program".to_string(),
                         _ => return,
                     }
                 }
@@ -27211,6 +27520,17 @@ mod tests {
             key.provider_origin = Some(key.root);
             let monitored = monitored_roots(&[10], false, &snapshot, &HashSet::new());
             let targets = monitored.keys().copied().collect();
+            assert!(
+                monitored.contains_key(&12),
+                "a visible sibling stays selected"
+            );
+            assert_eq!(
+                resolve_provider_meta(&monitored, &snapshot)[&12].provider,
+                Provider::Anthropic
+            );
+            // Initial coverage must fail even when the dropped descendant has
+            // never opened an observed socket episode.
+            let scope_errors = unobservable_scope_processes(&snapshot, &[10], &[], |_| true);
             let errors = unobservable_processes(
                 [(key.process, key.root, key.provider_origin)].into_iter(),
                 &snapshot,
@@ -27219,12 +27539,269 @@ mod tests {
                 |_| true,
                 |_, _| true,
             );
+            if change == "identity" {
+                assert!(scope_errors.is_empty());
+                assert!(
+                    errors.is_empty(),
+                    "a replacement cannot retain an old episode"
+                );
+                assert!(
+                    preserve_unobservable_keys(
+                        [key.clone()].iter(),
+                        &HashSet::from([11]),
+                        &snapshot,
+                    )
+                    .is_empty()
+                );
+                assert!(socket_close_is_observable(
+                    key.process,
+                    &targets,
+                    &HashSet::new(),
+                    &snapshot,
+                    |_| true,
+                ));
+                continue;
+            }
+            assert_eq!(scope_errors.len(), 1, "{change}: first poll looked healthy");
+            assert_eq!(scope_errors[0].0, 11);
+            assert!(scope_errors[0].1.contains("under requested PID 10"));
             assert_eq!(errors.len(), 1, "{change}: missing visibility failure");
             let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
             assert!(
                 preserve_unobservable_keys([key.clone()].iter(), &unobservable, &snapshot)
                     .contains(&key)
             );
+        }
+    }
+
+    #[test]
+    fn descendant_scope_rejections_respect_exits_exclusions_and_unselected_ancestors() {
+        for rejected_pid in [1, 11, 12] {
+            let mut topology = topology_fixture(&[
+                (1, 0, 1, "launcher"),
+                (10, 1, 10, "claude"),
+                (11, 10, 11, "skip-worker"),
+                (12, 11, 12, "helper"),
+                (20, 1, 20, "unrelated"),
+            ]);
+            topology.meta.clear();
+            let original = topology.stat.clone();
+            let snapshot = populate_process_scope(topology, &[10], |pid, snapshot| {
+                assert_ne!(pid, 20, "unrelated metadata was read");
+                if pid != rejected_pid {
+                    record_process(
+                        original[&pid].clone(),
+                        vec![original[&pid].comm.clone()],
+                        &ProviderMatcher::default(),
+                        snapshot,
+                    );
+                }
+            });
+            assert!(
+                unobservable_scope_processes(&snapshot, &[10], &[], |_| false).is_empty(),
+                "definite exits became visibility failures"
+            );
+            assert!(
+                unobservable_scope_processes(&snapshot, &[10], &["claude".to_string()], |_| true,)
+                    .is_empty(),
+                "a definitively excluded root retained uncertain descendants"
+            );
+            let root_excluded = excluded_processes(&["claude".to_string()], &snapshot);
+            assert!(
+                find_root_pids(&[], &root_excluded, &[10, 12], &snapshot).is_empty(),
+                "a nested explicit root escaped exclusion through rejected ancestry"
+            );
+            let failed: Vec<_> = unobservable_scope_processes(&snapshot, &[10], &[], |_| true)
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect();
+            match rejected_pid {
+                1 => assert!(
+                    failed.is_empty(),
+                    "an unselected ancestor poisoned the scope"
+                ),
+                11 => assert_eq!(failed, [11, 12]),
+                12 => assert_eq!(failed, [12]),
+                _ => unreachable!(),
+            }
+            if rejected_pid == 12 {
+                assert!(
+                    unobservable_scope_processes(
+                        &snapshot,
+                        &[10],
+                        &["skip-worker".to_string()],
+                        |_| true,
+                    )
+                    .is_empty(),
+                    "a readable intermediate exclusion lost its rejected descendant"
+                );
+                let mut key =
+                    create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Anthropic).key;
+                key.process = original[&12].identity;
+                key.root = original[&10].identity;
+                key.provider_origin = Some(key.root);
+                for pattern in ["claude", "skip-worker", "unmatched-exclusion"] {
+                    let patterns = [pattern.to_string()];
+                    let excluded = excluded_processes(&patterns, &snapshot);
+                    let roots = find_root_pids(&[], &excluded, &[10], &snapshot);
+                    let monitored = monitored_roots(&roots, false, &snapshot, &excluded);
+                    let targets = monitored.keys().copied().collect();
+                    let selected = monitored
+                        .iter()
+                        .map(|(pid, root)| (snapshot.stat[pid].identity, *root, None));
+                    let mut errors = unobservable_processes(
+                        [(key.process, key.root, key.provider_origin)]
+                            .into_iter()
+                            .chain(selected),
+                        &snapshot,
+                        &targets,
+                        Some(&excluded),
+                        |_| true,
+                        |_, _| true,
+                    );
+                    errors.extend(unobservable_scope_processes(
+                        &snapshot,
+                        &[10],
+                        &patterns,
+                        |_| true,
+                    ));
+                    let unobservable = errors.iter().map(|(pid, _)| *pid).collect();
+                    let preserved =
+                        preserve_unobservable_keys([key.clone()].iter(), &unobservable, &snapshot);
+                    if pattern == "unmatched-exclusion" {
+                        assert!(!errors.is_empty());
+                        assert!(
+                            preserved.contains(&key),
+                            "ordinary visibility loss closed an episode"
+                        );
+                    } else {
+                        assert!(excluded.contains(&12));
+                        assert!(
+                            errors.is_empty(),
+                            "a readable exclusion falsely failed the poll"
+                        );
+                        assert!(
+                            preserved.is_empty(),
+                            "an excluded active episode was retained"
+                        );
+                        assert!(
+                            !socket_close_is_observable(
+                                key.process,
+                                &targets,
+                                &unobservable,
+                                &snapshot,
+                                |_| true,
+                            ),
+                            "exclusion must end scope without inventing socket closure"
+                        );
+                    }
+                }
+            } else if rejected_pid == 11 {
+                let patterns = ["skip-worker".to_string()];
+                assert!(
+                    excluded_processes(&patterns, &snapshot).is_empty(),
+                    "rejected metadata invented an exclusion root"
+                );
+                assert_eq!(
+                    unobservable_scope_processes(&snapshot, &[10], &patterns, |_| true).len(),
+                    2,
+                    "an unavailable exclusion root suppressed missing coverage"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn descendant_scope_rejections_cover_live_dependents_of_exited_or_replaced_parents() {
+        for replacement in [false, true] {
+            let mut topology = topology_fixture(&[
+                (1, 0, 1, "launcher"),
+                (10, 1, 10, "claude"),
+                (11, 10, 11, "parent"),
+                (12, 11, 12, "worker"),
+            ]);
+            topology.meta.clear();
+            let original = topology.stat.clone();
+            let snapshot = populate_process_scope(topology, &[10], |pid, snapshot| {
+                let mut stat = original[&pid].clone();
+                if pid == 11 {
+                    if !replacement {
+                        return;
+                    }
+                    stat.identity.start_time = 100;
+                }
+                record_process(
+                    stat,
+                    vec![original[&pid].comm.clone()],
+                    &ProviderMatcher::default(),
+                    snapshot,
+                );
+            });
+            let errors =
+                unobservable_scope_processes(&snapshot, &[10], &[], |pid| replacement || pid != 11);
+            assert_eq!(
+                errors.len(),
+                1,
+                "a live dependent disappeared without a diagnostic"
+            );
+            assert_eq!(errors[0].0, 12);
+            assert!(errors[0].1.contains("under requested PID 10"));
+            let monitored = monitored_roots(&[10], false, &snapshot, &HashSet::new());
+            assert!(
+                !monitored.contains_key(&12),
+                "uncertain ancestry supplied ownership"
+            );
+            let mut key =
+                create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Anthropic).key;
+            key.process = original[&12].identity;
+            key.root = original[&10].identity;
+            key.provider_origin = Some(key.root);
+            let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
+            assert!(
+                preserve_unobservable_keys([key.clone()].iter(), &unobservable, &snapshot)
+                    .contains(&key),
+                "uncertain dependent scope closed an existing socket episode"
+            );
+        }
+    }
+
+    #[test]
+    fn descendant_scope_rejections_keep_nearest_root_and_clear_after_recovery() {
+        for reject in [true, false] {
+            let mut topology = topology_fixture(&[
+                (1, 0, 1, "launcher"),
+                (10, 1, 10, "claude"),
+                (11, 10, 11, "helper"),
+                (12, 10, 12, "codex"),
+                (13, 12, 13, "nested-worker"),
+            ]);
+            topology.meta.clear();
+            let original = topology.stat.clone();
+            let snapshot = populate_process_scope(topology, &[10, 12], |pid, snapshot| {
+                if !(reject && pid == 13) {
+                    record_process(
+                        original[&pid].clone(),
+                        vec![original[&pid].comm.clone()],
+                        &ProviderMatcher::default(),
+                        snapshot,
+                    );
+                }
+            });
+            let errors = unobservable_scope_processes(&snapshot, &[10, 12], &[], |_| true);
+            if reject {
+                assert_eq!(errors.len(), 1);
+                assert_eq!(errors[0].0, 13);
+                assert!(errors[0].1.contains("under requested PID 12"));
+            } else {
+                assert!(errors.is_empty());
+                assert!(snapshot.rejected_scope.is_empty());
+                let monitored = monitored_roots(&[10, 12], false, &snapshot, &HashSet::new());
+                assert_eq!(monitored[&13], original[&12].identity);
+                assert_eq!(
+                    resolve_provider_meta(&monitored, &snapshot)[&13].provider,
+                    Provider::OpenAI
+                );
+            }
         }
     }
 

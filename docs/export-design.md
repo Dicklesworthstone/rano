@@ -78,6 +78,11 @@ Consistent with `rano report`:
   or ambiguous references fail. Time boundaries use strict normalized UTC,
   with inclusive start and exclusive end, and invalid/reversed ranges fail.
 
+Provider filtering is case-insensitive. `--provider unknown` includes imported
+rows whose provider is SQL `NULL`, as well as the literal `unknown` label.
+Selected fields retain their stored values: a NULL provider remains omitted in
+JSONL or empty in CSV. Empty and custom labels do not match the unknown filter.
+
 ### Interrupted Exports
 
 SIGINT or SIGTERM stops an export with a nonzero exit and an explicit
