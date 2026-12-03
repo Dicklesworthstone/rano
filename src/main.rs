@@ -3425,6 +3425,7 @@ fn main() {
             &targets,
             (!args.exclude_patterns.is_empty()).then_some(&excluded),
             process_exists,
+            |stat, meta| process_meta_is_current(stat, meta, read_proc_stat, read_argv),
         ) {
             unobservable.insert(pid);
             unattributable.insert(pid);
@@ -8852,8 +8853,13 @@ fn unobservable_processes(
     targets: &HashSet<u32>,
     exclusions: Option<&HashSet<u32>>,
     mut exists: impl FnMut(u32) -> bool,
+    mut revalidate: impl FnMut(&ProcStat, &PidMeta) -> bool,
 ) -> Vec<(u32, String)> {
     let mut errors = BTreeMap::new();
+    // Several leaves can share the same root/provider/exclusion ancestors.
+    // Re-read each supporting process only once, retaining failures as well as
+    // successes so sibling attribution cannot depend on traversal order.
+    let mut current_metadata = HashMap::new();
     // A process may own thousands of sockets. Inspect its ancestry once for
     // each distinct attribution, rather than once per connection.
     for (process, root, provider_origin) in identities.collect::<HashSet<_>>() {
@@ -8909,6 +8915,20 @@ fn unobservable_processes(
                 }
                 break;
             };
+            if let Some(meta) = snapshot.meta.get(&current) {
+                if !*current_metadata
+                    .entry(current)
+                    .or_insert_with(|| revalidate(stat, meta))
+                {
+                    errors.entry(process.pid).or_insert_with(|| {
+                        format!(
+                            "cannot attribute tracked PID {}: identity, ancestry or arguments of PID {} changed or became unreadable during poll; preserving prior socket observations",
+                            process.pid, current
+                        )
+                    });
+                    break;
+                }
+            }
             reached_root |= stat.identity == root;
             reached_origin |= Some(stat.identity) == provider_origin;
             if exclusions.is_none()
@@ -8935,6 +8955,22 @@ fn unobservable_processes(
         }
     }
     errors.into_iter().collect()
+}
+
+/// PID/start time and comm survive an exec into another invocation of the same
+/// runtime (for example, node or python). Revalidate the intact original argv
+/// after collecting sockets, along with identity/topology on both sides of the
+/// read, before using that process to select a scope or supply a provider.
+fn process_meta_is_current(
+    expected: &ProcStat,
+    metadata: &PidMeta,
+    mut read_stat: impl FnMut(u32) -> Option<ProcStat>,
+    mut read_arguments: impl FnMut(u32) -> Option<Vec<String>>,
+) -> bool {
+    let pid = expected.identity.pid;
+    read_stat(pid).as_ref() == Some(expected)
+        && read_arguments(pid).as_deref() == Some(metadata.argv.as_slice())
+        && read_stat(pid).as_ref() == Some(expected)
 }
 
 /// One poll's socket evidence for the target processes: which processes own each
@@ -18698,11 +18734,17 @@ mod tests {
         let metadata = resolve_provider_meta(&roots, &snapshot);
         let identity = snapshot.stat[&42].identity;
         let identities = [(identity, identity, Some(identity))];
-        let unattributable: HashSet<_> =
-            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
-                .into_iter()
-                .map(|(pid, _)| pid)
-                .collect();
+        let unattributable: HashSet<_> = unobservable_processes(
+            identities.into_iter(),
+            &snapshot,
+            &targets,
+            None,
+            |_| true,
+            |_, _| true,
+        )
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
         assert!(unattributable.is_empty());
         let incomplete = HashSet::from([42]);
         let entry = NetEntry {
@@ -18753,11 +18795,17 @@ mod tests {
         assert_eq!(admitted, [500, 501]);
 
         snapshot.unreadable_arguments.insert(42);
-        let unattributable: HashSet<_> =
-            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
-                .into_iter()
-                .map(|(pid, _)| pid)
-                .collect();
+        let unattributable: HashSet<_> = unobservable_processes(
+            identities.into_iter(),
+            &snapshot,
+            &targets,
+            None,
+            |_| true,
+            |_, _| true,
+        )
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
         assert_eq!(unattributable, HashSet::from([42]));
         assert!(
             observed_socket_attribution(
@@ -19176,6 +19224,275 @@ mod tests {
     }
 
     #[test]
+    fn process_metadata_revalidation_rejects_same_comm_exec_and_changed_argv_boundaries() {
+        let snapshot = topology_fixture(&[(42, 1, 100, "python3")]);
+        let stat = &snapshot.stat[&42];
+        let mut meta = snapshot.meta[&42].clone();
+        meta.argv = [
+            "python3",
+            "worker.py",
+            "claude",
+            "--password",
+            "FAKE TWO WORDS",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        meta.cmdline = meta.argv.join(" ");
+        let mut changed_provider = meta.argv.clone();
+        changed_provider[2] = "codex".to_string();
+        assert_eq!(
+            provider_from_text(&stat.comm, &meta.cmdline, &ProviderMatcher::default()),
+            Provider::Anthropic
+        );
+        assert_eq!(
+            provider_from_text(
+                &stat.comm,
+                &changed_provider.join(" "),
+                &ProviderMatcher::default()
+            ),
+            Provider::OpenAI
+        );
+        let changed_boundaries: Vec<_> = meta.cmdline.split(' ').map(str::to_string).collect();
+        assert_eq!(changed_boundaries.join(" "), meta.cmdline);
+        assert_ne!(changed_boundaries, meta.argv);
+        for (arguments, valid) in [
+            (Some(meta.argv.clone()), true),
+            (Some(changed_provider), false),
+            (Some(changed_boundaries), false),
+            (None, false),
+            (Some(Vec::new()), false),
+        ] {
+            let mut identity_reads = 0;
+            assert_eq!(
+                process_meta_is_current(
+                    stat,
+                    &meta,
+                    |pid| {
+                        assert_eq!(pid, 42);
+                        identity_reads += 1;
+                        Some(stat.clone())
+                    },
+                    |pid| {
+                        assert_eq!(pid, 42);
+                        arguments.clone()
+                    },
+                ),
+                valid
+            );
+            if valid {
+                assert_eq!(identity_reads, 2, "identity must bracket the argv read");
+            }
+        }
+        meta.argv.clear();
+        assert!(process_meta_is_current(
+            stat,
+            &meta,
+            |_| Some(stat.clone()),
+            |_| Some(Vec::new()),
+        ));
+    }
+
+    #[test]
+    fn process_metadata_revalidation_fences_identity_and_topology_around_argv() {
+        let snapshot = topology_fixture(&[(42, 1, 100, "python3")]);
+        let expected = &snapshot.stat[&42];
+        let meta = &snapshot.meta[&42];
+        for changed_read in [1, 2] {
+            for change in ["pid", "start-time", "parent", "comm", "unreadable"] {
+                let mut identity_reads = 0;
+                let mut argument_reads = 0;
+                assert!(
+                    !process_meta_is_current(
+                        expected,
+                        meta,
+                        |_| {
+                            identity_reads += 1;
+                            let mut actual = expected.clone();
+                            if identity_reads == changed_read {
+                                match change {
+                                    "pid" => actual.identity.pid += 1,
+                                    "start-time" => actual.identity.start_time += 1,
+                                    "parent" => actual.ppid += 1,
+                                    "comm" => actual.comm = "replacement".to_string(),
+                                    _ => return None,
+                                }
+                            }
+                            Some(actual)
+                        },
+                        |_| {
+                            argument_reads += 1;
+                            Some(meta.argv.clone())
+                        },
+                    ),
+                    "accepted {change} at identity read {changed_read}"
+                );
+                assert_eq!(identity_reads, changed_read);
+                assert_eq!(argument_reads, changed_read - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn attribution_revalidation_rejects_changed_leaf_and_shared_provider_path() {
+        let mut snapshot = topology_fixture(&[
+            (10, 0, 100, "python3"),
+            (20, 10, 200, "python3"),
+            (30, 20, 300, "python3"),
+            (31, 20, 310, "python3"),
+            (40, 0, 400, "codex"),
+        ]);
+        let root_meta = snapshot.meta.get_mut(&10).unwrap();
+        root_meta.argv = vec!["python3".to_string(), "claude".to_string()];
+        root_meta.cmdline = root_meta.argv.join(" ");
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        // The leaf has its own selected root, but inherits above it through
+        // the monitored bridge. Both the bridge and origin support its label.
+        let roots = monitored_roots(&[10, 30, 40], false, &snapshot, &HashSet::new());
+        let metadata = resolve_provider_meta(&roots, &snapshot);
+        let targets = roots.keys().copied().collect();
+        assert_eq!(roots[&30], snapshot.stat[&30].identity);
+        assert_eq!(metadata[&30].provider, Provider::Anthropic);
+        assert_eq!(
+            metadata[&30].provider_origin,
+            Some(snapshot.stat[&10].identity)
+        );
+        let identities: Vec<_> = roots
+            .iter()
+            .map(|(pid, root)| {
+                (
+                    snapshot.stat[pid].identity,
+                    *root,
+                    metadata[pid].provider_origin,
+                )
+            })
+            .collect();
+        let entry = NetEntry {
+            local_ip: "127.0.0.1".parse().unwrap(),
+            local_port: 40000,
+            remote_ip: "127.0.0.1".parse().unwrap(),
+            remote_port: 443,
+            inode: 500,
+            state: "01".to_string(),
+        };
+        let owner = snapshot.stat[&30].identity;
+        let (prior, _) = observed_socket_attribution(
+            Proto::Tcp,
+            &entry,
+            SocketKind::Connection,
+            &[owner],
+            &roots,
+            &metadata,
+            &HashSet::new(),
+        )
+        .unwrap();
+        for (changed_pid, expected_rejected) in [
+            (10, HashSet::from([10, 20, 30, 31])),
+            (20, HashSet::from([20, 30, 31])),
+            (30, HashSet::from([30])),
+        ] {
+            let mut reads = HashMap::new();
+            let errors = unobservable_processes(
+                identities.iter().copied().chain(identities.iter().copied()),
+                &snapshot,
+                &targets,
+                None,
+                |_| true,
+                |stat, meta| {
+                    *reads.entry(stat.identity.pid).or_insert(0) += 1;
+                    process_meta_is_current(
+                        stat,
+                        meta,
+                        |_| Some(stat.clone()),
+                        |pid| {
+                            Some(if pid == changed_pid {
+                                vec!["python3".to_string(), "replacement".to_string()]
+                            } else {
+                                meta.argv.clone()
+                            })
+                        },
+                    )
+                },
+            );
+            let rejected: HashSet<_> = errors.iter().map(|(pid, _)| *pid).collect();
+            assert_eq!(rejected, expected_rejected);
+            assert!(reads.values().all(|count| *count == 1));
+            assert_eq!(reads.len(), 5, "stable unrelated roots are still checked");
+            assert!(errors.iter().all(|(_, error)| {
+                error.contains(&format!("arguments of PID {changed_pid} changed"))
+            }));
+            assert!(
+                observed_socket_attribution(
+                    Proto::Tcp,
+                    &entry,
+                    SocketKind::Connection,
+                    &[owner],
+                    &roots,
+                    &metadata,
+                    &rejected,
+                )
+                .is_none()
+            );
+            assert!(
+                preserve_unobservable_keys([prior.clone()].iter(), &rejected, &snapshot)
+                    .contains(&prior),
+                "a stale process label cannot manufacture a socket close"
+            );
+            assert!(
+                !rejected.contains(&40),
+                "independent provider scope was rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn attribution_revalidation_covers_only_ancestors_needed_by_exclusions() {
+        let snapshot = topology_fixture(&[
+            (1, 0, 1, "init"),
+            (10, 1, 100, "wrapper"),
+            (20, 10, 200, "codex"),
+            (99, 0, 990, "unrelated"),
+        ]);
+        let owner = snapshot.stat[&20].identity;
+        let identities = [(owner, owner, Some(owner))];
+        let targets = HashSet::from([20]);
+        for exclusions in [None, Some(HashSet::new())] {
+            let mut reads = HashSet::new();
+            let errors = unobservable_processes(
+                identities.into_iter(),
+                &snapshot,
+                &targets,
+                exclusions.as_ref(),
+                |_| true,
+                |stat, meta| {
+                    assert!(reads.insert(stat.identity.pid));
+                    process_meta_is_current(
+                        stat,
+                        meta,
+                        |_| Some(stat.clone()),
+                        |pid| {
+                            Some(if pid == 10 {
+                                vec!["wrapper".to_string(), "excluded-tree".to_string()]
+                            } else {
+                                meta.argv.clone()
+                            })
+                        },
+                    )
+                },
+            );
+            if exclusions.is_some() {
+                assert_eq!(reads, HashSet::from([10, 20]));
+                assert_eq!(errors.len(), 1);
+                assert_eq!(errors[0].0, 20);
+                assert!(errors[0].1.contains("arguments of PID 10 changed"));
+            } else {
+                assert_eq!(reads, HashSet::from([20]));
+                assert!(errors.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn missing_live_pattern_target_preserves_sockets_but_exit_and_pid_reuse_do_not() {
         let mut key = create_test_event("2026-10-13T20:00:00Z", "connect", Provider::Anthropic).key;
         key.process = ProcessIdentity {
@@ -19201,6 +19518,7 @@ mod tests {
                 probes += 1;
                 true
             },
+            |_, _| true,
         );
         assert_eq!(probes, 1, "shared attribution is checked once per poll");
         assert_eq!(errors.len(), 1);
@@ -19216,7 +19534,8 @@ mod tests {
                 &missing_leaf,
                 &targets,
                 None,
-                |_| false
+                |_| false,
+                |_, _| true,
             )
             .is_empty()
         );
@@ -19229,6 +19548,7 @@ mod tests {
             &targets,
             None,
             |_| true,
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert!(errors[0].1.contains("live PID 20"));
@@ -19242,8 +19562,15 @@ mod tests {
             topology_fixture(&[(10, 0, 101, "new-root"), (30, 20, 300, "owner")]),
         ] {
             assert!(
-                unobservable_processes(identities.into_iter(), &reused, &targets, None, |_| true)
-                    .is_empty()
+                unobservable_processes(
+                    identities.into_iter(),
+                    &reused,
+                    &targets,
+                    None,
+                    |_| true,
+                    |_, _| true
+                )
+                .is_empty()
             );
             assert!(
                 preserve_unobservable_keys(keys.iter(), &HashSet::from([30]), &reused).is_empty()
@@ -19256,12 +19583,25 @@ mod tests {
             (30, 20, 300, "socket-owner"),
         ]);
         assert!(
-            unobservable_processes(identities.into_iter(), &healthy, &targets, None, |_| true)
-                .is_empty()
+            unobservable_processes(
+                identities.into_iter(),
+                &healthy,
+                &targets,
+                None,
+                |_| true,
+                |_, _| true
+            )
+            .is_empty()
         );
         healthy.unreadable_arguments.insert(10);
-        let errors =
-            unobservable_processes(identities.into_iter(), &healthy, &targets, None, |_| true);
+        let errors = unobservable_processes(
+            identities.into_iter(),
+            &healthy,
+            &targets,
+            None,
+            |_| true,
+            |_, _| true,
+        );
         assert_eq!(errors.len(), 1);
         assert!(
             errors[0]
@@ -19291,6 +19631,7 @@ mod tests {
                 &targets,
                 None,
                 |_| true,
+                |_, _| true,
             );
             assert_eq!(errors.len(), 1);
             assert!(
@@ -19308,6 +19649,7 @@ mod tests {
                 &targets,
                 None,
                 |_| true,
+                |_, _| true,
             )
             .is_empty(),
             "unrelated system processes cannot invalidate tracked attribution"
@@ -19368,8 +19710,15 @@ mod tests {
         let identities = [(process, process, Some(process))];
         let targets = HashSet::from([20]);
         assert!(
-            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
-                .is_empty(),
+            unobservable_processes(
+                identities.into_iter(),
+                &snapshot,
+                &targets,
+                None,
+                |_| true,
+                |_, _| true
+            )
+            .is_empty(),
             "without exclusions the unmonitored parent is irrelevant"
         );
         let errors = unobservable_processes(
@@ -19378,6 +19727,7 @@ mod tests {
             &targets,
             Some(&excluded),
             |_| true,
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].0, 20);
@@ -19398,6 +19748,7 @@ mod tests {
                 &targets,
                 Some(&excluded),
                 |_| true,
+                |_, _| true,
             )
             .is_empty()
         );
@@ -19411,6 +19762,7 @@ mod tests {
             &targets,
             Some(&excluded),
             |_| true,
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert!(errors[0].1.contains("live PID 10 is missing"));
@@ -19436,6 +19788,7 @@ mod tests {
             &HashSet::new(),
             Some(&excluded),
             |_| true,
+            |_, _| true,
         );
         assert!(
             errors.is_empty(),
@@ -25876,8 +26229,15 @@ mod tests {
         let targets = selected.keys().copied().collect();
         let identities = [(process, root, Some(root))];
         assert!(
-            unobservable_processes(identities.into_iter(), &snapshot, &targets, None, |_| true)
-                .is_empty(),
+            unobservable_processes(
+                identities.into_iter(),
+                &snapshot,
+                &targets,
+                None,
+                |_| true,
+                |_, _| true
+            )
+            .is_empty(),
             "an unmonitored ancestor is irrelevant without exclusions"
         );
         let errors = unobservable_processes(
@@ -25886,6 +26246,7 @@ mod tests {
             &targets,
             Some(&HashSet::new()),
             |_| true,
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert!(errors[0].1.contains("live PID 99 is missing"));
@@ -25913,6 +26274,7 @@ mod tests {
             &targets,
             None,
             |_| panic!("all identities in the inconsistent path are visible"),
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].0, 30);
@@ -25965,7 +26327,8 @@ mod tests {
                 &snapshot,
                 &only_owner,
                 None,
-                |_| true
+                |_| true,
+                |_, _| true,
             )
             .is_empty()
         );
@@ -25975,6 +26338,7 @@ mod tests {
             &only_owner,
             Some(&HashSet::new()),
             |_| true,
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert!(
@@ -26761,6 +27125,7 @@ mod tests {
                 &HashSet::new(),
                 None,
                 |_| true,
+                |_, _| true,
             );
             assert_eq!(errors.len(), 1, "{change}: missing visibility failure");
             let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
@@ -26852,6 +27217,7 @@ mod tests {
                 &targets,
                 None,
                 |_| true,
+                |_, _| true,
             );
             assert_eq!(errors.len(), 1, "{change}: missing visibility failure");
             let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
@@ -26895,6 +27261,7 @@ mod tests {
                 &targets,
                 Some(&HashSet::new()),
                 |_| true,
+                |_, _| true,
             )
             .is_empty(),
             "a readable out-of-scope process was mistaken for missing evidence"
@@ -26940,6 +27307,7 @@ mod tests {
             &HashSet::from([10, 11]),
             Some(&HashSet::new()),
             |_| true,
+            |_, _| true,
         );
         assert_eq!(errors.len(), 1);
         assert!(

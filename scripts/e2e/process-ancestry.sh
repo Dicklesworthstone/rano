@@ -2275,6 +2275,306 @@ else
 fi
 # END PARTIAL_FD_SCAN_REGRESSION
 
+# BEGIN SAME_COMM_EXEC_REGRESSION
+e2e_section "Socket attribution across same-name exec and ancestor argument changes"
+if [ "$(uname -s)" = "Linux" ]; then
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "same-name exec attribution regression failed; inspect retained evidence"
+import hashlib,json,os,pathlib,signal,sqlite3,subprocess,sys,tempfile,time,uuid
+
+root=pathlib.Path(tempfile.mkdtemp(prefix='same-comm-exec-',dir=sys.argv[2])).resolve()
+print('  retained fixtures='+str(root),flush=True)
+source=root/'exec_gate.c'
+source.write_text(r'''
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+static int (*next_open)(const char *,int,...);
+static int (*next_open64)(const char *,int,...);
+static int (*next_close)(int);
+static ssize_t (*next_read)(int,void *,size_t);
+static DIR *(*next_opendir)(const char *);
+static _Atomic int watched_fd=-1;
+static _Atomic int fired=0;
+__attribute__((constructor)) static void initialize(void) {
+    next_open=dlsym(RTLD_NEXT,"open");next_open64=dlsym(RTLD_NEXT,"open64");
+    next_close=dlsym(RTLD_NEXT,"close");next_read=dlsym(RTLD_NEXT,"read");
+    next_opendir=dlsym(RTLD_NEXT,"opendir");
+}
+static void record(const char *path,const void *bytes,size_t size) {
+    if (!path || !*path) return;
+    int fd=syscall(SYS_openat,AT_FDCWD,path,O_WRONLY|O_CREAT|O_APPEND,0600);
+    if (fd>=0) { syscall(SYS_write,fd,bytes,size);syscall(SYS_close,fd); }
+}
+static int matches(const char *path,const char *variable) {
+    const char *target=getenv(variable);
+    return target && *target && !strcmp(path,target);
+}
+static int pause_once(void) {
+    int expected=0;
+    if (!atomic_compare_exchange_strong(&fired,&expected,1)) return 1;
+    const char *release=getenv("RANO_TEST_EXEC_RELEASE");
+    struct timespec started,current;
+    clock_gettime(CLOCK_MONOTONIC,&started);
+    record(getenv("RANO_TEST_EXEC_READY"),"entered\n",8);
+    while (!release || access(release,F_OK)) {
+        clock_gettime(CLOCK_MONOTONIC,&current);
+        if (current.tv_sec-started.tv_sec>=15) {
+            record(getenv("RANO_TEST_EXEC_READY"),"timeout\n",8);
+            errno=ETIMEDOUT;return 0;
+        }
+        usleep(1000);
+    }
+    return 1;
+}
+int open(const char *path,int flags,...) {
+    va_list args;va_start(args,flags);mode_t mode=0;
+    if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) mode=va_arg(args,mode_t);
+    va_end(args);
+    int result=next_open(path,flags,mode);
+    if (result>=0 && matches(path,"RANO_TEST_EXEC_READ_PATH")) atomic_store(&watched_fd,result);
+    return result;
+}
+int open64(const char *path,int flags,...) {
+    va_list args;va_start(args,flags);mode_t mode=0;
+    if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) mode=va_arg(args,mode_t);
+    va_end(args);
+    int result=next_open64(path,flags,mode);
+    if (result>=0 && matches(path,"RANO_TEST_EXEC_READ_PATH")) atomic_store(&watched_fd,result);
+    return result;
+}
+ssize_t read(int fd,void *bytes,size_t size) {
+    ssize_t result=next_read(fd,bytes,size);
+    if (fd==atomic_load(&watched_fd) && !atomic_load(&fired)) {
+        if (result>0) record(getenv("RANO_TEST_EXEC_BYTES"),bytes,(size_t)result);
+        // Pause after EOF: all captured argv bytes must predate the exec. A
+        // first-read pause could splice the old prefix onto the new arguments.
+        else if (result==0 && size && !pause_once()) return -1;
+    }
+    return result;
+}
+int close(int fd) {
+    int expected=fd;atomic_compare_exchange_strong(&watched_fd,&expected,-1);
+    return next_close(fd);
+}
+DIR *opendir(const char *path) {
+    if (matches(path,"RANO_TEST_EXEC_FD_PATH") && !pause_once()) return NULL;
+    return next_opendir(path);
+}
+''')
+library=root/'exec_gate.so'
+subprocess.run([os.environ.get('CC','cc'),'-shared','-fPIC','-O2','-Wall','-Wextra',
+    str(source),'-ldl','-o',str(library)],check=True,timeout=60)
+holder_source=root/'holder.py'
+holder_source.write_text(r'''
+import ctypes,json,os,pathlib,socket,subprocess,sys,time
+marker,mode,directory,stage=sys.argv[1:]
+case=pathlib.Path(directory)
+assert ctypes.CDLL(None).prctl(15,b'rano-exec-held',0,0,0)==0
+def endpoints():
+    listener=socket.socket();listener.settimeout(5);listener.bind(('127.0.0.1',0));listener.listen()
+    client=socket.create_connection(listener.getsockname(),timeout=5);peer,_=listener.accept();listener.close()
+    return [client,peer]
+def receipt(sockets):
+    return {'pid':os.getpid(),'ppid':os.getppid(),'inodes':[
+        os.readlink('/proc/self/fd/'+str(sock.fileno()))[8:-1] for sock in sockets]}
+def ready_leaf():
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        try:return json.loads((case/'leaf.json').read_text())
+        except (FileNotFoundError,json.JSONDecodeError):time.sleep(.005)
+    raise AssertionError('leaf never opened its endpoints')
+if stage=='leaf':
+    sockets=endpoints();(case/'leaf.json').write_text(json.dumps(receipt(sockets)))
+    while not (case/'stop').exists():time.sleep(.005)
+    sys.exit(0)
+sockets=endpoints() if mode=='direct' else []
+child_pid=None
+if mode!='direct':
+    if stage=='0':
+        child=subprocess.Popen([sys.executable,'-u',__file__,'plain_',mode,directory,'leaf'])
+        child_pid=child.pid
+    else:child_pid=json.loads((case/'before.json').read_text())['leaf']['pid']
+    leaf=ready_leaf()
+else:leaf=receipt(sockets)
+(case/('before.json' if stage=='0' else 'after.json')).write_text(json.dumps(
+    {'actor':os.getpid(),'leaf':leaf}))
+while not (case/'stop').exists():
+    if stage=='0' and (case/'switch').exists():
+        try:replacement=json.loads((case/'switch').read_text())['marker']
+        except json.JSONDecodeError:
+            time.sleep(.005);continue
+        os.execv(sys.executable,[sys.executable,'-u',__file__,replacement,mode,directory,'1'])
+    time.sleep(.005)
+if child_pid is not None:os.waitpid(child_pid,0)
+''')
+
+def metadata(pid):
+    raw=pathlib.Path(f'/proc/{pid}/stat').read_text();fields=raw.rsplit(') ',1)[1].split()
+    return {'pid':pid,'comm':raw[raw.index('(')+1:raw.rindex(')')],
+        'ppid':int(fields[1]),'start_time':fields[19]}
+
+def binary_digest(executable):
+    digest=hashlib.sha256()
+    with open(executable,'rb') as binary:
+        for chunk in iter(lambda:binary.read(1024*1024),b''):digest.update(chunk)
+    return digest.hexdigest()
+
+def wait_until(predicate,description,processes=(),seconds=10):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        try:
+            value=predicate()
+            if value:return value
+        except (FileNotFoundError,json.JSONDecodeError):pass
+        assert all(process.poll() is None for process in processes),description+'; fixture process exited'
+        time.sleep(.005)
+    raise AssertionError(description+'; bounded deadline elapsed')
+
+def exercise(executable,kind,baseline=False,change=True):
+    executable=str(pathlib.Path(executable).resolve(strict=True))
+    label=('baseline-' if baseline else 'candidate-')+kind+('' if change else '-stable')
+    case=root/label;case.mkdir()
+    result={'case':label,'binary_sha256':binary_digest(executable)}
+    exclusion='skip-'+uuid.uuid4().hex
+    old_marker='claude-'+exclusion.replace('skip-','keep-') if kind=='exclusion' else 'claude'
+    new_marker='codex_-'+exclusion if kind=='exclusion' else 'codex_'
+    mode='direct' if kind in ('snapshot','descriptor') else 'parent'
+    monitor=None
+    holder_errors=(case/'holder.stderr').open('w')
+    holder=subprocess.Popen([sys.executable,'-u',str(holder_source),old_marker,mode,str(case),'0'],
+        stderr=holder_errors,start_new_session=True)
+    release=case/'gate-release';gate=case/'gate-entered';captured=case/'captured-argv.bin'
+    try:
+        before=wait_until(lambda:json.loads((case/'before.json').read_text()),'initial fixture missing',(holder,))
+        leaf_pid=before['leaf']['pid']
+        before_stat=metadata(holder.pid);before_argv=pathlib.Path(f'/proc/{holder.pid}/cmdline').read_bytes()
+        assert len(set(before['leaf']['inodes']))==2,'fixture needs two distinct held TCP endpoints'
+        if mode=='parent':assert before['leaf']['ppid']==holder.pid,'fixture parent identity differs'
+        monitored_pid=leaf_pid if kind=='exclusion' else holder.pid
+        # Explicit PIDs suppress default patterns. Keep the normal scoped path
+        # rather than forcing every case to scan unrelated process arguments.
+        flags=['--no-config','--pid',str(monitored_pid),
+            '--once','--no-dns','--no-udp','--no-alerts','--no-banner','--json',
+            '--redact-cmdline','off','--stats-interval-ms','0']
+        if mode=='direct' or kind=='exclusion':flags+=['--no-descendants']
+        if kind=='exclusion':flags+=['--exclude-pattern',exclusion]
+        environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_EXEC_READY=str(gate),
+            RANO_TEST_EXEC_RELEASE=str(release),RANO_TEST_EXEC_BYTES=str(captured),
+            RANO_TEST_EXEC_READ_PATH=f'/proc/{holder.pid}/cmdline' if kind=='snapshot' else '',
+            RANO_TEST_EXEC_FD_PATH=f'/proc/{leaf_pid}/task/{leaf_pid}/fd' if kind!='snapshot' else '')
+        def command(prefix):
+            return [executable,*flags,'--sqlite',str(case/(prefix+'.sqlite')),
+                '--log-file',str(case/(prefix+'.jsonl')),'--log-format','json']
+        result['command']=command('race')
+        with (case/'race.stdout').open('w') as output,(case/'race.stderr').open('w') as errors:
+            monitor=subprocess.Popen(command('race'),env=environment,stdout=output,stderr=errors)
+        wait_until(lambda:gate.read_text()=='entered\n',
+            'observer never reached the independently gated proc access',(holder,monitor))
+        if kind=='snapshot':assert captured.read_bytes()==before_argv,'gate did not capture the complete old argv'
+        if change:
+            (case/'switch').write_text(json.dumps({'marker':new_marker}))
+            after=wait_until(lambda:json.loads((case/'after.json').read_text()),
+                'same-name exec never completed',(holder,monitor))
+        else:after=before
+        after_stat=metadata(holder.pid);after_argv=pathlib.Path(f'/proc/{holder.pid}/cmdline').read_bytes()
+        assert after_stat==before_stat,'fixture changed PID/start time/parent/comm instead of isolating exec'
+        assert (after_argv!=before_argv)==change,'fixture did not change exactly the requested argv generation'
+        inodes=set(after['leaf']['inodes'])
+        kernel={os.readlink(path)[8:-1] for path in pathlib.Path(f'/proc/{leaf_pid}/fd').iterdir()
+            if os.readlink(path).startswith('socket:[')}
+        assert kernel==inodes,'new held sockets disagree with independent kernel inventory'
+        if change and mode=='direct':
+            assert inodes.isdisjoint(before['leaf']['inodes']),'exec fixture reused the old endpoint inventory'
+        result.update(before_stat=before_stat,after_stat=after_stat,
+            before_argv=before_argv.decode(),after_argv=after_argv.decode(),inodes=sorted(inodes))
+        release.write_text('resume the real proc access after fixture readiness')
+        monitor.wait(timeout=15)
+        assert gate.read_text()=='entered\n','injected gate timed out or fired more than once'
+
+        def validate(prefix,status,expected,provider,uncertain):
+            records=[json.loads(line) for line in (case/(prefix+'.stdout')).read_text().splitlines()]
+            events=[row for row in records if 'event' in row]
+            summaries=[row['summary'] for row in records if 'summary' in row]
+            assert len(summaries)==1,f'{label}/{prefix}: missing terminal summary'
+            summary=summaries[0]
+            assert len(events)==expected,f'{label}/{prefix}: expected {expected} endpoint events, got {len(events)}'
+            assert summary['connects']==summary['active']==expected and summary['closes']==0,f'{label}/{prefix}: invented/lost connection counters'
+            assert (summary['observation_errors']>0)==uncertain and (status!=0)==uncertain,f'{label}/{prefix}: observation quality/exit mismatch'
+            assert summary['sqlite']['observed']==summary['sqlite']['persisted']==expected and not summary['sqlite']['failed'],f'{label}/{prefix}: persistence failure'
+            with sqlite3.connect(case/(prefix+'.sqlite')) as connection:
+                durable=list(connection.execute('SELECT event,pid,provider,ownership_json FROM events ORDER BY id'))
+                poll=connection.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()
+            assert len(durable)==expected and poll==(expected,int(not uncertain)),f'{label}/{prefix}: SQLite records/quality differ'
+            logged=[row for row in map(json.loads,(case/(prefix+'.jsonl')).read_text().splitlines()) if 'event' in row]
+            assert logged==events,f'{label}/{prefix}: file sink differs'
+            exported=subprocess.run([executable,'export','--sqlite',str(case/(prefix+'.sqlite')),'--format','jsonl'],
+                capture_output=True,text=True,timeout=15)
+            (case/(prefix+'.export.jsonl')).write_text(exported.stdout)
+            (case/(prefix+'.export.stderr')).write_text(exported.stderr)
+            rows=[json.loads(line) for line in exported.stdout.splitlines()]
+            assert exported.returncode==0 and len(rows)==expected,f'{label}/{prefix}: export differs'
+            if expected:
+                assert {json.loads(row['ownership_json'])['inode'] for row in events}==inodes,f'{label}/{prefix}: wrong real endpoints'
+                assert all(row['pid']==leaf_pid and row['provider']==provider and row['event']=='connect' for row in events),f'{label}/{prefix}: stale provider/owner'
+                assert all(event=='connect' and pid==leaf_pid and name==provider for event,pid,name,_ in durable),f'{label}/{prefix}: durable attribution differs'
+                assert all(row['pid']==leaf_pid and row['provider']==provider for row in rows),f'{label}/{prefix}: export attribution differs'
+                origins=[json.loads(row['ownership_json'])['provider_origin'] for row in events]
+                if provider=='unknown':assert all(origin is None for origin in origins),f'{label}/{prefix}: invented provider origin'
+                else:assert all(origin['pid']==holder.pid for origin in origins),f'{label}/{prefix}: wrong provider origin'
+            if uncertain:
+                diagnostics=[json.loads(line) for line in (case/(prefix+'.stderr')).read_text().splitlines() if line.startswith('{')]
+                assert any(row.get('type')=='observation_error' and str(holder.pid) in row.get('message','') for row in diagnostics),f'{label}/{prefix}: missing changed-process diagnostic'
+            return summary
+
+        uncertain=change and not baseline
+        original_provider='unknown' if kind=='exclusion' else 'anthropic'
+        result['race_summary']=validate('race',monitor.returncode,0 if uncertain else 2,original_provider,uncertain)
+        # A fresh stable observation must recover the new provider, or honor the
+        # newly active ancestor exclusion. Rejecting every observation is not a fix.
+        recovered=subprocess.run(command('stable'),capture_output=True,text=True,timeout=20)
+        (case/'stable.stdout').write_text(recovered.stdout);(case/'stable.stderr').write_text(recovered.stderr)
+        result['stable_summary']=validate('stable',recovered.returncode,
+            0 if change and kind=='exclusion' else 2,'openai' if change else original_provider,False)
+        result['passed']=True
+        detail=('reproduced stale attribution with a healthy baseline session' if baseline else
+            'rejected changed metadata across all sinks and recovered stable scope' if change else
+            'observed the exact stable endpoints through the same injected gate')
+        print(f'  PASS {label}: {detail}',flush=True)
+    except BaseException as error:
+        result['failure']=str(error);raise
+    finally:
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        if not release.exists():release.write_text('release bounded fixture during cleanup')
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        (case/'stop').write_text('stop held sockets and reap the child')
+        try:holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(holder.pid,signal.SIGTERM);holder.wait(timeout=5)
+        holder_errors.close()
+
+baseline=os.environ.get('RANO_EXEC_BASELINE')
+if baseline:
+    for kind in ('snapshot','descriptor','provider','exclusion'):exercise(baseline,kind,baseline=True)
+for kind in ('snapshot','descriptor','provider','exclusion'):exercise(sys.argv[1],kind,change=False)
+for kind in ('snapshot','descriptor','provider','exclusion'):exercise(sys.argv[1],kind)
+PY
+else
+    e2e_info "SKIP same-name exec fixture: requires Linux procfs and dynamic libc access"
+fi
+# END SAME_COMM_EXEC_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E process ancestry tests passed"
