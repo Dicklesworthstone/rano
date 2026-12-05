@@ -3054,11 +3054,11 @@ fn check_monitor_backend(
     platform: &str,
     proc_root: &Path,
     include_udp: bool,
-) -> Result<(), String> {
+) -> Result<HashSet<Proto>, String> {
     match platform {
         "linux" => {}
         #[cfg(target_os = "macos")]
-        "macos" => return darwin_backend::check_backend(),
+        "macos" => return darwin_backend::check_backend().map(|()| HashSet::new()),
         _ => {
             return Err(format!(
                 "Native monitoring requires Linux /proc or macOS libproc; platform '{platform}' has no observation backend. Use Linux, macOS, WSL2 or a Linux VM. History and configuration commands do not require this backend."
@@ -3094,12 +3094,20 @@ fn check_monitor_backend(
     } else {
         &["tcp", "tcp6"]
     };
+    let mut present_ipv6 = HashSet::new();
     for table in tables {
         let path = proc_root.join("net").join(table);
-        open_socket_table(&path, table.ends_with('6'))
+        let reader = open_socket_table(&path, table.ends_with('6'))
             .map_err(|error| unavailable(&path, error))?;
+        if reader.is_some() && table.ends_with('6') {
+            present_ipv6.insert(if *table == "tcp6" {
+                Proto::Tcp
+            } else {
+                Proto::Udp
+            });
+        }
     }
-    Ok(())
+    Ok(present_ipv6)
 }
 
 /// IPv6 tables do not exist when the kernel has no IPv6 support loaded. Only
@@ -3198,18 +3206,19 @@ fn main() {
     }
 
     let args = cli.monitor;
-    if let Err(error) = check_monitor_backend(env::consts::OS, Path::new("/proc"), args.include_udp)
-    {
-        if args.json {
-            eprintln!(
-                "{{\"type\":\"backend_unavailable\",\"message\":\"{}\"}}",
-                escape_json(&error)
-            );
-        } else {
-            eprintln!("error: {error}");
-        }
-        std::process::exit(1);
-    }
+    let mut present_ipv6 =
+        check_monitor_backend(env::consts::OS, Path::new("/proc"), args.include_udp)
+            .unwrap_or_else(|error| {
+                if args.json {
+                    eprintln!(
+                        "{{\"type\":\"backend_unavailable\",\"message\":\"{}\"}}",
+                        escape_json(&error)
+                    );
+                } else {
+                    eprintln!("error: {error}");
+                }
+                std::process::exit(1);
+            });
     let provider_matcher = args.provider_matcher.clone();
 
     let color_enabled = resolve_color_mode(args.color);
@@ -3408,14 +3417,11 @@ fn main() {
             owners: inode_owners,
             errors: inode_errors,
             entries,
-        } = if let Some(error) = &snapshot.enumeration_error {
-            SocketScan {
-                owners: HashMap::new(),
-                entries: Err(error.clone()),
-                errors: Vec::new(),
-            }
+            table_errors,
+        } = if snapshot.enumeration_error.is_some() {
+            SocketScan::default()
         } else {
-            scan_sockets(&targets, &snapshot, args.include_udp)
+            scan_sockets(&targets, &snapshot, args.include_udp, &mut present_ipv6)
         };
         let mut unobservable: HashSet<_> = inode_errors.iter().map(|(pid, _)| *pid).collect();
         // An incomplete descriptor scan cannot establish socket absence, but
@@ -3469,6 +3475,17 @@ fn main() {
             }
         }
         let mut seen_keys = preserve_unobservable_keys(active.keys(), &unobservable, &snapshot);
+        // A failed socket table supplies no evidence of closure for its
+        // family and protocol. Reconcile independent tables in this poll.
+        for (proto, ipv6, error) in table_errors {
+            observation_errors.push(error);
+            seen_keys.extend(
+                active
+                    .keys()
+                    .filter(|key| key.proto == proto && key.local_ip.is_ipv6() == ipv6)
+                    .cloned(),
+            );
+        }
         // A visible co-owner must not open a second episode for a socket whose
         // previous primary owner is temporarily unobservable.
         let preserved_sockets: HashSet<_> = seen_keys
@@ -3484,15 +3501,9 @@ fn main() {
                 )
             })
             .collect();
-        let mut table_failed = false;
-        let entries = match entries {
-            Ok(entries) => entries,
-            Err(error) => {
-                table_failed = true;
-                observation_errors.push(error);
-                Vec::new()
-            }
-        };
+        if let Some(error) = &snapshot.enumeration_error {
+            observation_errors.push(error.clone());
+        }
         let poll_valid = observation_errors.is_empty();
         stats.polls += 1;
         stats.incomplete_polls += u64::from(!poll_valid);
@@ -3510,7 +3521,7 @@ fn main() {
                 writer.warning(&error);
             }
         }
-        if table_failed {
+        if snapshot.enumeration_error.is_some() {
             // Missing evidence cannot establish that an earlier socket closed.
             if let Some(writer) = &sqlite_writer {
                 writer.publish_poll(
@@ -9076,12 +9087,13 @@ fn process_meta_is_current(
 }
 
 /// One poll's socket evidence for the target processes: which processes own each
-/// socket, the TCP/UDP endpoints (an `Err` means the endpoint evidence is missing, so
-/// earlier sockets cannot be closed), and per-PID visibility failures. Returned
+/// socket, the TCP/UDP endpoints, incomplete tables, and per-PID visibility failures. Returned
 /// owners are individually verified even when other descriptors were unreadable.
+#[derive(Default)]
 struct SocketScan {
     owners: HashMap<u64, Vec<ProcessIdentity>>,
-    entries: Result<Vec<(Proto, NetEntry)>, String>,
+    entries: Vec<(Proto, NetEntry)>,
+    table_errors: Vec<(Proto, bool, String)>,
     errors: Vec<(u32, String)>,
 }
 
@@ -9090,14 +9102,16 @@ fn scan_sockets(
     targets: &HashSet<u32>,
     snapshot: &ProcessSnapshot,
     include_udp: bool,
+    present_ipv6: &mut HashSet<Proto>,
 ) -> SocketScan {
     let InodeScan { owners, errors } = map_inodes(targets, snapshot);
-    let entries = gather_net_entries(include_udp, |inode| owners.contains_key(&inode));
-    SocketScan {
+    let mut scan = SocketScan {
         owners,
-        entries,
         errors,
-    }
+        ..SocketScan::default()
+    };
+    gather_net_entries(include_udp, present_ipv6, &mut scan);
+    scan
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -10404,11 +10418,7 @@ fn format_socket_ownership_json(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn gather_net_entries(
-    include_udp: bool,
-    selected: impl Fn(u64) -> bool,
-) -> Result<Vec<(Proto, NetEntry)>, String> {
-    let mut entries = Vec::new();
+fn gather_net_entries(include_udp: bool, present_ipv6: &mut HashSet<Proto>, scan: &mut SocketScan) {
     for (path, proto, ipv6) in [
         ("/proc/net/tcp", Proto::Tcp, false),
         ("/proc/net/tcp6", Proto::Tcp, true),
@@ -10418,19 +10428,38 @@ fn gather_net_entries(
         if proto == Proto::Udp && !include_udp {
             continue;
         }
-        scan_net_file(path, ipv6, |entry| {
-            if selected(entry.inode) {
-                entries.push((proto, entry));
+        let start = scan.entries.len();
+        let read = scan_net_file(path, ipv6, |entry| {
+            if scan.owners.contains_key(&entry.inode) {
+                scan.entries.push((proto, entry));
             }
-        })?;
+        });
+        match read {
+            Ok(true) if ipv6 => {
+                present_ipv6.insert(proto);
+            }
+            Ok(false) if present_ipv6.contains(&proto) => {
+                scan.table_errors.push((
+                    proto,
+                    ipv6,
+                    format!("previously observable socket table {path} is missing"),
+                ));
+            }
+            Err(error) => {
+                // Rows preceding a malformed or truncated read do not make
+                // this table a complete sample. Other tables remain usable.
+                scan.entries.truncate(start);
+                scan.table_errors.push((proto, ipv6, error));
+            }
+            Ok(_) => {}
+        }
     }
-    Ok(entries)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn scan_net_file(path: &str, ipv6: bool, mut visit: impl FnMut(NetEntry)) -> Result<(), String> {
+fn scan_net_file(path: &str, ipv6: bool, mut visit: impl FnMut(NetEntry)) -> Result<bool, String> {
     let Some(mut reader) = open_socket_table(Path::new(path), ipv6)? else {
-        return Ok(());
+        return Ok(false);
     };
     let mut line = String::new();
     for line_number in 2usize.. {
@@ -10451,7 +10480,7 @@ fn scan_net_file(path: &str, ipv6: bool, mut visit: impl FnMut(NetEntry)) -> Res
             .ok_or_else(|| format!("malformed socket row in {path} at line {line_number}"))?;
         visit(entry);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -11030,6 +11059,7 @@ mod darwin_backend {
         targets: &HashSet<u32>,
         snapshot: &ProcessSnapshot,
         include_udp: bool,
+        _present_ipv6: &mut HashSet<Proto>,
     ) -> SocketScan {
         let mut owners: HashMap<u64, Vec<ProcessIdentity>> = HashMap::new();
         let mut entries: HashMap<u64, (Proto, NetEntry)> = HashMap::new();
@@ -11106,8 +11136,9 @@ mod darwin_backend {
         entries.sort_unstable_by_key(|(_, entry)| entry.inode);
         SocketScan {
             owners,
-            entries: Ok(entries),
+            entries,
             errors,
+            table_errors: Vec::new(),
         }
     }
 
@@ -11190,8 +11221,6 @@ mod darwin_backend {
         /// This process's rows touching `port`; other tests' sockets share the process.
         fn rows_on_port(scan: &SocketScan, port: u16) -> Vec<(Proto, NetEntry)> {
             scan.entries
-                .as_ref()
-                .unwrap()
                 .iter()
                 .filter(|(_, entry)| entry.local_port == port || entry.remote_port == port)
                 .cloned()
@@ -11224,7 +11253,7 @@ mod darwin_backend {
             let (peer, client_addr) = server.accept().unwrap();
             assert_eq!(client.local_addr().unwrap(), client_addr);
             let (snapshot, targets, stat) = own_snapshot();
-            let scan = scan_sockets(&targets, &snapshot, true);
+            let scan = scan_sockets(&targets, &snapshot, true, &mut HashSet::new());
             assert!(scan.errors.is_empty(), "{:?}", scan.errors);
             let rows = rows_on_port(&scan, server_addr.port());
             let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -11266,7 +11295,7 @@ mod darwin_backend {
             let mapped_local = client_mapped.local_addr().unwrap();
             assert_eq!(mapped_local.ip(), mapped);
             let (snapshot, targets, _) = own_snapshot();
-            let scan = scan_sockets(&targets, &snapshot, true);
+            let scan = scan_sockets(&targets, &snapshot, true, &mut HashSet::new());
             assert!(scan.errors.is_empty(), "{:?}", scan.errors);
             let rows6 = rows_on_port(&scan, server6_addr.port());
             let unspecified6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
@@ -11290,11 +11319,9 @@ mod darwin_backend {
             let bound_addr = bound.local_addr().unwrap();
             let connected_addr = connected.local_addr().unwrap();
             let (snapshot, targets, _) = own_snapshot();
-            let scan = scan_sockets(&targets, &snapshot, true);
+            let scan = scan_sockets(&targets, &snapshot, true, &mut HashSet::new());
             let udp = |addr: SocketAddr| {
                 scan.entries
-                    .as_ref()
-                    .unwrap()
                     .iter()
                     .find(|(proto, entry)| {
                         *proto == Proto::Udp
@@ -11310,11 +11337,10 @@ mod darwin_backend {
                 udp(connected_addr),
                 Some((IpAddr::V4(Ipv4Addr::LOCALHOST), 9, "01".to_string()))
             );
-            let without = scan_sockets(&targets, &snapshot, false);
+            let without = scan_sockets(&targets, &snapshot, false, &mut HashSet::new());
             assert!(
                 !without
                     .entries
-                    .unwrap()
                     .iter()
                     .any(|(proto, _)| *proto == Proto::Udp)
             );
@@ -11327,7 +11353,11 @@ mod darwin_backend {
             let port = listener.local_addr().unwrap().port();
             let (mut snapshot, targets, actual) = own_snapshot();
             assert_eq!(
-                rows_on_port(&scan_sockets(&targets, &snapshot, true), port).len(),
+                rows_on_port(
+                    &scan_sockets(&targets, &snapshot, true, &mut HashSet::new()),
+                    port
+                )
+                .len(),
                 1
             );
             let mut stale_generation = actual.clone();
@@ -11338,9 +11368,9 @@ mod darwin_backend {
             stale_comm.comm.push_str("-changed");
             for stale in [stale_generation, stale_parent, stale_comm] {
                 snapshot.stat.insert(std::process::id(), stale);
-                let rejected = scan_sockets(&targets, &snapshot, true);
+                let rejected = scan_sockets(&targets, &snapshot, true, &mut HashSet::new());
                 assert!(rejected.owners.is_empty());
-                assert!(rejected.entries.unwrap().is_empty());
+                assert!(rejected.entries.is_empty());
                 assert!(!rejected.errors.is_empty());
             }
             drop(listener);
@@ -11356,7 +11386,7 @@ mod darwin_backend {
             assert_eq!(launchd.ppid, 0);
             let mut snapshot = ProcessSnapshot::default();
             snapshot.stat.insert(1, launchd);
-            let scan = scan_sockets(&HashSet::from([1]), &snapshot, true);
+            let scan = scan_sockets(&HashSet::from([1]), &snapshot, true, &mut HashSet::new());
             assert!(scan.owners.is_empty());
             assert_eq!(scan.errors.len(), 1);
             assert!(
@@ -18599,14 +18629,17 @@ mod tests {
         let selected = HashSet::from([inode(tcp.as_raw_fd()), inode(udp.as_raw_fd())]);
         assert!(!selected.contains(&inode(other.as_raw_fd())));
         for include_udp in [true, false] {
-            let entries =
-                gather_net_entries(include_udp, |inode| selected.contains(&inode)).unwrap();
+            let mut scan = SocketScan::default();
+            scan.owners
+                .extend(selected.iter().map(|inode| (*inode, Vec::new())));
+            gather_net_entries(include_udp, &mut HashSet::new(), &mut scan);
+            assert!(scan.table_errors.is_empty(), "{:?}", scan.table_errors);
             let mut expected = vec![(Proto::Tcp, tcp.local_addr().unwrap().port())];
             if include_udp {
                 expected.push((Proto::Udp, udp.local_addr().unwrap().port()));
             }
             assert_eq!(
-                entries
+                scan.entries
                     .into_iter()
                     .map(|(proto, entry)| (proto, entry.local_port))
                     .collect::<Vec<_>>(),

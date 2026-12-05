@@ -538,6 +538,9 @@ if 'shared-stat' in sys.argv[-3]:
     os.close(reader)
 print(json.dumps({'pid':os.getpid()}),flush=True)
 sys.stdin.readline();client.close();peer.close()
+if sys.argv[-3]=='tcp-table':
+    udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);udp.connect(('127.0.0.1',9))
+    print('udp ready',flush=True);sys.stdin.readline();udp.close()
 if child is not None:os.write(writer,b'x');os.close(writer);os.waitpid(child,0)
 print('closed',flush=True);sys.stdin.readline()
 '''
@@ -554,12 +557,14 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
         file_log=case/'events.jsonl'
         field='stat' if kind=='shared-stat' else kind
         blocked='/proc' if kind=='enumeration' else f"/proc/{ready['pid']}/{field}"
+        if kind=='tcp-table':blocked='/proc/net/tcp'
         environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_BLOCK_PATH=blocked,
                          RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe),
                          RANO_TEST_RECOVERY_PROBE=str(recovery))
         with open(case/'stdout.jsonl','w') as output,open(case/'stderr','w') as errors:
             monitor=subprocess.Popen([executable,'--no-config','--pattern',marker,'--no-descendants',
-                '--no-dns','--no-udp','--no-banner','--json','--interval-ms','25',
+                '--no-dns',*(['--include-udp','--alert-max-connections','3'] if kind=='tcp-table' else ['--no-udp']),
+                '--no-banner','--json','--interval-ms','25',
                 '--db-flush-ms','10','--db-batch-size','1','--sqlite',str(database),
                 '--log-file',str(file_log),'--log-format','json'],
                 env=environment,stdout=output,stderr=errors)
@@ -604,7 +609,14 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             # poll_valid describes the current poll; lifetime observation loss
             # remains visible in the final summary and nonzero exit below.
             assert poll()[1:]==(2,1), 'recovery did not restore a valid poll with the same held endpoints'
-        wait_until(lambda: events()==[('connect','anthropic')]*2 and poll()[1:]==(2,1),
+        def initial_endpoints():
+            rows=events()
+            if kind=='tcp-table':
+                # This case measures protocol continuity. The interpreter
+                # installation path can itself match another provider.
+                return [event for event,_ in rows]==['connect','connect']
+            return rows==[('connect','anthropic')]*2
+        wait_until(lambda: initial_endpoints() and poll()[1:]==(2,1),
                    'two healthy real endpoints were not captured')
         active.write_text('deny only the selected process lookup')
         required_probes=1 if kind=='enumeration' else 4
@@ -613,6 +625,32 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
         if not validate:
             wait_until(lambda: len(events())>2,'baseline did not exhibit the expected false close/reclassification')
             return events()
+        if kind=='tcp-table':
+            wait_until(lambda: poll()[1:]==(2,0),'failed TCP table was reported healthy')
+            holder.stdin.write('replace with udp\n');holder.stdin.flush()
+            assert select.select([holder.stdout],[],[],10)[0] and holder.stdout.readline().strip()=='udp ready'
+            def protocol_events():
+                with sqlite3.connect(database,timeout=1) as connection:
+                    return list(connection.execute('SELECT event,proto FROM events ORDER BY id'))
+            tcp=[('connect','tcp')]*2
+            udp=[('connect','udp'),('close','udp')]
+            wait_until(lambda: protocol_events()==tcp+udp[:1] and poll()[1:]==(3,0),
+                       'observer stopped or lost a new UDP endpoint while TCP was unreadable')
+            holder.stdin.write('close udp\n');holder.stdin.flush()
+            wait_until(lambda: protocol_events()==tcp+udp and poll()[1:]==(2,0),
+                       'observer missed a UDP close or manufactured TCP closures')
+            active.rename(case/'fault-disabled')
+            wait_until(lambda: protocol_events()==tcp+udp+[('close','tcp')]*2 and poll()[1:]==(0,1),
+                       'recovery did not reconcile the earlier TCP socket episodes')
+            monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+            assert monitor.returncode!=0,'recovery hid an incomplete observation session'
+            objects=list(map(json.loads,(case/'stdout.jsonl').read_text().splitlines()))
+            summary=next(row['summary'] for row in objects if 'summary' in row)
+            assert summary['connects']==summary['closes']==3 and summary['observation_errors']>0
+            assert summary['peak_active']==2 and summary['alerts']==0 and summary['sqlite']['persisted']==6
+            assert any('cannot observe /proc/net/tcp:' in line for line in (case/'stderr').read_text().splitlines())
+            print('  PASS TCP table recovery: independent UDP open/close, deferred TCP closes, validated peak, durable loss receipt',flush=True)
+            return
         if kind=='enumeration':
             wait_until(lambda: monitor.poll() is not None,'global process enumeration failure silently continued')
             assert events()==[('connect','anthropic')]*2, 'enumeration failure fabricated socket closes'
@@ -657,7 +695,7 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             try:monitor.wait(timeout=10)
             except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
         if holder.poll() is None:holder.terminate();holder.wait(timeout=5)
-for kind in ('stat','cmdline','enumeration','shared-stat'):exercise(binary,kind)
+for kind in ('stat','cmdline','enumeration','shared-stat','tcp-table'):exercise(binary,kind)
 baseline=os.environ.get('RANO_SNAPSHOT_BASELINE')
 if baseline:
     rows=exercise(str(pathlib.Path(baseline).resolve()),'stat',False)
