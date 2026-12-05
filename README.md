@@ -1197,12 +1197,22 @@ rano export --format csv --sqlite /path/to/observer.sqlite > export.csv
 | `--domain <pattern>` | Filter by domain glob pattern (repeatable) |
 | `--fields <list>` | Override default field list (comma-separated) |
 | `--no-header` | Omit CSV header row |
+| `--strict` | Require finalized observation and SQLite receipts with no recorded failures for all sessions selected by run ID and time |
 | `--output <path>` / `-o <path>` | Write to a file instead of stdout; replaces an existing destination |
 
 File exports protect the input SQLite database and its WAL, shared-memory, and
 rollback-journal files, including symbolic-link and hard-link aliases. Choose a
 separate destination for shell redirection too: the shell opens `>` targets before
 rano starts.
+
+`rano export --strict --format jsonl --since 24h --output daily.jsonl`
+checks the receipts in the same SQLite snapshot as the exported rows. An
+unrecorded interval (no selected sessions), unidentified events, unfinished
+sessions, unavailable receipts or recorded failures cause the command to exit
+before writing output. A finalized, healthy session with zero matching rows
+can still produce an empty export. Stream filters such as `--provider` and
+`--domain` apply after the quality check because lost rows have no recoverable
+provider or domain. Use `--output` to preserve an existing file on rejection.
 
 SIGINT or SIGTERM interrupts an export with a nonzero exit and an
 `Export interrupted; output may be partial` diagnostic. This includes stdout

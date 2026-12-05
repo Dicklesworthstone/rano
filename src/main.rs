@@ -1271,6 +1271,7 @@ struct ExportArgs {
     domain_patterns: Vec<String>,
     fields: Option<Vec<String>>,
     no_header: bool,
+    strict: bool,
     output: Option<PathBuf>,
 }
 
@@ -1286,6 +1287,7 @@ impl Default for ExportArgs {
             domain_patterns: Vec::new(),
             fields: None,
             no_header: false,
+            strict: false,
             output: None,
         }
     }
@@ -4892,6 +4894,10 @@ fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
                 args.no_header = true;
                 i += 1;
             }
+            "--strict" => {
+                args.strict = true;
+                i += 1;
+            }
             "--output" | "-o" => {
                 i += 1;
                 let value = require_value(argv, i, "--output")?;
@@ -5782,6 +5788,7 @@ OPTIONS:\n\
   --domain <glob>   Filter by domain glob pattern (repeatable)\n\
   --fields <list>   Comma-separated field list override\n\
   --no-header       Omit header row (CSV only)\n\
+  --strict          Require clean final receipts for sessions in the run/time selection\n\
   --output <path>   Output file (default: stdout)\n\
   -o <path>         Shorthand for --output\n\
   -h, --help        Show this help\n\
@@ -11876,6 +11883,27 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         providers,
         domain_patterns,
     };
+
+    if args.strict {
+        // A lost event has no surviving provider or domain to filter on.
+        // Qualify every session in scope before opening a file or emitting a header.
+        let quality = query_report_quality(
+            conn,
+            &ReportFilter {
+                run_id: filter.run_id.clone(),
+                since: filter.since.clone(),
+                until: filter.until.clone(),
+            },
+        );
+        ensure_export_running(&RUNNING)?;
+        let quality = quality?;
+        if quality.state() != "no_recorded_failures" {
+            return Err(format!(
+                "--strict export requires finalized observation and SQLite receipts without recorded failures.\n{}",
+                quality.pretty()
+            ));
+        }
+    }
 
     let projection = export_projection(conn, &fields)?;
     let (sql, params) = build_export_query(&filter, &projection);

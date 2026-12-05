@@ -227,6 +227,35 @@ pretty = run('pretty-window', window, pretty=True).stdout
 for expected in ['Observation and Persistence Quality', 'State: degraded', 'unknown=3', 'write_lost=3', 'incomplete_polls=2', 'accounting is not clipped to the event window']:
     assert expected in pretty, f'pretty report omitted {expected!r}'
 
+def export(options, fmt='csv'):
+    return subprocess.run(
+        [binary, 'export', '--format', fmt, '--fields', 'event', '--sqlite', str(database), *options],
+        capture_output=True, text=True, timeout=20,
+    )
+
+for fmt in ['csv', 'jsonl']:
+    for run_id in ['healthy', 'empty']:
+        opts = ['--run-id', run_id]
+        ordinary = export(opts, fmt)
+        strict = export(['--strict', *opts], fmt)
+        assert ordinary.returncode == strict.returncode == 0
+        assert ordinary.stdout == strict.stdout
+    for run_id, state in [('lost', 'degraded'), ('legacy', 'unknown'),
+                          ('unfinished', 'unknown'), ('missing', 'unknown')]:
+        result = export(['--strict', '--run-id', run_id], fmt)
+        assert result.returncode != 0 and not result.stdout and f'State: {state}' in result.stderr
+    outside = export(['--strict', '--run-id', 'empty', '--since', '2026-01-11'], fmt)
+    assert outside.returncode != 0 and not outside.stdout and 'no_selected_sessions' in outside.stderr
+
+destination = root / 'existing-export.csv'
+destination.write_bytes(b'previous archive\n')
+result = export(['--strict', *window, '--provider', 'google', '--domain', 'absent.example.test',
+                 '--output', str(destination)])
+assert result.returncode != 0 and 'write_lost=3' in result.stderr
+assert destination.read_bytes() == b'previous archive\n'
+assert 'Events without run identity: 1' in result.stderr
+print('PASS strict export checks whole-session quality before stdout and file writes', flush=True)
+
 with sqlite3.connect(database) as conn:
     conn.execute("INSERT INTO sessions(run_id,start_ts,end_ts) VALUES ('clock-rollback','2026-01-10T12:00:00Z','2026-01-10T11:00:00Z')")
     conn.execute("INSERT INTO session_sqlite_outcomes VALUES ('clock-rollback',5,0,0,5,0,1)")
@@ -247,6 +276,8 @@ with sqlite3.connect(database) as conn:
     conn.execute("UPDATE session_sqlite_outcomes SET observed=3,write_lost=1 WHERE run_id='healthy'")
 rejected = run('contradictory-receipt', window, success=False)
 assert not rejected.stdout and 'Inconsistent stored SQLite persistence accounting' in rejected.stderr, 'contradictory zero-failure receipt was reported as healthy'
+rejected = export(['--strict', '--run-id', 'healthy'])
+assert rejected.returncode != 0 and not rejected.stdout and 'Inconsistent stored SQLite' in rejected.stderr
 print('PASS aggregate quality: zero-row loss, full-session/window distinction, reversed clock bounds, empty and unfinished runs, missing receipts, legacy IDs, anonymous rows, pretty/JSON output and invalid receipt rejection', flush=True)
 PY
 
