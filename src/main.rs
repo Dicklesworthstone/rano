@@ -15047,7 +15047,7 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             // sessions that started inside the requested window and lost all
             // events. These bounds are not an elapsed-duration measurement.
             selected.push_str(
-                " AND (end_ts IS NULL OR MAX(rano_utc(start_ts),rano_utc(end_ts))>=rano_utc(?))",
+                " AND (start_ts IS NULL OR end_ts IS NULL OR MAX(rano_utc(start_ts),rano_utc(end_ts))>=rano_utc(?))",
             );
             params.push(since.clone());
         }
@@ -15056,8 +15056,8 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             && has_end
         {
             selected.push_str(
-                " AND (CASE WHEN end_ts IS NULL THEN rano_utc(start_ts) \
-                 ELSE MIN(rano_utc(start_ts),rano_utc(end_ts)) END)<rano_utc(?)",
+                " AND (start_ts IS NULL OR (CASE WHEN end_ts IS NULL THEN rano_utc(start_ts) \
+                 ELSE MIN(rano_utc(start_ts),rano_utc(end_ts)) END)<rano_utc(?))",
             );
             params.push(until.clone());
         }
@@ -22587,6 +22587,35 @@ mod tests {
                 assert_eq!(quality.sqlite.observed, 0);
             }
         }
+    }
+
+    #[test]
+    fn time_filtered_quality_keeps_lost_and_unfinished_sessions_without_a_start() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(run_id TEXT PRIMARY KEY,start_ts TEXT,end_ts TEXT);
+             CREATE TABLE events(ts TEXT,run_id TEXT);
+             CREATE TABLE session_sqlite_outcomes(
+                run_id TEXT PRIMARY KEY,observed INTEGER,persisted INTEGER,
+                queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+             INSERT INTO sessions VALUES ('lost',NULL,'2026-01-01T12:00:00Z'),
+                ('unfinished',NULL,NULL),('later','2026-01-03',NULL);
+             INSERT INTO session_sqlite_outcomes VALUES ('lost',7,0,0,7,0,1);",
+        )
+        .unwrap();
+        let quality = query_report_quality(
+            &conn,
+            &ReportFilter {
+                run_id: None,
+                since: Some("2026-01-01".into()),
+                until: Some("2026-01-02".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(quality.state(), "degraded");
+        assert_eq!((quality.sessions, quality.unfinished_sessions), (2, 1));
+        assert_eq!(quality.sqlite.write_lost, 7);
     }
 
     #[test]
