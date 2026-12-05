@@ -13445,16 +13445,37 @@ fn schema_hint(sqlite_path: &str) -> String {
 
 fn find_latest_session(conn: &Connection) -> Result<Option<String>, String> {
     if table_exists(conn, "sessions")? {
+        let start = if column_exists(conn, "sessions", "start_ts")? {
+            "start_ts"
+        } else {
+            "NULL"
+        };
+        // Surface unknown starts first: one such session could be newer than
+        // every dated session. A sole session needs no timestamp to rank it.
+        let sql = format!(
+            "SELECT run_id,{start} IS NULL FROM sessions \
+             ORDER BY ({start} IS NULL) DESC,rano_utc({start}) DESC,run_id DESC LIMIT 1"
+        );
         let latest = conn
-            .query_row(
-                "SELECT run_id FROM sessions ORDER BY rano_utc(start_ts) DESC, run_id DESC LIMIT 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
+            .query_row(&sql, [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })
             .optional()
             .map_err(|error| format!("Failed to query latest session metadata: {}", error))?;
-        if latest.is_some() {
-            return Ok(latest);
+        if let Some((id, missing_start)) = latest {
+            if missing_start {
+                let has_others: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions LIMIT 1 OFFSET 1)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| format!("Failed to check session ordering: {error}"))?;
+                if has_others {
+                    return Err("Cannot identify the latest session: archived start times are missing. Select a session with report --run-id.".to_string());
+                }
+            }
+            return Ok(Some(id));
         }
     }
     if !table_exists(conn, "events")? {
@@ -13718,10 +13739,11 @@ fn format_report_json(
             "    \"run_id\": \"{}\",\n",
             escape_json(&session.run_id)
         ));
-        out.push_str(&format!(
-            "    \"start_ts\": \"{}\",\n",
-            escape_json(&session.start_ts)
-        ));
+        if let Some(start) = &session.start_ts {
+            out.push_str(&format!("    \"start_ts\": \"{}\",\n", escape_json(start)));
+        } else {
+            out.push_str("    \"start_ts\": null,\n");
+        }
         if let Some(end) = &session.end_ts {
             out.push_str(&format!("    \"end_ts\": \"{}\",\n", escape_json(end)));
         }
@@ -13963,11 +13985,16 @@ fn output_report_pretty(
             }
         );
         println!("  Run ID:   {}", display_text(&session.run_id));
-        println!("  Started:  {}", display_text(&session.start_ts));
+        println!(
+            "  Started:  {}",
+            display_text(session.start_ts.as_deref().unwrap_or("unavailable"))
+        );
         if let Some(end) = &session.end_ts {
             println!("  Ended:    {}", display_text(end));
             // Calculate and display duration
-            if let Some(duration) = format_session_duration(&session.start_ts, end) {
+            if let Some(start) = &session.start_ts
+                && let Some(duration) = format_session_duration(start, end)
+            {
                 println!("  Duration: {}", duration);
             }
         }
@@ -14404,7 +14431,7 @@ fn format_duration_human(secs: u64) -> String {
 // Report query helper structs
 struct SessionInfo {
     run_id: String,
-    start_ts: String,
+    start_ts: Option<String>,
     end_ts: Option<String>,
     host: Option<String>,
     user: Option<String>,
@@ -14878,9 +14905,21 @@ fn validate_observation_outcome(
 }
 
 fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>, String> {
-    let sql = "SELECT run_id, start_ts, end_ts, host, user, patterns, connects, closes
-               FROM sessions WHERE run_id = ?";
-    match conn.query_row(sql, [run_id], |row| {
+    // Imported archives may retain only the session ID and some metadata.
+    // Use SQL NULL for an absent field, preserving the finalization guard below.
+    let mut columns = [
+        "start_ts", "end_ts", "host", "user", "patterns", "connects", "closes",
+    ];
+    for column in &mut columns {
+        if !column_exists(conn, "sessions", column)? {
+            *column = "NULL";
+        }
+    }
+    let sql = format!(
+        "SELECT run_id, {} FROM sessions WHERE run_id = ?",
+        columns.join(",")
+    );
+    match conn.query_row(&sql, [run_id], |row| {
         let optional_count = |column| {
             row.get::<_, Option<i64>>(column)?
                 .map(|value| decode_sqlite_count(column, value))
@@ -14889,10 +14928,10 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
         Ok(SessionInfo {
             run_id: row.get(0)?,
             start_ts: row.get(1)?,
-            end_ts: row.get(2).ok(),
-            host: row.get(3).ok(),
-            user: row.get(4).ok(),
-            patterns: row.get(5).ok(),
+            end_ts: row.get(2)?,
+            host: row.get(3)?,
+            user: row.get(4)?,
+            patterns: row.get(5)?,
             connects: optional_count(6)?,
             closes: optional_count(7)?,
             sqlite: None,
@@ -15073,7 +15112,8 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             // Their normalized minimum/maximum conservatively bound the two
             // recorded endpoints; assuming a forward clock would hide even
             // sessions that started inside the requested window and lost all
-            // events. These bounds are not an elapsed-duration measurement.
+            // events. A missing start gives no bound in either direction:
+            // it could have been recorded before or after the known end.
             selected.push_str(
                 " AND (start_ts IS NULL OR end_ts IS NULL OR MAX(rano_utc(start_ts),rano_utc(end_ts))>=rano_utc(?))",
             );

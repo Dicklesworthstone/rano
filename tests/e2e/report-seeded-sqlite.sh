@@ -558,6 +558,31 @@ with sqlite3.connect(legacy) as conn:
         ('2026-04-02T12:00:00+02:00','later-text'),('2026-04-02T10:30:00Z','later-utc'),('2026-04-02T09:00:00Z','later-text')])
 latest=json.loads(run('legacy-interleaved',['report','--latest','--json'],db=legacy).stdout)
 assert latest['meta']['run_id']=='later-utc','legacy fallback uses arbitrary or lexical event time'
+skeletal = root / 'skeletal.sqlite'
+with sqlite3.connect(skeletal) as conn:
+    conn.executescript(schema.split('CREATE TABLE sessions')[0])
+    conn.executescript("""
+        CREATE TABLE sessions(run_id TEXT PRIMARY KEY,end_ts TEXT);
+        INSERT INTO sessions VALUES ('lost','2026-04-01');
+        CREATE TABLE session_sqlite_outcomes(run_id TEXT PRIMARY KEY,observed INTEGER,persisted INTEGER,
+            queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+        INSERT INTO session_sqlite_outcomes VALUES ('lost',4,0,0,4,0,1);
+    """)
+selected = json.loads(run('skeletal-latest',['report','--latest','--json'],db=skeletal).stdout)
+assert selected['session']['start_ts'] is None
+assert selected['session']['end_ts'] == '2026-04-01' and selected['session']['sqlite']['write_lost'] == 4
+assert selected['quality']['state'] == 'degraded' and selected['summary']['total_events'] == 0
+pretty = run('skeletal-pretty',['report','--run-id','lost','--no-color'],db=skeletal).stdout
+assert 'Started:  unavailable' in pretty and 'write_lost=4' in pretty and '  Duration:' not in pretty
+with sqlite3.connect(skeletal) as conn:
+    conn.execute("ALTER TABLE sessions ADD COLUMN start_ts TEXT")
+    conn.execute("INSERT INTO sessions VALUES ('dated','2026-04-03','2026-04-02')")
+for cmd in [['report','--latest','--json'], ['status']]:
+    rejected = run(f'skeletal-unordered-{cmd[0]}', cmd, success=False, db=skeletal)
+    assert 'Cannot identify the latest session' in rejected.stderr and not rejected.stdout
+bounds_after_end = ['--since','2026-04-05','--until','2026-04-06']
+selected = json.loads(run('skeletal-null-start',['report','--run-id','lost','--json',*bounds_after_end],db=skeletal).stdout)
+assert selected['session']['start_ts'] is None and selected['quality']['sqlite']['write_lost'] == 4
 broken=root/'bad-schema.sqlite'
 with sqlite3.connect(broken) as conn:conn.execute('CREATE TABLE events(id INTEGER,event TEXT)')
 run('schema-error-status',['status'],False,broken)

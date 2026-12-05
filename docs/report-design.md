@@ -94,6 +94,11 @@ Session metadata uses normalized UTC endpoints. If a finalized session's clock
 moved backward, the earlier and later recorded endpoints conservatively bound
 overlap; this is selection metadata rather than an elapsed-time measurement.
 Unfinished sessions have an unknown end and remain explicitly unavailable.
+An imported session with no known start can overlap any window. Its recorded end
+alone cannot order both endpoints across a wall-clock correction. Selected reports
+render missing start times as JSON `null` and skip the duration. When several
+sessions exist and any start is missing, choose an explicit run ID because the
+latest session cannot be established.
 
 `sessions`, `degraded_sessions`, `unknown_sessions`, `unfinished_sessions`,
 `legacy_sessions` and `unidentified_events` describe selection and availability.
