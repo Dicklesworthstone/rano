@@ -9161,11 +9161,14 @@ fn map_inodes(targets: &HashSet<u32>, snapshot: &ProcessSnapshot) -> InodeScan {
 #[cfg(not(target_os = "macos"))]
 fn process_task_ids(process_dir: &Path, pid: u32) -> Result<Vec<u32>, String> {
     let status_path = process_dir.join("status");
-    let status = fs::read_to_string(&status_path)
+    // Task names in the Name field can contain arbitrary non-NUL bytes.
+    // Decode only the numeric identity field used to determine fd scope.
+    let status = fs::read(&status_path)
         .map_err(|error| format!("cannot inspect {}: {}", status_path.display(), error))?;
     let tgid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Tgid:"))
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"Tgid:"))
+        .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|tgid| *tgid > 0)
         .ok_or_else(|| format!("invalid thread group identity in {}", status_path.display()))?;
@@ -18685,7 +18688,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn task_socket_scan_unions_private_tables_without_duplicate_owners() {
         let process = tempfile::tempdir().unwrap().keep();
-        fs::write(process.join("status"), "Name:\tworker\nTgid:\t42\n").unwrap();
+        fs::write(process.join("status"), b"Name:\tworker\xff\nTgid:\t42\n").unwrap();
         task_socket_fixture(&process, 42, "net:[same]", Some(&[100, 101]));
         task_socket_fixture(&process, 43, "net:[same]", Some(&[100, 101, 102]));
         task_socket_fixture(&process, 44, "net:[same]", Some(&[101, 103]));

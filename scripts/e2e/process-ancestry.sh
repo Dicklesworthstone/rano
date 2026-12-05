@@ -228,7 +228,7 @@ else:
   p.stdin.write('x');p.stdin.flush();p.wait(timeout=5)
 '''
 
-def encoded(value): return base64.b64encode(value.encode()).decode()
+def encoded(value): return base64.b64encode(value if isinstance(value, bytes) else value.encode()).decode()
 def launch(mode, comm, marker='claude', credential=False):
     if mode in ['excluded', 'nested']:
         arguments = [encoded(middle_code), encoded('codex' if mode=='nested' else 'skip-subtree'), encoded(leaf_code), encoded(comm)]
@@ -241,8 +241,8 @@ def launch(mode, comm, marker='claude', credential=False):
     return holder, json.loads(holder.stdout.readline())
 
 def proc_identity(pid):
-    raw = Path(f'/proc/{pid}/stat').read_text()
-    fields = raw.rsplit(') ', 1)[1].split()
+    raw = Path(f'/proc/{pid}/stat').read_bytes()
+    fields = raw.rsplit(b') ', 1)[1].decode('ascii').split()
     return {'pid': pid, 'start_time': fields[19]}, int(fields[1])
 
 def inspect(holder, ready, label, flags, expected, owner_ids, selected_root=None):
@@ -280,11 +280,14 @@ def inspect(holder, ready, label, flags, expected, owner_ids, selected_root=None
         assert row['ancestry_path'] and json.loads(row['ownership_json'])['root_pid'] == (holder.pid if selected_root is None else selected_root), f'{label}: export lost provenance'
     return events
 
-for mode, comm in [('leaf', 'odd name)'), ('excluded', 'socket-child'), ('shared', 'unused')]:
+for mode, comm in [('leaf', 'odd name)'), ('raw-name', b'worker\xff)'), ('excluded', 'socket-child'), ('shared', 'unused')]:
     holder, ready = launch(mode, comm)
     try:
         owners = [holder.pid, ready['child']] if mode == 'shared' else [ready['leaf']]
-        inspect(holder, ready, f'{mode}-positive', [], 2, owners)
+        events = inspect(holder, ready, f'{mode}-positive', [], 2, owners)
+        if mode == 'raw-name':
+            assert Path(f'/proc/{ready["leaf"]}/comm').read_bytes() == comm + b'\n'
+            assert all(event['comm'] == comm.decode('utf-8', 'replace') for event in events)
         if mode == 'leaf':
             inspect(holder, ready, 'no-descendants', ['--no-descendants'], 0, [])
         if mode == 'excluded':
