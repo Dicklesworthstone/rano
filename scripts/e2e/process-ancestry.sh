@@ -567,7 +567,7 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
                          RANO_TEST_RECOVERY_PROBE=str(recovery))
         with open(case/'stdout.jsonl','w') as output,open(case/'stderr','w') as errors:
             monitor=subprocess.Popen([executable,'--no-config','--pattern',marker,'--no-descendants',
-                '--no-dns',*(['--include-udp','--alert-max-connections','3'] if kind=='tcp-table' else ['--no-udp']),
+                '--no-dns',*(['--include-udp','--alert-max-connections','3','--retry-threshold','1'] if kind=='tcp-table' else ['--no-udp']),
                 '--no-banner','--json','--interval-ms','25',
                 '--db-flush-ms','10','--db-batch-size','1','--sqlite',str(database),
                 '--log-file',str(file_log),'--log-format','json'],
@@ -652,6 +652,11 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             summary=next(row['summary'] for row in objects if 'summary' in row)
             assert summary['connects']==summary['closes']==3 and summary['observation_errors']>0
             assert summary['peak_active']==2 and summary['alerts']==0 and summary['sqlite']['persisted']==6
+            with sqlite3.connect(database) as connection:
+                closes=list(connection.execute("SELECT proto,duration_ms,retry_count FROM events WHERE event='close' ORDER BY id"))
+            assert closes[0][0]=='udp' and isinstance(closes[0][1],int) and closes[0][2]==1, closes
+            assert closes[1:]==[('tcp',None,None)]*2, closes
+            assert [row['proto'] for row in objects if row.get('type')=='retry_warning']==['udp'], objects
             assert any('cannot observe /proc/net/tcp:' in line for line in (case/'stderr').read_text().splitlines())
             print('  PASS TCP table recovery: independent UDP open/close, deferred TCP closes, validated peak, durable loss receipt',flush=True)
             return
@@ -847,10 +852,11 @@ def table_scope_case(executable,kind,repaired=True):
             episodes.setdefault(owner['observation_id'],[]).append(row['event'])
         assert len(episodes)==expected_connects and all(kinds==(['connect','close'] if repaired else ['connect']) for kinds in episodes.values())
         with sqlite3.connect(database) as connection:
-            stored=connection.execute('SELECT event,pid,ownership_json,retry_count FROM events ORDER BY id').fetchall()
+            stored=connection.execute('SELECT event,pid,ownership_json,retry_count,duration_ms FROM events ORDER BY id').fetchall()
             assert len(stored)==expected_connects+expected_closes
             assert all(row[0]==event['event'] and row[1]==holder.pid and json.loads(row[2])==json.loads(event['ownership_json']) for row,event in zip(stored,observed))
             assert all(row[3] is None for row in stored if json.loads(row[2])['observation_id'] in initial.values()), 'retired scope acquired a durable retry count'
+            assert all(row[4] is None for row in stored if row[0]=='close' and json.loads(row[2])['observation_id'] in initial.values()), 'missing table supplied a measured close duration'
             if repaired and kind=='excluded':assert [row[3] for row in stored if row[0]=='close' and json.loads(row[2])['observation_id'] not in initial.values()]==[1,1]
             assert connection.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(len(stored),len(stored),0,0,0,0)
             assert connection.execute('SELECT polls,incomplete_polls,observation_errors,failed FROM session_observation_outcomes').fetchone()==(summary['polls'],summary['incomplete_polls'],summary['observation_errors'],1)

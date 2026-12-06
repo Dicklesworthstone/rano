@@ -1439,6 +1439,8 @@ struct ConnInfo {
     opened_at: SystemTime,
     opened_monotonic: Instant,
     last_seen: SystemTime,
+    // Retaining an episode through a failed scan is not a positive sample.
+    last_observed_poll: u64,
     // The opening row can carry one receipt. Later alerts need their own row.
     alert_recorded: bool,
 }
@@ -3668,6 +3670,7 @@ fn main() {
                     opened_at: now,
                     opened_monotonic: observed_monotonic,
                     last_seen: now,
+                    last_observed_poll: stats.polls,
                     alert_recorded: false,
                 };
 
@@ -3770,6 +3773,7 @@ fn main() {
                 }
             } else if let Some(info) = active.get_mut(&key) {
                 info.last_seen = now;
+                info.last_observed_poll = stats.polls;
                 info.socket_owners.clone_from(owners);
                 info.socket_state.clone_from(&entry.state);
                 let association_changed =
@@ -3869,18 +3873,24 @@ fn main() {
                 }
                 let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
                 retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
-                let duration_ms = info.observed_duration_ms(observed_monotonic);
+                // After a gap, the socket could have closed at any point
+                // since its last positive sample. Reconcile it once without
+                // counting recovery as a timed close or a burst of retries.
+                let close_in_sampled_interval = stats.polls - info.last_observed_poll == 1
+                    && !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()));
+                let duration_ms = if close_in_sampled_interval {
+                    info.observed_duration_ms(observed_monotonic)
+                } else {
+                    None
+                };
 
                 let ts = now_rfc3339();
                 // A closed attribution episode is not a retry when the same
                 // sampled socket is still present under another owner/provider,
                 // or when a live process simply left the monitored scope.
                 let retry_warning = (key.socket_kind == SocketKind::Connection
+                    && close_in_sampled_interval
                     && !socket_continues
-                    // A provider/root change can end an attribution episode
-                    // while its socket table is unavailable. Do not convert
-                    // that episode boundary into evidence of a network retry.
-                    && !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
                     && observable_closures.contains(&key.process))
                 .then(|| {
                     retry_tracker.track_connection_at(
@@ -25545,6 +25555,7 @@ mod tests {
             opened_at: UNIX_EPOCH,
             opened_monotonic: Instant::now(),
             last_seen: UNIX_EPOCH,
+            last_observed_poll: 1,
             alert_recorded: false,
         };
         (opening, info)
@@ -25906,6 +25917,7 @@ mod tests {
             opened_at: std::time::SystemTime::now(),
             opened_monotonic: Instant::now(),
             last_seen: std::time::SystemTime::now(),
+            last_observed_poll: 1,
             alert_recorded: false,
         };
         let style = OutputStyle {

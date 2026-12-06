@@ -538,6 +538,8 @@ All report sections use one database read snapshot. JSON schema `meta.version = 
 
 Observed socket durations use a monotonic clock. Adjusting the system date or
 time does not inflate duration alerts or erase a close's elapsed-time sample.
+If a socket disappears during a visibility gap, its close has no measured duration
+and does not contribute to duration alerts or retry counts.
 Live-statistics rotation and SQLite batch-flush deadlines also use elapsed time.
 Event timestamps and capture correlation retain wall-clock time; timestamps
 across a clock adjustment can therefore be nonmonotonic even when the measured
