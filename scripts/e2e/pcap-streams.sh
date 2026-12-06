@@ -123,7 +123,7 @@ def observe(label, fixture, expected_name, expected_source, mappings, executable
     assert health['mappings'] == health['delivered'] == health['drained'] == mappings, health
     assert health['mapping_lost'] == 0, health
     if rejected is not None:
-        assert health['rejected_frames'] == rejected, f'{label}: {health}'
+        assert health['rejected_frames'] == rejected, f'{label}: unfinished stream accounting: {health}'
     for rows in [stdout, logged]:
         outgoing = [row for row in rows if row.get('event') == 'connect'
                     and row['local'] == local_endpoint and row['remote'] == remote_endpoint]
@@ -211,14 +211,6 @@ try:
     observe('split-dns', dns_fixture, 'dns-split.fixture.test', 'dns', 2)
     unfinished_dns = capture('unfinished-dns-at-eof', split_dns[:3])
     observe('unfinished-dns-at-eof', unfinished_dns, 'unknown', None, 0, rejected=1)
-
-    finalization_baseline = os.environ.get('RANO_PCAP_FINALIZATION_BASELINE')
-    if finalization_baseline:
-        reference = str(Path(finalization_baseline).resolve())
-        observe('baseline-unfinished-tls-at-eof', unfinished_tls, 'unknown', None, 0, reference, rejected=0)
-        observe('baseline-unfinished-dns-at-eof', unfinished_dns, 'unknown', None, 0, reference, rejected=0)
-        observe('baseline-completed-tls-control', tls_fixture, 'split.fixture.test', 'sni', 1, reference, rejected=0)
-        print('PASS same-capture baseline misses unfinished stream accounting; completed control remains valid', flush=True)
     expired = segmented(dns_flow, dns_reply('expired.fixture.test', ready['remote'][0], ttl=1), [1])
     observe('dns-first-byte-ttl', capture('dns-first-byte-ttl', expired, [10, 10, 0]), 'unknown', None, 1)
     observe('offline-idle-expiry', capture('offline-idle-expiry', expired, [40, 40, 0]), 'unknown', None, 0)
@@ -228,6 +220,13 @@ try:
         observe('baseline-split-tls', tls_fixture, 'unknown', None, 0, str(Path(baseline).resolve()))
         observe('baseline-split-dns', dns_fixture, 'unknown', None, 0, str(Path(baseline).resolve()))
         print('PASS same-capture compiled baseline misses split DNS/TLS evidence; candidate resolves real held socket', flush=True)
+    finalization_baseline = os.environ.get('RANO_PCAP_FINALIZATION_BASELINE')
+    if finalization_baseline:
+        reference = str(Path(finalization_baseline).resolve())
+        observe('baseline-unfinished-tls', unfinished_tls, 'unknown', None, 0, reference, rejected=0)
+        observe('baseline-unfinished-dns', unfinished_dns, 'unknown', None, 0, reference, rejected=0)
+        observe('baseline-completed-control', tls_fixture, 'split.fixture.test', 'sni', 1, reference, rejected=0)
+        print('PASS baseline silently discards unfinished streams; candidate accounts for them exactly once', flush=True)
 finally:
     holder.stdin.close()
     try:

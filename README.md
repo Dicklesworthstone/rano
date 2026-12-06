@@ -146,7 +146,7 @@ The monitor checks its backend before starting capture or creating SQLite/file o
 
 Target-specific visibility failures during monitoring remain explicit observation errors and may coexist with valid observations of other targets. On macOS, an unprivileged observer cannot list the descriptors of other users' processes (root daemons, for example). Each such target is reported as an observation error, like an unreadable `/proc/<pid>/fd` on Linux.
 
-During a Linux monitoring session, a failed TCP or UDP table read marks the poll incomplete. Rano retains earlier sockets for that protocol and address family, continues processing healthy tables, and retries on the next poll. Complete polls resume peak and concurrency checks. The final observation receipt and exit status retain the earlier failure, even after recovery.
+During a Linux monitoring session, a failed TCP or UDP table read marks the poll incomplete. Rano retains earlier sockets for that protocol and address family only while the observed process generation, selected root and provider attribution still match. A confirmed exit, exclusion or attribution change retires the old observation without counting a network retry from the missing table. Healthy tables continue processing; restored selection cannot create socket observations until their table is readable again. Complete polls resume peak and concurrency checks. The final observation receipt and exit status retain the earlier failure, even after recovery.
 
 Selecting a Linux process includes sockets in all its worker threads, including
 threads with independent descriptor tables. A socket shared by several threads

@@ -7592,7 +7592,13 @@ mod tests {
                 }
                 "error" => {
                     assert_eq!(health.state, "failed");
-                    assert!(health.error.as_deref().unwrap().contains("pcap read failed"));
+                    assert!(
+                        health
+                            .error
+                            .as_deref()
+                            .unwrap()
+                            .contains("pcap read failed")
+                    );
                 }
                 "stop" => {
                     assert!(

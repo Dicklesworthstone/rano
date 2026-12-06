@@ -32,6 +32,9 @@ if [ ! -x "${RANO}" ]; then
     e2e_fail "rano binary not found at ${RANO}. Run 'cargo build' first."
 fi
 
+# RANO_TABLE_SCOPE_ONLY=1 selects the live table-failure/scope regression below.
+# Normal runs retain every existing process-ancestry case.
+if [[ "${RANO_TABLE_SCOPE_ONLY:-0}" != "1" ]]; then
 # Test 1: Verify SQLite schema has ancestry_path column
 e2e_section "Test 1: SQLite schema includes ancestry_path column"
 
@@ -454,10 +457,11 @@ assert result.returncode!=0 and any(row.get('type')=='observation_error' for row
 assert next(row['summary'] for row in map(json.loads,result.stdout.splitlines()) if 'summary' in row)['observation_errors']>0, 'failure absent from summary'
 print('  PASS absent target: visible structured error, unhealthy summary and nonzero exit',flush=True)
 PY
+fi
 
 e2e_section "Live socket preservation during process snapshot failures"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "process snapshot recovery regression failed; inspect retained evidence"
-import json,os,pathlib,select,signal,sqlite3,subprocess,sys,tempfile,time
+import hashlib,json,os,pathlib,select,signal,sqlite3,subprocess,sys,tempfile,time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 root=pathlib.Path(tempfile.mkdtemp(prefix='snapshot-failures-',dir=sys.argv[2]))
 source=root/'proc_fault.c'
@@ -695,6 +699,190 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             try:monitor.wait(timeout=10)
             except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
         if holder.poll() is None:holder.terminate();holder.wait(timeout=5)
+
+# Missing table evidence must not override a definite process exit or exclusion.
+# Reuse the exact libc shim above, but change scope while real sockets are held.
+scope_holder_code=r'''
+import ctypes,json,os,socket,sys
+libc=ctypes.CDLL(None,use_errno=True)
+assert libc.prctl(15,b'rano-scope',0,0,0)==0
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+client=socket.create_connection(listener.getsockname());peer,_=listener.accept();listener.close()
+sockets=[client,peer]
+def proof():
+    if sockets:
+        client.settimeout(2);peer.settimeout(2)
+        client.sendall(b'live');assert peer.recv(4)==b'live'
+        peer.sendall(b'held');assert client.recv(4)==b'held'
+    stat=open('/proc/self/stat').read();end=stat.rindex(')')
+    return {'pid':os.getpid(),'comm':stat[stat.index('(')+1:end],
+        'start_time':stat[end+1:].split()[19],
+        'inodes':[os.readlink('/proc/self/fd/%d'%sock.fileno())[8:-1] for sock in sockets],
+        'endpoints':[[*sock.getsockname(),*sock.getpeername()] for sock in sockets]}
+print(json.dumps(proof()),flush=True)
+try:
+    for line in sys.stdin:
+        command=line.strip()
+        if command.startswith('comm '):
+            assert libc.prctl(15,command[5:].encode(),0,0,0)==0
+        elif command=='close':
+            for sock in sockets:sock.close()
+            sockets=[]
+        elif command=='quit':break
+        elif command!='proof':raise AssertionError(command)
+        print(json.dumps(proof()),flush=True)
+finally:
+    for sock in sockets:sock.close()
+'''
+
+def table_scope_case(executable,kind,repaired=True):
+    executable=str(pathlib.Path(executable).resolve(strict=True))
+    label=('candidate-' if repaired else 'baseline-')+'table-scope-'+kind
+    case=root/label;case.mkdir();database=case/'events.sqlite'
+    marker='rano-table-scope-'+kind+'-'+str(os.getpid())
+    excluded='rano-x'+format(os.getpid(),'x')
+    digest=hashlib.sha256()
+    with open(executable,'rb') as executable_file:
+        for chunk in iter(lambda:executable_file.read(1024*1024),b''):digest.update(chunk)
+    result={'binary_sha256':digest.hexdigest(),'case':kind,'repaired':repaired}
+    holder=subprocess.Popen([sys.executable,'-u','-c',scope_holder_code,marker,'claude'],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+    monitor=None;active=case/'fault-active';probe=case/'fault-probe';recovery=case/'recovery-probe'
+    def receive():
+        assert select.select([holder.stdout],[],[],10)[0], f'{label}: holder did not respond'
+        line=holder.stdout.readline();assert line, f'{label}: holder exited unexpectedly'
+        return json.loads(line)
+    def command(value):
+        holder.stdin.write(value+'\n');holder.stdin.flush();return receive()
+    def records(path):
+        if not path.exists():return []
+        return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b'\n')]
+    def events(kind):return [row for row in records(case/'stdout.jsonl') if row.get('event')==kind]
+    def retries():return [row for row in records(case/'stdout.jsonl') if row.get('type')=='retry_warning']
+    def probes(path):return path.stat().st_size if path.exists() else 0
+    def poll():
+        with sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=1) as connection:
+            return connection.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()
+    def wait_until(predicate,description):
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            assert monitor.poll() is None, f'{label}: observer exited before {description}'
+            try:
+                if predicate():return
+            except sqlite3.OperationalError:pass
+            time.sleep(.01)
+        raise AssertionError(f'{label}: {description}; stderr='+(case/'stderr').read_text())
+    try:
+        ready=receive();result['ready']=ready
+        assert ready['pid']==holder.pid and len(set(ready['inodes']))==2 and excluded not in scope_holder_code
+        environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_BLOCK_PATH='/proc/net/tcp',
+            RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe),
+            RANO_TEST_RECOVERY_PROBE=str(recovery))
+        argv=[executable,'--no-config','--pattern',marker,'--exclude-pattern',excluded,
+            '--no-descendants','--no-dns','--no-udp','--no-banner','--json','--interval-ms','25',
+            '--stats-interval-ms','0','--retry-threshold','1','--db-batch-size','1','--db-flush-ms','10',
+            '--sqlite',str(database),'--log-file',str(case/'file.jsonl'),'--log-format','json']
+        result['command']=argv
+        with (case/'stdout.jsonl').open('w') as output,(case/'stderr').open('w') as errors:
+            monitor=subprocess.Popen(argv,stdout=output,stderr=errors,env=environment)
+        wait_until(lambda: len(events('connect'))==2 and poll()==(2,1) and probes(recovery)>=2,
+            'initial real endpoints and successful table preflight')
+        assert not probe.exists() and not active.exists()
+        initial={json.loads(row['ownership_json'])['inode']:json.loads(row['ownership_json'])['observation_id']
+            for row in events('connect')}
+        assert set(initial)==set(ready['inodes'])
+        active.write_text('deny TCP only after a healthy completed poll')
+        wait_until(lambda: probes(probe)>=3 and poll()==(2,0),'table fault with held episodes preserved')
+        assert not events('close') and command('proof')['inodes']==ready['inodes']
+        before=probes(probe)
+        if kind=='exit':
+            holder.terminate();holder.wait(timeout=5)
+            assert not pathlib.Path(f'/proc/{holder.pid}').exists(), 'target exit was not independently confirmed'
+        else:
+            changed=command('comm '+excluded);result['excluded']=changed
+            assert changed['comm']==excluded and changed['inodes']==ready['inodes']
+            assert changed['start_time']==ready['start_time'] and changed['endpoints']==ready['endpoints']
+        expected_closes=2 if repaired else 0
+        wait_until(lambda: probes(probe)>=before+5 and len(events('close'))==expected_closes
+            and poll()==(2-expected_closes,0),'definite scope change while TCP remains unreadable')
+        assert not retries(), 'scope retirement under failed table coverage fabricated network retries'
+        assert len(events('connect'))==2 and active.exists()
+        if kind=='excluded':assert command('proof')['inodes']==ready['inodes']
+        result['faulted_scope_poll']=poll();result['faulted_scope_closes']=len(events('close'))
+        if repaired:
+            if kind=='excluded':
+                restored=command('comm '+ready['comm']);result['restored']=restored
+                assert restored['inodes']==ready['inodes']
+                before=probes(probe)
+                wait_until(lambda: probes(probe)>=before+3 and poll()==(0,0),'restored process scope without invented table evidence')
+                assert len(events('connect'))==2, 'scope restoration reopened sockets without readable table evidence'
+            before=probes(recovery);active.rename(case/'fault-disabled')
+            connects=4 if kind=='excluded' else 2
+            wait_until(lambda: probes(recovery)>=before+2 and poll()==(connects-2,1)
+                and len(events('connect'))==connects and len(events('close'))==2,'healthy table recovery without stale episodes')
+            if kind=='excluded':
+                reopened={json.loads(row['ownership_json'])['inode']:json.loads(row['ownership_json'])['observation_id']
+                    for row in events('connect')[2:]}
+                assert set(reopened)==set(initial) and all(reopened[inode]!=initial[inode] for inode in initial)
+                assert command('close')['inodes']==[]
+                wait_until(lambda: len(events('close'))==4 and poll()==(0,1),'genuine closes of the new attribution episodes')
+                assert len(retries())==2, 'healthy final socket closes did not provide the retry positive control'
+        monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+        live=records(case/'stdout.jsonl');summaries=[row['summary'] for row in live if 'summary' in row]
+        assert len(summaries)==1;summary=summaries[0]
+        expected_connects=4 if repaired and kind=='excluded' else 2
+        expected_closes=expected_connects if repaired else 0
+        assert (summary['connects'],summary['closes'],summary['active'],summary['peak_active'])==(expected_connects,expected_closes,expected_connects-expected_closes,2)
+        assert monitor.returncode==1 and summary['observation_failed'] and summary['incomplete_polls']>=7
+        assert summary['polls']>summary['incomplete_polls'] and summary['observation_errors']>=summary['incomplete_polls']
+        assert not summary['log_failed'] and not summary['stdout_failed'] and not summary['sqlite']['failed']
+        observed=[row for row in live if 'event' in row]
+        assert [row for row in records(case/'file.jsonl') if 'event' in row]==observed
+        assert summary['sqlite']['observed']==summary['sqlite']['persisted']==len(observed)
+        episodes={}
+        for row in observed:
+            owner=json.loads(row['ownership_json'])
+            assert row['pid']==owner['pid']==owner['root_pid']==holder.pid and owner['start_time']==ready['start_time']
+            assert owner['inode'] in initial
+            episodes.setdefault(owner['observation_id'],[]).append(row['event'])
+        assert len(episodes)==expected_connects and all(kinds==(['connect','close'] if repaired else ['connect']) for kinds in episodes.values())
+        with sqlite3.connect(database) as connection:
+            stored=connection.execute('SELECT event,pid,ownership_json,retry_count FROM events ORDER BY id').fetchall()
+            assert len(stored)==expected_connects+expected_closes
+            assert all(row[0]==event['event'] and row[1]==holder.pid and json.loads(row[2])==json.loads(event['ownership_json']) for row,event in zip(stored,observed))
+            assert all(row[3] is None for row in stored if json.loads(row[2])['observation_id'] in initial.values()), 'retired scope acquired a durable retry count'
+            if repaired and kind=='excluded':assert [row[3] for row in stored if row[0]=='close' and json.loads(row[2])['observation_id'] not in initial.values()]==[1,1]
+            assert connection.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(len(stored),len(stored),0,0,0,0)
+            assert connection.execute('SELECT polls,incomplete_polls,observation_errors,failed FROM session_observation_outcomes').fetchone()==(summary['polls'],summary['incomplete_polls'],summary['observation_errors'],1)
+            assert connection.execute('SELECT end_ts FROM sessions').fetchone()[0] is not None
+        result.update(summary=summary,exit_code=monitor.returncode,passed=True)
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        detail='retired definite scope, suppressed unsupported retries, and recovered cleanly' if repaired else 'retained stale attribution despite definite scope removal'
+        print(f'  PASS {label}: {detail}',flush=True)
+    except BaseException as error:
+        result['failure']=str(error);(case/'result.json').write_text(json.dumps(result,indent=2));raise
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        if holder.poll() is None:
+            try:holder.stdin.write('quit\n');holder.stdin.flush()
+            except BrokenPipeError:pass
+            try:holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        (case/'holder.stderr').write_text(holder.stderr.read())
+        try:holder.stdin.close()
+        except BrokenPipeError:pass
+        holder.stdout.close();holder.stderr.close()
+
+scope_baseline=os.environ.get('RANO_TABLE_SCOPE_BASELINE')
+for kind in ('exit','excluded'):
+    if scope_baseline:table_scope_case(scope_baseline,kind,repaired=False)
+    table_scope_case(binary,kind)
+if os.environ.get('RANO_TABLE_SCOPE_ONLY')=='1':raise SystemExit(0)
+
+
 for kind in ('stat','cmdline','enumeration','shared-stat','tcp-table'):exercise(binary,kind)
 baseline=os.environ.get('RANO_SNAPSHOT_BASELINE')
 if baseline:
@@ -798,6 +986,10 @@ finally:
         except ProcessLookupError:pass
 print('  Exclusion-chain evidence retained at '+str(exclusion_root),flush=True)
 PY
+if [[ "${RANO_TABLE_SCOPE_ONLY:-0}" == "1" ]]; then
+    e2e_info "Selected table-failure scope tests passed"
+    return 0
+fi
 
 e2e_section "Literal process names in terminal output and durable pretty logs"
 if [[ "$(uname -s)" == "Linux" ]]; then

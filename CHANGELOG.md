@@ -16,6 +16,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Retire obsolete process/root/provider attribution during a failed socket-table
+  read. Confirmed exits, exclusions and PID-generation changes no longer leave
+  stale active sockets indefinitely; missing table evidence cannot manufacture
+  retry warnings or reopen observations before table recovery.
+
 - Count unfinished DNS/TLS stream evidence when capture ends, is cancelled or
   fails. Final capture health now includes retained partial streams exactly once;
   completed, SYN-only and previously rejected streams are not double-counted.

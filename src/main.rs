@@ -3476,16 +3476,20 @@ fn main() {
         }
         let mut seen_keys = preserve_unobservable_keys(active.keys(), &unobservable, &snapshot);
         // A failed socket table supplies no evidence of closure for its
-        // family and protocol. Reconcile independent tables in this poll.
-        for (proto, ipv6, error) in table_errors {
-            observation_errors.push(error);
-            seen_keys.extend(
-                active
-                    .keys()
-                    .filter(|key| key.proto == proto && key.local_ip.is_ipv6() == ipv6)
-                    .cloned(),
-            );
-        }
+        // family and protocol. It cannot resurrect an exited, excluded or
+        // replaced attribution whose process evidence is independently known.
+        let incomplete_tables: HashSet<_> = table_errors
+            .iter()
+            .map(|(proto, ipv6, _)| (*proto, *ipv6))
+            .collect();
+        observation_errors.extend(table_errors.into_iter().map(|(_, _, error)| error));
+        seen_keys.extend(preserve_incomplete_table_keys(
+            active.keys(),
+            &incomplete_tables,
+            &snapshot,
+            &monitored_roots,
+            &pid_meta,
+        ));
         // A visible co-owner must not open a second episode for a socket whose
         // previous primary owner is temporarily unobservable.
         let preserved_sockets: HashSet<_> = seen_keys
@@ -3873,6 +3877,10 @@ fn main() {
                 // or when a live process simply left the monitored scope.
                 let retry_warning = (key.socket_kind == SocketKind::Connection
                     && !socket_continues
+                    // A provider/root change can end an attribution episode
+                    // while its socket table is unavailable. Do not convert
+                    // that episode boundary into evidence of a network retry.
+                    && !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
                     && observable_closures.contains(&key.process))
                 .then(|| {
                     retry_tracker.track_connection_at(
@@ -8891,6 +8899,37 @@ fn preserve_unobservable_keys<'a>(
                         .observed_identity(identity.pid)
                         .is_none_or(|observed| observed == identity)
                 })
+    })
+    .cloned()
+    .collect()
+}
+
+/// Retain unavailable-table episodes only under the same positively observed
+/// process and selected attribution. Confirmed exits, exclusions, root changes
+/// and provider changes retire the old episode even without an endpoint table.
+/// Uncertain process metadata has its own preservation path; it must not turn a
+/// known replacement into the prior process or create a new socket observation.
+fn preserve_incomplete_table_keys<'a>(
+    keys: impl Iterator<Item = &'a ConnKey>,
+    incomplete_tables: &HashSet<(Proto, bool)>,
+    snapshot: &ProcessSnapshot,
+    monitored: &HashMap<u32, ProcessIdentity>,
+    metadata: &HashMap<u32, PidMeta>,
+) -> HashSet<ConnKey> {
+    if incomplete_tables.is_empty() {
+        return HashSet::new();
+    }
+    keys.filter(|key| {
+        incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
+            && snapshot
+                .stat
+                .get(&key.process.pid)
+                .map(|stat| stat.identity)
+                == Some(key.process)
+            && monitored.get(&key.process.pid) == Some(&key.root)
+            && metadata.get(&key.process.pid).is_some_and(|meta| {
+                meta.provider == key.provider && meta.provider_origin == key.provider_origin
+            })
     })
     .cloned()
     .collect()
@@ -19430,6 +19469,213 @@ mod tests {
             preserve_unobservable_keys(keys.iter(), &inaccessible, &ProcessSnapshot::default())
                 .contains(&key)
         );
+    }
+
+    #[test]
+    fn failed_socket_tables_preserve_only_the_current_matching_protocol_and_family() {
+        let mut snapshot = topology_fixture(&[
+            (10, 0, 100, "claude"),
+            (20, 10, 200, "worker"),
+            (30, 20, 300, "leaf"),
+        ]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        let selected = monitored_roots(&[10, 20], false, &snapshot, &HashSet::new());
+        let metadata = resolve_provider_meta(&selected, &snapshot);
+        assert_eq!(metadata[&30].provider, Provider::Anthropic);
+        assert_eq!(
+            metadata[&30].provider_origin,
+            Some(snapshot.stat[&10].identity)
+        );
+
+        let mut base =
+            create_test_event("2026-12-05T20:00:00Z", "connect", Provider::Anthropic).key;
+        base.process = snapshot.stat[&30].identity;
+        base.root = snapshot.stat[&20].identity;
+        base.provider_origin = Some(snapshot.stat[&10].identity);
+        let tables = [
+            (Proto::Tcp, false),
+            (Proto::Tcp, true),
+            (Proto::Udp, false),
+            (Proto::Udp, true),
+        ];
+        let keys: Vec<_> = tables
+            .iter()
+            .map(|(proto, ipv6)| {
+                let mut key = base.clone();
+                key.proto = *proto;
+                if *ipv6 {
+                    key.local_ip = "::1".parse().unwrap();
+                    key.remote_ip = "::1".parse().unwrap();
+                }
+                key
+            })
+            .collect();
+        for (table, key) in tables.iter().zip(&keys) {
+            assert_eq!(
+                preserve_incomplete_table_keys(
+                    keys.iter(),
+                    &HashSet::from([*table]),
+                    &snapshot,
+                    &selected,
+                    &metadata,
+                ),
+                HashSet::from([key.clone()]),
+            );
+        }
+        assert_eq!(
+            preserve_incomplete_table_keys(
+                keys.iter(),
+                &HashSet::from(tables),
+                &snapshot,
+                &selected,
+                &metadata,
+            ),
+            keys.iter().cloned().collect(),
+        );
+        // Recovery removes the preservation constraint so descriptor/table
+        // evidence can finally establish the actual closures.
+        assert!(
+            preserve_incomplete_table_keys(
+                keys.iter(),
+                &HashSet::new(),
+                &snapshot,
+                &selected,
+                &metadata,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn failed_socket_tables_do_not_resurrect_departed_or_replaced_attribution() {
+        let mut key = create_test_event("2026-12-05T20:00:00Z", "connect", Provider::Anthropic).key;
+        key.process = ProcessIdentity {
+            pid: 30,
+            start_time: 300,
+        };
+        key.root = ProcessIdentity {
+            pid: 20,
+            start_time: 200,
+        };
+        key.provider_origin = Some(ProcessIdentity {
+            pid: 10,
+            start_time: 100,
+        });
+        let failed = HashSet::from([(Proto::Tcp, false)]);
+        for change in [
+            "none",
+            "exit",
+            "excluded-leaf",
+            "excluded-parent",
+            "scope-loss",
+            "reparent",
+            "owner-reuse",
+            "root-reuse",
+            "provider-origin-reuse",
+            "new-root",
+            "new-provider",
+            "new-provider-origin",
+        ] {
+            let mut snapshot = topology_fixture(&[
+                (10, 0, 100, "claude"),
+                (20, 10, 200, "worker"),
+                (30, 20, 300, "leaf"),
+                (40, 0, 50, "unrelated"),
+            ]);
+            let mut roots = vec![10, 20];
+            let mut exclusions = Vec::new();
+            match change {
+                "exit" => {
+                    snapshot.stat.remove(&30);
+                    snapshot.meta.remove(&30);
+                }
+                "excluded-leaf" => exclusions.push("leaf".to_string()),
+                "excluded-parent" => exclusions.push("worker".to_string()),
+                "scope-loss" => roots.clear(),
+                "reparent" => snapshot.stat.get_mut(&30).unwrap().ppid = 40,
+                "owner-reuse" => snapshot.stat.get_mut(&30).unwrap().identity.start_time += 1,
+                "root-reuse" => snapshot.stat.get_mut(&20).unwrap().identity.start_time += 1,
+                "provider-origin-reuse" => {
+                    snapshot.stat.get_mut(&10).unwrap().identity.start_time += 1
+                }
+                "new-root" => roots.push(30),
+                "new-provider" | "new-provider-origin" => {
+                    let (pid, name) = if change == "new-provider" {
+                        (30, "codex")
+                    } else {
+                        (20, "claude")
+                    };
+                    snapshot.stat.get_mut(&pid).unwrap().comm = name.to_string();
+                    let meta = snapshot.meta.get_mut(&pid).unwrap();
+                    meta.comm = name.to_string();
+                    meta.argv = vec![name.to_string()];
+                    meta.cmdline = name.to_string();
+                }
+                "none" => {}
+                _ => unreachable!(),
+            }
+            classify_fixture(&mut snapshot, &ProviderMatcher::default());
+            let excluded = excluded_processes(&exclusions, &snapshot);
+            let selected = monitored_roots(&roots, false, &snapshot, &excluded);
+            let metadata = resolve_provider_meta(&selected, &snapshot);
+            assert_eq!(
+                preserve_incomplete_table_keys(
+                    [key.clone()].iter(),
+                    &failed,
+                    &snapshot,
+                    &selected,
+                    &metadata,
+                )
+                .contains(&key),
+                change == "none",
+                "failed table retained an old attribution after {change}",
+            );
+        }
+    }
+
+    #[test]
+    fn failed_socket_tables_leave_uncertain_processes_to_identity_aware_preservation() {
+        let mut key = create_test_event("2026-12-05T20:00:00Z", "connect", Provider::Anthropic).key;
+        key.process = ProcessIdentity {
+            pid: 30,
+            start_time: 300,
+        };
+        key.root = ProcessIdentity {
+            pid: 20,
+            start_time: 200,
+        };
+        key.provider_origin = Some(ProcessIdentity {
+            pid: 10,
+            start_time: 100,
+        });
+        let mut snapshot = topology_fixture(&[(10, 0, 100, "claude"), (20, 10, 200, "worker")]);
+        classify_fixture(&mut snapshot, &ProviderMatcher::default());
+        let selected = monitored_roots(&[10, 20], false, &snapshot, &HashSet::new());
+        let metadata = resolve_provider_meta(&selected, &snapshot);
+        let targets = selected.keys().copied().collect();
+        let errors = unobservable_processes(
+            [(key.process, key.root, key.provider_origin)].into_iter(),
+            &snapshot,
+            &targets,
+            None,
+            |pid| {
+                assert_eq!(pid, 30);
+                true
+            },
+            |_, _| true,
+        );
+        assert_eq!(errors.len(), 1);
+        let unobservable = errors.into_iter().map(|(pid, _)| pid).collect();
+        let keys = [key.clone()];
+        let mut preserved = preserve_unobservable_keys(keys.iter(), &unobservable, &snapshot);
+        preserved.extend(preserve_incomplete_table_keys(
+            keys.iter(),
+            &HashSet::from([(Proto::Tcp, false)]),
+            &snapshot,
+            &selected,
+            &metadata,
+        ));
+        assert_eq!(preserved, HashSet::from([key]));
     }
 
     #[test]
