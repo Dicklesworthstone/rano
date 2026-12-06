@@ -21,6 +21,14 @@
 > One watermark and one timestamp per budgeted group bound this bookkeeping
 > without accumulating a separate tombstone for every previously observed IP.
 
+DNS revisions follow packet capture time. When a zero-TTL answer withdraws
+a hostname, or a newer answer expires, a delayed older answer cannot restore
+that hostname. A fresh answer can establish it again. The cache uses spare
+slots within `--pcap-cache-max` to remember when each removed name was last
+observed for its IP. If those slots fill, it retains the latest discarded
+timestamp. An older reply with no known per-name revision then leaves the
+possible candidates incomplete through its TTL.
+
 > **Attribution refinement (2026-11-28):** DNS address answers must belong to the
 > queried name or its unambiguous CNAME chain. Alias evidence expires at the
 > shortest TTL anywhere in that chain, including the address record. Unrelated

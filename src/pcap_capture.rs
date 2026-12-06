@@ -316,6 +316,12 @@ pub struct DomainCache {
     by_flow: HashMap<FlowKey, FlowMapping>,
     by_ip: HashMap<IpAddr, DnsCandidates>,
     dns_entries: usize,
+    // A withdrawal or a short-lived refresh still supersedes older packets
+    // after it ceases to be a live candidate. Spend unused cache slots on
+    // exact version times, collapsing discarded guards to one conservative
+    // watermark when the shared budget fills.
+    dns_removed: BTreeMap<(IpAddr, String), SystemTime>,
+    dns_removed_floor: Option<SystemTime>,
     // Exactly one age entry per retained DNS candidate or flow. Eager removal
     // on refresh/expiry keeps these indexes bounded even for a long-lived flow
     // or a name that is refreshed every poll. Choosing an eviction must not
@@ -348,6 +354,8 @@ impl DomainCache {
             by_flow: HashMap::new(),
             by_ip: HashMap::new(),
             dns_entries: 0,
+            dns_removed: BTreeMap::new(),
+            dns_removed_floor: None,
             dns_age: BTreeSet::new(),
             flow_age: BTreeSet::new(),
             dns_evicted: None,
@@ -609,18 +617,55 @@ impl DomainCache {
             return;
         };
         let ttl = Duration::from_secs(u64::from(ttl_seconds).min(DNS_TTL_SECS));
+        let key = (ip, hostname.clone());
+        let known_revision = self
+            .by_ip
+            .get(&ip)
+            .and_then(|group| group.names.get(&hostname))
+            .map(|old| old.captured_at)
+            .or_else(|| self.dns_removed.get(&key).copied());
+        if let Some(revision) = known_revision
+            && captured_at < revision
+        {
+            // A delayed positive could have been valid before the revision.
+            // Retrospective lookups cannot use a different alias as proof
+            // of uniqueness in that interval.
+            if !ttl.is_zero() {
+                self.forget_dns_history_through(
+                    captured_at.checked_add(ttl).unwrap_or(now).min(revision),
+                );
+            }
+            return;
+        }
+        if known_revision.is_none()
+            && self
+                .dns_removed_floor
+                .is_some_and(|floor| captured_at < floor)
+        {
+            // The missing version could have belonged to this name. Neither
+            // publishing it nor treating another retained alias as unique
+            // is justified until this candidate's possible TTL expires.
+            if !ttl.is_zero() {
+                let expiry = DnsExpiry { captured_at, ttl };
+                self.forget_dns_history_through(captured_at.checked_add(ttl).unwrap_or(now));
+                if age < ttl {
+                    self.dns_evicted =
+                        Some(self.dns_evicted.map_or(expiry, |old| old.latest(expiry)));
+                    if let Some(group) = self.by_ip.get_mut(&ip) {
+                        group.incomplete =
+                            Some(group.incomplete.map_or(expiry, |old| old.latest(expiry)));
+                    }
+                }
+            }
+            return;
+        }
         if age >= ttl {
+            self.dns_removed.insert(key, captured_at);
             let mut removed = false;
             if let Some(group) = self.by_ip.get_mut(&ip) {
-                if group
-                    .names
-                    .get(&hostname)
-                    .is_some_and(|old| old.captured_at <= captured_at)
-                {
-                    if let Some(old) = group.names.remove(&hostname) {
-                        self.dns_age
-                            .remove(&(old.captured_at, ip, hostname.clone()));
-                    }
+                if let Some(old) = group.names.remove(&hostname) {
+                    self.dns_age
+                        .remove(&(old.captured_at, ip, hostname.clone()));
                     self.dns_entries -= 1;
                     removed = true;
                 }
@@ -636,8 +681,10 @@ impl DomainCache {
             } else if removed {
                 self.forget_dns_history_through(captured_at);
             }
+            self.prune_if_needed();
             return;
         }
+        self.dns_removed.remove(&key);
         let mapping = DomainMapping {
             hostname: hostname.clone(),
             source: DomainSource::Dns,
@@ -650,13 +697,6 @@ impl DomainCache {
             names: BTreeMap::new(),
             incomplete,
         });
-        if group
-            .names
-            .get(&hostname)
-            .is_some_and(|old| old.captured_at > captured_at)
-        {
-            return;
-        }
         if let Some(old) = group.names.insert(hostname.clone(), mapping) {
             self.dns_age
                 .remove(&(old.captured_at, ip, hostname.clone()));
@@ -751,6 +791,8 @@ impl DomainCache {
                     if !retain {
                         self.dns_age
                             .remove(&(mapping.captured_at, *ip, name.clone()));
+                        self.dns_removed
+                            .insert((*ip, name.clone()), mapping.captured_at);
                     }
                     retain
                 });
@@ -783,6 +825,16 @@ impl DomainCache {
         while self.dns_entries + self.by_flow.len() > self.max_entries {
             self.remove_oldest();
         }
+        while self.dns_entries + self.by_flow.len() + self.dns_removed.len() > self.max_entries {
+            let (_, revision) = self
+                .dns_removed
+                .pop_first()
+                .expect("excess DNS version guard");
+            self.dns_removed_floor = Some(
+                self.dns_removed_floor
+                    .map_or(revision, |floor| floor.max(revision)),
+            );
+        }
         debug_assert_eq!(self.dns_age.len(), self.dns_entries);
         debug_assert_eq!(self.flow_age.len(), self.by_flow.len());
     }
@@ -803,6 +855,8 @@ impl DomainCache {
                     for (name, mapping) in &group.names {
                         self.dns_age
                             .remove(&(mapping.captured_at, ip, name.clone()));
+                        self.dns_removed
+                            .insert((ip, name.clone()), mapping.captured_at);
                     }
                     let now = SystemTime::now();
                     self.forget_dns_history_through(now);
@@ -5059,6 +5113,64 @@ mod tests {
     }
 
     #[test]
+    fn expired_dns_revision_survives_delayed_positives_and_allows_fresh_evidence() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let earlier = now - Duration::from_secs(20);
+        let revision = now - Duration::from_secs(10);
+        for ttl in [0, 1] {
+            for initial in [false, true] {
+                let mut cache = DomainCache::with_max_entries(8);
+                if initial {
+                    cache.insert_dns(ip, "delayed.test".into(), earlier, 300, false);
+                }
+                cache.insert_dns(ip, "Delayed.Test".into(), revision, ttl, false);
+                cache.insert_dns(mapped, "delayed.test".into(), earlier, 300, false);
+                assert_eq!(cache.lookup_dns(ip).dns_candidate_count, 0);
+                cache.insert_dns(ip, "unrelated.test".into(), earlier, 300, false);
+                assert_eq!(
+                    cache.lookup_dns(mapped).hostname.as_deref(),
+                    Some("unrelated.test")
+                );
+                assert!(cache.lookup_dns_observed(ip, earlier).dns_incomplete);
+                cache.insert_dns(ip, "delayed.test".into(), now, 300, false);
+                cache.insert_dns(ip, "delayed.test".into(), revision, 0, false);
+                assert_eq!(
+                    cache.lookup_dns(ip).dns_candidates,
+                    ["delayed.test", "unrelated.test"]
+                );
+                assert!(cache.dns_removed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn forgotten_dns_revision_cannot_restore_a_stale_candidate_under_pressure() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let earlier = now - Duration::from_secs(20);
+        let revision = now - Duration::from_secs(10);
+        let mut cache = DomainCache::with_max_entries(1);
+        cache.insert_dns(ip, "withdrawn.test".into(), revision, 0, false);
+        cache.insert_dns(ip, "retained.test".into(), now, 300, false);
+        assert_eq!(
+            cache.lookup_dns(ip).hostname.as_deref(),
+            Some("retained.test")
+        );
+        assert!(cache.dns_removed.is_empty());
+        assert_eq!(cache.dns_removed_floor, Some(revision));
+        cache.insert_dns(ip, "withdrawn.test".into(), earlier, 300, false);
+        let current = cache.lookup_dns(ip);
+        assert_eq!(current.dns_candidates, ["retained.test"]);
+        assert!(current.dns_incomplete && current.hostname.is_none());
+        assert_eq!(
+            cache.dns_entries + cache.by_flow.len() + cache.dns_removed.len(),
+            1
+        );
+    }
+
+    #[test]
     fn historical_dns_accounts_for_answers_already_expired_when_delivered() {
         let now = SystemTime::now();
         let ip = "192.0.2.10".parse().unwrap();
@@ -5107,6 +5219,16 @@ mod tests {
         let current = cache.lookup_dns(ip);
         assert_eq!(current.hostname.as_deref(), Some("retained.test"));
         assert!(!current.dns_incomplete);
+        // A delayed long-lived version of the name removed by lazy cleanup
+        // cannot turn the current answer ambiguous again.
+        cache.insert_dns(
+            ip,
+            "expired.test".to_string(),
+            captured_at - Duration::from_secs(1),
+            300,
+            false,
+        );
+        assert_eq!(cache.lookup_dns(ip).dns_candidates, ["retained.test"]);
     }
 
     #[test]

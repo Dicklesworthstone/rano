@@ -295,6 +295,25 @@ try:
     observe('dns-first-byte-ttl', capture('dns-first-byte-ttl', expired, [10, 10, 0]), 'unknown', None, 1)
     observe('offline-idle-expiry', capture('offline-idle-expiry', expired, [40, 40, 0]), 'unknown', None, 0)
 
+    # Independent resolver connections let a short-lived refresh be delivered
+    # before an earlier, longer-lived reply. Attribution follows capture time.
+    revised_name = 'revised.fixture.test'
+    revision_baseline = os.environ.get('RANO_PCAP_DNS_REVISION_BASELINE')
+    for kind, ttl in [('withdrawn', 0), ('expired-refresh', 1)]:
+        label = f'dns-reordered-{kind}'
+        packets = [
+            tcp_frame((*dns_flow[:3], 53001 + index), 100, dns_reply(revised_name, ready['remote'][0], lifetime))
+            for index, lifetime in enumerate([300, ttl, 300, 300])
+        ]
+        fixture = capture(label, packets[:3], [20, 10, 15])
+        observe(label, fixture, 'unknown', None, 3)
+        if revision_baseline:
+            observe(f'baseline-{label}', fixture, revised_name, 'dns', 3,
+                    str(Path(revision_baseline).resolve()), first_byte_frame=2)
+        fresh_label = f'{label}-fresh'
+        observe(fresh_label, capture(fresh_label, packets, [20, 10, 15, 1]),
+                revised_name, 'dns', 4, first_byte_frame=3)
+
     baseline = os.environ.get('RANO_PCAP_STREAM_BASELINE')
     if baseline:
         observe('baseline-split-tls', tls_fixture, 'unknown', None, 0, str(Path(baseline).resolve()))
