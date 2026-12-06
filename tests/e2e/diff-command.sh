@@ -310,6 +310,44 @@ for quality in value["quality"].values():
 reject(compare(skeletal_path, "skeletal", "skeletal", strict=True), "old", "skeletal", "unknown")
 print("PASS: healthy/empty strict controls; legacy, events-only, unfinished, missing receipts, poll failure, corrupt receipts, skeletal metadata")
 
+# A partial archive can contain valid final receipts for rows it no longer
+# holds. Check each selected run even if its discrepancy cancels another's.
+archive = directory / "copied-archive.sqlite"
+with sqlite3.connect(control_path) as source, sqlite3.connect(archive) as conn:
+    source.backup(conn)
+    conn.executescript("""
+        DELETE FROM sessions WHERE run_id NOT IN ('healthy','empty');
+        DELETE FROM events WHERE run_id <> 'healthy';
+        ALTER TABLE events ADD COLUMN id INTEGER;
+        UPDATE events SET id = rowid;
+    """)
+
+def export_archive(*flags):
+    return invoke(["export", "--sqlite", str(archive), "--format", "csv",
+                   "--fields", "run_id,event", *flags], "archived-rows")
+
+window = ["--since", "2026-01-01T00:20:00Z", "--until", "2026-01-01T00:30:00Z"]
+healthy_window = export_archive("--strict", *window)
+assert healthy_window.returncode == 0 and healthy_window.stdout == "run_id,event\n"
+with sqlite3.connect(archive) as conn:
+    conn.execute("UPDATE events SET run_id='empty' WHERE run_id='healthy'")
+for run_id, expected, retained in [("healthy", 1, 0), ("empty", 0, 1)]:
+    result = export_archive("--strict", "--run-id", run_id, *window)
+    assert result.returncode != 0 and not result.stdout
+    assert run_id in result.stderr and f"{expected} persisted events" in result.stderr
+    assert f"archive contains {retained}" in result.stderr
+    result = compare(archive, run_id, run_id, strict=True)
+    reject(result, "old", run_id)
+    assert f"archive contains {retained}" in result.stderr
+destination = directory / "previous-export.csv"
+destination.write_bytes(b"previous archive\n")
+rejected = export_archive("--strict", *window, "--provider", "google", "--output", str(destination))
+assert rejected.returncode != 0 and not rejected.stdout and "archive contains" in rejected.stderr
+assert destination.read_bytes() == b"previous archive\n"
+assert export_archive().stdout == "run_id,event\nempty,connect\n"
+decoded(compare(archive, "healthy", "empty"))
+print("PASS: strict export and diff reject offsetting missing and extra event counts before output")
+
 # The same connected endpoints stay open through both real monitor runs. The
 # second run sees them but loses every event to an actual SQLite trigger failure.
 live_path = directory / "quality-held-sockets.sqlite"

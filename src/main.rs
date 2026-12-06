@@ -12016,13 +12016,14 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     if args.strict {
         // A lost event has no surviving provider or domain to filter on.
         // Qualify every session in scope before opening a file or emitting a header.
-        let quality = query_report_quality(
+        let quality = query_session_quality(
             conn,
             &ReportFilter {
                 run_id: filter.run_id.clone(),
                 since: filter.since.clone(),
                 until: filter.until.clone(),
             },
+            true,
         );
         ensure_export_running(&RUNNING)?;
         let quality = quality?;
@@ -12592,7 +12593,13 @@ fn run_diff(args: DiffArgs) -> Result<(), String> {
     }
 
     // Compute the diff
-    let result = compute_session_diff(&conn, &args.old_id, &args.new_id, args.threshold_pct)?;
+    let result = compute_session_diff(
+        &conn,
+        &args.old_id,
+        &args.new_id,
+        args.threshold_pct,
+        args.strict,
+    )?;
     if args.strict {
         require_strict_diff_quality(&result)?;
     }
@@ -12614,6 +12621,7 @@ fn compute_session_diff(
     old_id: &str,
     new_id: &str,
     threshold_pct: f64,
+    verify_retained_rows: bool,
 ) -> Result<DiffResult, String> {
     if !threshold_pct.is_finite() || !(0.0..=100.0).contains(&threshold_pct) {
         return Err("diff threshold must be finite and between 0 and 100".to_string());
@@ -12627,13 +12635,14 @@ fn compute_session_diff(
     let old_id = resolve_session_reference(conn, old_id)?;
     let new_id = resolve_session_reference(conn, new_id)?;
     let session_quality = |side: &str, run_id: &str| {
-        query_report_quality(
+        query_session_quality(
             conn,
             &ReportFilter {
                 run_id: Some(run_id.to_string()),
                 since: None,
                 until: None,
             },
+            verify_retained_rows,
         )
         .map_err(|error| format!("Failed to validate {side} session '{run_id}': {error}"))
     };
@@ -15201,6 +15210,14 @@ fn add_quality_count(total: &mut u64, count: u64) -> Result<(), String> {
 }
 
 fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<ReportQuality, String> {
+    query_session_quality(conn, filter, false)
+}
+
+fn query_session_quality(
+    conn: &Connection,
+    filter: &ReportFilter,
+    verify_retained_rows: bool,
+) -> Result<ReportQuality, String> {
     let mut quality = ReportQuality::default();
     let mut anonymous =
         String::from("SELECT COUNT(*) FROM events WHERE (run_id IS NULL OR run_id='')");
@@ -15283,11 +15300,26 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
     // UNION deduplicates sessions that contribute both metadata and event rows.
     // Legacy archives without a sessions table also need DISTINCT. Stream the
     // resulting rows so the Rust side retains only fixed-size aggregate counts.
-    let mut sql = format!(
-        "WITH selected AS ({selected}) \
-         SELECT chosen.run_id,{metadata},{sqlite},{observation} \
-         FROM (SELECT DISTINCT run_id FROM selected) chosen"
-    );
+    let mut sql =
+        format!("WITH selected AS ({selected}), chosen AS (SELECT DISTINCT run_id FROM selected)");
+    // Receipts describe the full original session. Count all surviving rows for its
+    // identity, including rows outside the export's time/provider/domain filters.
+    // Group once so older archives without an index need no full scan per session.
+    let retained_count = if verify_retained_rows {
+        sql.push_str(
+            ", retained AS (SELECT run_id,COUNT(*) AS n FROM events \
+                      WHERE run_id IN (SELECT run_id FROM chosen) GROUP BY run_id)",
+        );
+        ",COALESCE(retained.n,0)"
+    } else {
+        ""
+    };
+    sql.push_str(&format!(
+        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_count} FROM chosen"
+    ));
+    if verify_retained_rows {
+        sql.push_str(" LEFT JOIN retained ON retained.run_id=chosen.run_id");
+    }
     if has_sessions {
         sql.push_str(" LEFT JOIN sessions s ON s.run_id=chosen.run_id");
     }
@@ -15340,6 +15372,17 @@ fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<Repo
             validate_sqlite_outcome(&outcome).map_err(|error| {
                 format!("Invalid quality accounting for session '{run_id}': {error}")
             })?;
+            if verify_retained_rows {
+                let retained =
+                    decode_sqlite_count(17, row.get(17).map_err(row_error)?).map_err(row_error)?;
+                if retained != outcome.persisted {
+                    return Err(format!(
+                        "--strict rejected session '{run_id}': SQLite receipt records {} persisted events, \
+                         but the archive contains {retained}. Omit --strict to inspect the retained rows.",
+                        outcome.persisted
+                    ));
+                }
+            }
             add_quality_count(&mut quality.sqlite_accounted, 1)?;
             add_quality_count(&mut quality.sqlite_failed, u64::from(outcome.failed))?;
             for (total, count) in [
@@ -21566,7 +21609,7 @@ mod tests {
         let status = get_status_data(&conn).unwrap();
         assert_eq!(status.session_name.as_deref(), Some("empty-name"));
         assert_eq!((status.total, status.active), (0, 0));
-        assert!(compute_session_diff(&conn, "old-name", "empty-name", 10.0).is_ok());
+        assert!(compute_session_diff(&conn, "old-name", "empty-name", 10.0, false).is_ok());
         assert!(resolve_session_reference(&conn, "missing").is_err());
         newer.run_id = "duplicate".to_string();
         insert_session(&mut conn, &newer).unwrap();
@@ -21772,13 +21815,13 @@ mod tests {
         assert_eq!(outcome.metadata_lost, 1);
         assert_eq!(outcome.observed, 0);
         for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(compute_session_diff(&conn, "old", "new", threshold).is_err());
+            assert!(compute_session_diff(&conn, "old", "new", threshold, false).is_err());
         }
         let mut event = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Anthropic);
         event.run_id = "same".to_string();
         write_sqlite_batch(&mut conn, &[event]).unwrap();
         assert!(
-            compute_session_diff(&conn, "same", "same", 0.0)
+            compute_session_diff(&conn, "same", "same", 0.0, false)
                 .unwrap()
                 .changed_domains
                 .is_empty()
@@ -21835,7 +21878,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let result = compute_session_diff(&reader, "same", "same", 0.0).unwrap();
+        let result = compute_session_diff(&reader, "same", "same", 0.0, false).unwrap();
         writer_thread.join().unwrap();
         assert!(result.new_domains.is_empty(), "{:?}", result.new_domains);
         assert!(result.removed_domains.is_empty());
@@ -22820,6 +22863,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(counts, (0, 1, 1, 2, 1, 2));
+    }
+
+    #[test]
+    fn strict_quality_checks_full_retained_counts_for_each_selected_session() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES
+             ('a','2026-01-01','2026-01-02'),('b','2026-01-01','2026-01-02');
+             INSERT INTO session_sqlite_outcomes VALUES ('a',1,1,0,0,0,0),('b',0,0,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES ('a',1,0,0,0,NULL,NULL),('b',1,0,0,0,NULL,NULL);
+             INSERT INTO events(ts,run_id,event,provider) VALUES ('2026-01-01','a','connect','unknown');",
+        )
+        .unwrap();
+        let mut filter = ReportFilter {
+            run_id: None,
+            since: Some("2026-01-01T12:00:00Z".into()),
+            until: None,
+        };
+        let quality = query_session_quality(&conn, &filter, true).unwrap();
+        assert_eq!((quality.sessions, quality.sqlite.persisted), (2, 1));
+        conn.execute("UPDATE events SET run_id='b'", []).unwrap();
+        assert_eq!(
+            query_report_quality(&conn, &filter)
+                .unwrap()
+                .sqlite
+                .persisted,
+            1
+        );
+        let err = query_session_quality(&conn, &filter, true).unwrap_err();
+        assert!(err.contains("session 'a'") && err.contains("archive contains 0"));
+        filter.run_id = Some("b".into());
+        let err = query_session_quality(&conn, &filter, true).unwrap_err();
+        assert!(err.contains("0 persisted events") && err.contains("archive contains 1"));
     }
 
     #[test]
@@ -29837,7 +29913,7 @@ mod tests {
             get_session_provider_counts(&conn, "new").unwrap(),
             HashMap::from([("unknown".to_string(), 2), ("anthropic".to_string(), 1)])
         );
-        let comparison = compute_session_diff(&conn, "old", "new", 0.0).unwrap();
+        let comparison = compute_session_diff(&conn, "old", "new", 0.0, false).unwrap();
         assert_eq!(
             comparison.provider_changes,
             HashMap::from([("unknown".to_string(), (4, 2))])
@@ -29846,7 +29922,7 @@ mod tests {
         assert!(comparison.removed_domains.is_empty());
         assert!(comparison.changed_domains.is_empty());
         assert!(
-            compute_session_diff(&conn, "old", "old", 0.0)
+            compute_session_diff(&conn, "old", "old", 0.0, false)
                 .unwrap()
                 .provider_changes
                 .is_empty()
@@ -29879,7 +29955,7 @@ mod tests {
              ('2026-01-01T00:01:00Z','events-only','connect','anthropic','claude','1.1.1.1',443,'api.example.test');",
         )
         .unwrap();
-        let comparison = compute_session_diff(&conn, "healthy", "lost", 0.0).unwrap();
+        let comparison = compute_session_diff(&conn, "healthy", "lost", 0.0, false).unwrap();
         assert_eq!(comparison.removed_domains, ["api.example.test"]);
         assert_eq!(comparison.removed_processes, ["claude"]);
         assert_eq!(comparison.provider_changes["anthropic"], (1, 0));
@@ -29887,7 +29963,7 @@ mod tests {
         assert_eq!(comparison.new_quality.degraded_sessions, 1);
         assert_eq!(comparison.new_quality.unknown_sessions, 0);
         for (old, new) in [("healthy", "empty"), ("empty", "healthy")] {
-            let comparison = compute_session_diff(&conn, old, new, 0.0).unwrap();
+            let comparison = compute_session_diff(&conn, old, new, 0.0, true).unwrap();
             require_strict_diff_quality(&comparison).unwrap();
         }
         for (run_id, state) in [
@@ -29905,7 +29981,7 @@ mod tests {
                 } else {
                     ("healthy", run_id)
                 };
-                let comparison = compute_session_diff(&conn, old, new, 0.0).unwrap();
+                let comparison = compute_session_diff(&conn, old, new, 0.0, true).unwrap();
                 let quality = if side == "old" {
                     &comparison.old_quality
                 } else {
@@ -29958,7 +30034,7 @@ mod tests {
                 } else {
                     ("healthy", "corrupt")
                 };
-                let error = compute_session_diff(&conn, old, new, 0.0).unwrap_err();
+                let error = compute_session_diff(&conn, old, new, 0.0, false).unwrap_err();
                 assert!(
                     error.contains(&format!("Failed to validate {side} session 'corrupt'")),
                     "{error}"
@@ -31347,7 +31423,7 @@ mod tests {
             get_session_domain_counts(&conn, "old").unwrap(),
             HashMap::from([("stable.test".to_string(), 2)])
         );
-        let comparison = compute_session_diff(&conn, "old", "new", 0.0).unwrap();
+        let comparison = compute_session_diff(&conn, "old", "new", 0.0, false).unwrap();
         assert_eq!(comparison.new_domains, ["new.test"]);
         assert!(comparison.removed_domains.is_empty());
         assert!(comparison.changed_domains.is_empty());

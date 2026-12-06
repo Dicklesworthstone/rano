@@ -630,7 +630,8 @@ explicit NULL end timestamp is unfinished, and imported receipts for it are not
 treated as final.
 
 `--strict` requires both sessions to have finalized, validated observation and SQLite
-receipts with no recorded failures. Unknown or degraded quality returns a nonzero
+receipts with no recorded failures. It compares each session's persisted count
+with the number of event rows still present in the archive. A mismatch, or unknown or degraded quality, returns a nonzero
 status before any stdout, with the affected side, run ID, accounting details, and
 guidance to select a finalized session, rerun monitoring, or omit `--strict` for
 inspection. Corrupt or inconsistent receipts are errors in either mode. Passing
@@ -1218,7 +1219,10 @@ rano starts.
 checks the receipts in the same SQLite snapshot as the exported rows. An
 unrecorded interval (no selected sessions), unidentified events, unfinished
 sessions, unavailable receipts or recorded failures cause the command to exit
-before writing output. A finalized, healthy session with zero matching rows
+before writing output. The command also checks the full archived row count
+against the persisted count for each selected session. A missing or extra
+event count is reported with its run ID, even when a row filter would hide the
+discrepancy. A finalized, healthy session with zero matching rows
 can still produce an empty export. Stream filters such as `--provider` and
 `--domain` apply after the quality check because lost rows have no recoverable
 provider or domain. Use `--output` to preserve an existing file on rejection.
