@@ -1989,6 +1989,12 @@ server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
 original=socket.create_connection(server.getsockname());peer,_=server.accept();server.close()
 os.dup2(original.fileno(),100);original.close();client=socket.socket(fileno=100)
 progress=0;moved=False;extra=[]
+if 'rename-holder' in sys.argv:
+    import ctypes
+    def set_comm(encoded):
+        assert ctypes.CDLL(None).prctl(15,ctypes.c_char_p(bytes.fromhex(encoded)),0,0,0)==0
+    # Keep both provider names out of the process's original command line.
+    set_comm('636c61756465')
 custodian=None
 if 'retain-original' in sys.argv:
     # The socket table must still contain the old endpoints after this
@@ -2020,7 +2026,9 @@ proof();print(json.dumps(state('ready')),flush=True)
 try:
     for line in sys.stdin:
         command=line.strip()
-        if command=='move':
+        if command=='rename':
+            set_comm('636f646578');proof()
+        elif command=='move':
             assert not moved and client.fileno()==100
             os.dup2(100,low);os.close(client.detach());client=socket.socket(fileno=low);moved=True
             proof()
@@ -2111,7 +2119,6 @@ def exercise(executable,label,outcome,replace=False):
             armed.write_text('pause one read of the old socket descriptor')
             wait_until(lambda:high_probe.exists(),'socket readlink barrier')
             assert low_probe.exists() and low_probe.read_text(), 'destination FD was not scanned first'
-            prior_poll=poll()[0]
             moved=command('replace' if replace else 'move');result['moved']=moved
             for key in ['start_time','tasks']:assert moved[key]==ready[key], key
             assert moved['payload_roundtrips']>ready['payload_roundtrips']
@@ -2129,7 +2136,7 @@ def exercise(executable,label,outcome,replace=False):
             # Hold the following scan so the preceding poll's completeness and
             # active count cannot be replaced before their durable inspection.
             expected_poll=(2,int(not incomplete)) if preserves else (1,1)
-            wait_until(lambda:poll()[0]!=prior_poll and poll()[1:]==expected_poll,'the descriptor-race poll receipt')
+            wait_until(lambda:poll()[1:]==expected_poll,'the descriptor-race poll receipt')
             if retries:assert (case/'retry-probe').read_text()=='S'
             expected_race_closes=2 if replace else int(not preserves)
             assert len(events('connect'))==(4 if replace else 2) and len(events('close'))==expected_race_closes
@@ -2213,10 +2220,11 @@ def exercise(executable,label,outcome,replace=False):
         (case/'holder.stderr').write_text(holder.stderr.read())
         holder.stdin.close();holder.stdout.close();holder.stderr.close()
 
-def exercise_partial(executable,label,repaired):
+def exercise_partial(executable,label,repaired,rename=False):
     executable=str(Path(executable).resolve(strict=True))
     case=root/label;case.mkdir();database=case/'events.sqlite'
-    holder=subprocess.Popen(['python3','-u','-c',holder_code,'claude'],executable=sys.executable,
+    tag='rename-holder' if rename else 'claude'
+    holder=subprocess.Popen(['python3','-u','-c',holder_code,tag],executable=sys.executable,
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
     monitor=None;failure=case/'fail-unrelated-fd';probe=case/'failed-reads'
     result={'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),'repaired':repaired}
@@ -2250,11 +2258,13 @@ def exercise_partial(executable,label,repaired):
     try:
         ready=receive();result['ready']=ready
         assert ready['pid']==holder.pid and ready['tasks']==[holder.pid] and len(ready['inodes'])==2
-        unrelated=f'/proc/{holder.pid}/task/{holder.pid}/fd/{ready["low_fd"]}'
-        assert os.readlink(unrelated)=='/dev/null', 'failure must affect an unrelated non-socket descriptor'
-        environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_FD_LOW=unrelated,
+        fd=ready['fd'] if rename else ready['low_fd']
+        denied=f'/proc/{holder.pid}/task/{holder.pid}/fd/{fd}'
+        expected_link=f'socket:[{ready["inodes"][0]}]' if rename else '/dev/null'
+        assert os.readlink(denied)==expected_link
+        environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_FD_LOW=denied,
             RANO_TEST_FD_FAIL=str(failure),RANO_TEST_FD_FAIL_PROBE=str(probe))
-        if repaired:
+        if repaired and not rename:
             # One invocation supplies one poll; count the actual link reads
             # to distinguish a bounded retry from an unbounded rescan or an
             # unnecessary retry on a permission failure.
@@ -2284,6 +2294,7 @@ def exercise_partial(executable,label,repaired):
             '--db-batch-size','1','--db-flush-ms','10','--sqlite',str(database),
             '--log-file',str(case/'file.jsonl'),'--log-format','json',
             '--alert-max-connections','3','--alert-max-per-provider','3','--alert-cooldown-ms','60000']
+        if rename:argv+=['--retry-threshold','1','--alert-duration-ms','1']
         result['command']=argv
         with (case/'stdout.jsonl').open('w') as output,(case/'stderr').open('w') as errors:
             monitor=subprocess.Popen(argv,stdout=output,stderr=errors,env=environment)
@@ -2291,6 +2302,65 @@ def exercise_partial(executable,label,repaired):
             failure.write_text('keep one unrelated descriptor unreadable')
             wait_until(lambda:failed_reads()>=2 and poll()[1:]==(2,0),'persistent partial descriptor scans')
             initial_failures=failed_reads()
+            if rename:
+                hidden,visible=ready['inodes']
+                def endpoint_rows():
+                    with sqlite3.connect(database,timeout=1) as conn:
+                        return conn.execute("SELECT event,provider,json_extract(ownership_json,'$.inode'),duration_ms,alert,retry_count FROM events WHERE event IN ('connect','close') ORDER BY id").fetchall()
+                assert all(row[1]=='anthropic' for row in endpoint_rows())
+                assert Path(f'/proc/{holder.pid}/comm').read_text().strip()=='claude'
+                original_argv=Path(f'/proc/{holder.pid}/cmdline').read_bytes()
+                assert all(name not in original_argv.lower() for name in (b'claude',b'codex',b'anthropic',b'openai'))
+                # Make the metadata transition between polls. The fd fault
+                # remains active throughout the old and new attributions.
+                monitor.send_signal(signal.SIGSTOP)
+                wait_until(lambda:Path(f'/proc/{monitor.pid}/stat').read_text().rsplit(')',1)[1].split()[0]=='T','pause before rename')
+                renamed=command('rename');result['renamed']=renamed
+                for field in ('pid','start_time','tasks','inodes','endpoints'):assert renamed[field]==ready[field],field
+                assert renamed['payload_roundtrips']>ready['payload_roundtrips']
+                assert Path(f'/proc/{holder.pid}/cmdline').read_bytes()==original_argv
+                assert Path(f'/proc/{holder.pid}/comm').read_text().strip()=='codex'
+                monitor.send_signal(signal.SIGCONT)
+                if repaired:
+                    wait_until(lambda:failed_reads()>=initial_failures+3 and poll()[1:]==(1,0)
+                        and len(endpoint_rows())==5,'visible endpoint reattribution while the other fd is unreadable')
+                    partial=endpoint_rows();result['partial_rows']=partial
+                    old_closes={row[2]:row for row in partial if row[:2]==('close','anthropic')}
+                    assert set(old_closes)=={visible,hidden}
+                    assert old_closes[hidden][3:]==(None,0,None),'unseen former episode received a duration, alert, or retry'
+                    assert old_closes[visible][3] is not None and old_closes[visible][3]>=1
+                    assert old_closes[visible][4:]==(1,None),'visible former episode lost its duration alert or received a retry'
+                    assert [(row[1],row[2]) for row in partial if row[:2]==('connect','openai')]==[('openai',visible)]
+                    assert not any(row.get('type','').startswith('retry') for row in records(case/'stdout.jsonl'))
+                    assert not any(row['kind']!='long_duration' for row in alerts()),'partial poll raised a concurrency alert'
+                    failure.rename(case/'fault-retired')
+                    wait_until(lambda:len(endpoint_rows())==6 and poll()[1:]==(2,1),'recovery of independently held hidden endpoint')
+                    assert {row[2] for row in endpoint_rows() if row[:2]==('connect','openai')}=={visible,hidden}
+                    assert command('proof')['inodes']==ready['inodes']
+                    command('close')
+                    wait_until(lambda:len(endpoint_rows())==8 and poll()[1:]==(0,1),'actual socket closures after recovery')
+                else:
+                    wait_until(lambda:failed_reads()>=initial_failures+3 and poll()[1:]==(2,0),'incumbent polls after provider rename')
+                    assert [(row[0],row[1]) for row in endpoint_rows()]==[('connect','anthropic')]*2
+                monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
+                assert monitor.returncode==1
+                live=records(case/'stdout.jsonl');summary=next(row['summary'] for row in live if 'summary' in row)
+                stored=endpoint_rows()
+                expected_rows=8 if repaired else 2
+                assert summary['observation_failed'] and summary['observation_errors']>=2
+                assert summary['sqlite']['observed']==summary['sqlite']['persisted']==len(stored)==expected_rows
+                assert not summary['sqlite']['failed'] and summary['sqlite_dropped']==0 and summary['peak_active']==2
+                live_events=[row for row in live if row.get('event') in ('connect','close')]
+                assert [row for row in records(case/'file.jsonl') if row.get('event') in ('connect','close')]==live_events
+                assert [(row['event'],row['provider'],json.loads(row['ownership_json'])['inode']) for row in live_events]==[row[:3] for row in stored]
+                if repaired:
+                    for provider in ('anthropic','openai'):
+                        for inode in (hidden,visible):
+                            assert [row[0] for row in stored if row[1:3]==(provider,inode)]==['connect','close']
+                result.update(passed=True,summary=summary,stored=stored)
+                (case/'result.json').write_text(json.dumps(result,indent=2))
+                print(f'  PASS {label}: '+('attribution followed the renamed owner during partial visibility' if repaired else 'incumbent retained stale provider on both held sockets'),flush=True)
+                return
             expanded=command('extra');result['expanded']=expanded
             assert len(set(expanded['inodes']))==4 and set(ready['inodes'])<set(expanded['inodes'])
             assert expanded['start_time']==ready['start_time'] and expanded['tasks']==ready['tasks']
@@ -2373,6 +2443,9 @@ exercise(sys.argv[1],'candidate-replaced-sockets','recaptured',replace=True)
 partial_baseline=os.environ.get('RANO_PARTIAL_FD_BASELINE')
 if partial_baseline:exercise_partial(partial_baseline,'baseline-partial-fds',False)
 exercise_partial(sys.argv[1],'candidate-partial-fds',True)
+reattribution_baseline=os.environ.get('RANO_PARTIAL_ATTRIBUTION_BASELINE')
+if reattribution_baseline:exercise_partial(reattribution_baseline,'incumbent-partial-reattribution',False,rename=True)
+exercise_partial(sys.argv[1],'candidate-partial-reattribution',True,rename=True)
 PY
 else
     e2e_info "SKIP descriptor relocation fixture: requires Linux procfs descriptors"

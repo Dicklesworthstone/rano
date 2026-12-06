@@ -3477,6 +3477,13 @@ fn main() {
             }
         }
         let mut seen_keys = preserve_unobservable_keys(active.keys(), &unobservable, &snapshot);
+        // Missing descriptors can conceal a socket, but cannot undo a verified
+        // change to its owner attribution. Only uncertain process metadata
+        // needs the earlier attribution until visibility recovers.
+        seen_keys.retain(|key| {
+            unattributable.contains(&key.process.pid)
+                || attribution_is_current(key, &snapshot, &monitored_roots, &pid_meta)
+        });
         // A failed socket table supplies no evidence of closure for its
         // family and protocol. It cannot resurrect an exited, excluded or
         // replaced attribution whose process evidence is independently known.
@@ -3555,17 +3562,6 @@ fn main() {
             let Some(kind) = socket_kind(proto, &entry, &args) else {
                 continue;
             };
-            if preserved_sockets.contains(&(
-                entry.inode,
-                proto,
-                entry.local_ip,
-                entry.local_port,
-                entry.remote_ip,
-                entry.remote_port,
-            )) {
-                continue;
-            }
-
             let owners = match inode_owners.get(&entry.inode) {
                 Some(owners) if !owners.is_empty() => owners,
                 None => continue,
@@ -3582,6 +3578,20 @@ fn main() {
             ) else {
                 continue;
             };
+            // A visible co-owner cannot displace an uncertain primary, but a
+            // verified sample of the preserved primary still updates last_seen,
+            // domain evidence and the interval used for duration accounting.
+            if preserved_sockets.contains(&(
+                entry.inode,
+                proto,
+                entry.local_ip,
+                entry.local_port,
+                entry.remote_ip,
+                entry.remote_port,
+            )) && !seen_keys.contains(&key)
+            {
+                continue;
+            }
             let identity = key.process;
             let pid = identity.pid;
 
@@ -3809,11 +3819,17 @@ fn main() {
         // Attribution changes create new episodes for a socket that may still
         // be open. Only this poll's retained/observed keys can establish that
         // continuity; `active` also contains other stale attribution episodes.
-        let seen_sockets: HashSet<_> = if stale_keys.is_empty() {
-            HashSet::new()
-        } else {
-            seen_keys.iter().map(observed_socket_key).collect()
-        };
+        let mut seen_sockets = HashMap::new();
+        if !stale_keys.is_empty() {
+            for key in &seen_keys {
+                let observed = active
+                    .get(key)
+                    .is_some_and(|info| info.last_observed_poll == stats.polls);
+                *seen_sockets
+                    .entry(observed_socket_key(key))
+                    .or_insert(false) |= observed;
+            }
+        }
         // Losing a pattern/root match ends an attribution episode without
         // observing the process's descriptors. Do not turn that missing
         // evidence into a network retry. Resolve exit/visibility once per
@@ -3871,13 +3887,17 @@ fn main() {
                         sqlite_writer.as_ref(),
                     );
                 }
-                let socket_continues = seen_sockets.contains(&observed_socket_key(&key));
+                let continuation = seen_sockets.get(&observed_socket_key(&key));
+                let socket_continues = continuation.is_some();
                 retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
                 // After a gap, the socket could have closed at any point
                 // since its last positive sample. Reconcile it once without
                 // counting recovery as a timed close or a burst of retries.
                 let close_in_sampled_interval = stats.polls - info.last_observed_poll == 1
-                    && !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()));
+                    && !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
+                    // An incomplete descriptor scan can end an attribution,
+                    // but cannot time that boundary for an unseen socket.
+                    && (!unobservable.contains(&key.process.pid) || continuation == Some(&true));
                 let duration_ms = if close_in_sampled_interval {
                     info.observed_duration_ms(observed_monotonic)
                 } else {
@@ -8914,6 +8934,23 @@ fn preserve_unobservable_keys<'a>(
     .collect()
 }
 
+fn attribution_is_current(
+    key: &ConnKey,
+    snapshot: &ProcessSnapshot,
+    monitored: &HashMap<u32, ProcessIdentity>,
+    metadata: &HashMap<u32, PidMeta>,
+) -> bool {
+    snapshot
+        .stat
+        .get(&key.process.pid)
+        .map(|stat| stat.identity)
+        == Some(key.process)
+        && monitored.get(&key.process.pid) == Some(&key.root)
+        && metadata.get(&key.process.pid).is_some_and(|meta| {
+            meta.provider == key.provider && meta.provider_origin == key.provider_origin
+        })
+}
+
 /// Retain unavailable-table episodes only under the same positively observed
 /// process and selected attribution. Confirmed exits, exclusions, root changes
 /// and provider changes retire the old episode even without an endpoint table.
@@ -8931,15 +8968,7 @@ fn preserve_incomplete_table_keys<'a>(
     }
     keys.filter(|key| {
         incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
-            && snapshot
-                .stat
-                .get(&key.process.pid)
-                .map(|stat| stat.identity)
-                == Some(key.process)
-            && monitored.get(&key.process.pid) == Some(&key.root)
-            && metadata.get(&key.process.pid).is_some_and(|meta| {
-                meta.provider == key.provider && meta.provider_origin == key.provider_origin
-            })
+            && attribution_is_current(key, snapshot, monitored, metadata)
     })
     .cloned()
     .collect()

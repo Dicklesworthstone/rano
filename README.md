@@ -168,7 +168,11 @@ during an incomplete descriptor scan, provided their process and supporting
 thread identities remain verified. An unreadable unrelated descriptor therefore
 does not hide every other socket in the process. Uncertain process, ancestry or
 provider metadata still prevents new attribution, and incomplete polls cannot
-establish concurrent thresholds or a new active-connection peak.
+establish concurrent thresholds or a new active-connection peak. A verified
+change of provider or monitored root ends the earlier attribution even when a
+descriptor is unreadable. Visible sockets start an episode under the new
+attribution immediately. A hidden socket's earlier episode ends with unknown
+duration, and its new episode starts when the socket is observed again.
 Socket evidence retains one supporting task per distinct inode. If that task
 disappears, changes identity or becomes terminal before validation completes,
 its provisional socket evidence is deferred to a later poll.
