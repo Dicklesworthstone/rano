@@ -146,6 +146,17 @@ The monitor checks its backend before starting capture or creating SQLite/file o
 
 Target-specific visibility failures during monitoring remain explicit observation errors and may coexist with valid observations of other targets. On macOS, an unprivileged observer cannot list the descriptors of other users' processes (root daemons, for example). Each such target is reported as an observation error, like an unreadable `/proc/<pid>/fd` on Linux.
 
+To observe a Linux process inside a container or network sandbox, use a PID
+visible in the observer's procfs, for example `rano --pid 1234 --pid-netns --json`.
+Rano joins that PID's network namespace before reading socket tables, starting
+live capture or making PTR queries. Joining a different namespace requires
+`CAP_SYS_ADMIN` in the observer's user namespace and the user namespace that
+owns the target network namespace. The current namespace works without that
+capability. The selected network namespace stays fixed for the session. The
+observer keeps its own filesystem, resolver configuration and PID visibility.
+The startup banner and the session's SQLite report identify the selected kernel
+network namespace, for example `net:[4026532801]`.
+
 During a Linux monitoring session, a failed TCP or UDP table read marks the poll incomplete. Rano retains earlier sockets for that protocol and address family only while the observed process generation, selected root and provider attribution still match. A confirmed exit, exclusion or attribution change retires the old observation without counting a network retry from the missing table. Healthy tables continue processing; restored selection cannot create socket observations until their table is readable again. Complete polls resume peak and concurrency checks. The final observation receipt and exit status retain the earlier failure, even after recovery.
 
 Selecting a Linux process includes sockets in all its worker threads, including
@@ -262,6 +273,7 @@ rano --once
 --pattern <str>           # Repeatable process/cmdline substring
 --exclude-pattern <str>   # Repeatable exclusion filter
 --pid <pid>               # Repeatable PID targeting
+--pid-netns               # Observe the network namespace of one --pid target (Linux)
 --no-descendants          # Only exact PIDs
 --interval-ms <ms>        # Polling interval
 --json                    # Emit JSON lines to stdout

@@ -675,6 +675,7 @@ fn apply_config_value(key: &str, value: &str, args: &mut MonitorArgs) -> Result<
                 args.pids.push(pid);
             }
             "no_descendants" => args.no_descendants = parse_bool(value)?,
+            "pid_netns" => args.pid_netns = parse_bool(value)?,
             "interval_ms" => args.interval_ms = parse_u64(value, "interval_ms")?,
             "json" => args.json = parse_bool(value)?,
             "summary_only" => args.summary_only = parse_bool(value)?,
@@ -853,6 +854,7 @@ struct MonitorArgs {
     patterns: Vec<String>,
     exclude_patterns: Vec<String>,
     pids: Vec<u32>,
+    pid_netns: bool,
     no_descendants: bool,
     interval_ms: u64,
     json: bool,
@@ -1173,6 +1175,7 @@ impl Default for MonitorArgs {
             patterns: Vec::new(),
             exclude_patterns: Vec::new(),
             pids: Vec::new(),
+            pid_netns: false,
             no_descendants: false,
             interval_ms: 1000,
             json: false,
@@ -1612,6 +1615,7 @@ struct RunContext {
     stats_interval_ms: u64,
     session_name: String,
     observer: Option<ProcessIdentity>,
+    network_namespace: Option<String>,
 }
 
 impl RunContext {
@@ -1666,6 +1670,7 @@ impl RunContext {
             stats_interval_ms: args.stats_interval_ms,
             session_name,
             observer: read_proc_stat(std::process::id()).map(|stat| stat.identity),
+            network_namespace: None,
         }
     }
 }
@@ -3054,6 +3059,49 @@ fn ancestry_chain_to_path(chain: &[(u32, String)]) -> String {
     out.join(",")
 }
 
+/// Select the observation namespace before any capture, resolver or output
+/// worker starts. New threads inherit it and /proc/net follows the observer.
+#[cfg(target_os = "linux")]
+fn enter_pid_network_namespace(pid: u32) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = format!("/proc/{pid}/ns/net");
+    let target = fs::File::open(&path)
+        .map_err(|error| format!("--pid-netns cannot open {path}: {error}"))?;
+    // Keep the kernel namespace object pinned across the comparison and setns,
+    // even if the numeric PID exits or moves to another namespace in between.
+    let selected = target
+        .metadata()
+        .map_err(|error| format!("--pid-netns cannot identify {path}: {error}"))?;
+    let current = || {
+        fs::metadata("/proc/thread-self/ns/net").map_err(|error| {
+            format!("--pid-netns cannot identify the observer's network namespace: {error}")
+        })
+    };
+    let matches = |ns: &fs::Metadata| ns.dev() == selected.dev() && ns.ino() == selected.ino();
+    if !matches(&current()?) {
+        // SAFETY: target owns a live namespace fd, and CLONE_NEWNET restricts
+        // the operation to the calling thread's network namespace.
+        if unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(format!(
+                "--pid-netns cannot enter the network namespace of PID {pid}: {} (requires permission to join the target network namespace)",
+                io::Error::last_os_error()
+            ));
+        }
+        if !matches(&current()?) {
+            return Err(format!(
+                "--pid-netns could not verify the network namespace of PID {pid}"
+            ));
+        }
+    }
+    Ok(format!("net:[{}]", selected.ino()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enter_pid_network_namespace(_pid: u32) -> Result<String, String> {
+    Err("--pid-netns requires Linux network namespaces".to_string())
+}
+
 fn check_monitor_backend(
     platform: &str,
     proc_root: &Path,
@@ -3210,19 +3258,25 @@ fn main() {
     }
 
     let args = cli.monitor;
-    let mut present_ipv6 =
-        check_monitor_backend(env::consts::OS, Path::new("/proc"), args.include_udp)
-            .unwrap_or_else(|error| {
-                if args.json {
-                    eprintln!(
-                        "{{\"type\":\"backend_unavailable\",\"message\":\"{}\"}}",
-                        escape_json(&error)
-                    );
-                } else {
-                    eprintln!("error: {error}");
-                }
-                std::process::exit(1);
-            });
+    let (network_namespace, mut present_ipv6) = args
+        .pid_netns
+        .then(|| enter_pid_network_namespace(args.pids[0]))
+        .transpose()
+        .and_then(|namespace| {
+            check_monitor_backend(env::consts::OS, Path::new("/proc"), args.include_udp)
+                .map(|tables| (namespace, tables))
+        })
+        .unwrap_or_else(|error| {
+            if args.json {
+                eprintln!(
+                    "{{\"type\":\"backend_unavailable\",\"message\":\"{}\"}}",
+                    escape_json(&error)
+                );
+            } else {
+                eprintln!("error: {error}");
+            }
+            std::process::exit(1);
+        });
     let provider_matcher = args.provider_matcher.clone();
 
     let color_enabled = resolve_color_mode(args.color);
@@ -3283,7 +3337,8 @@ fn main() {
     let mut retry_tracker = RetryTracker::new(args.retry_threshold, args.retry_window_ms);
 
     let resolved_log_format = log_format_for_output(args.json, args.log_format);
-    let run_ctx = RunContext::new(&args, domain_label, None);
+    let mut run_ctx = RunContext::new(&args, domain_label, None);
+    run_ctx.network_namespace = network_namespace;
     let log_writer =
         match open_log_writer(&args, &domain_label, resolved_log_format, &run_ctx.run_id) {
             Ok(writer) => writer,
@@ -3324,7 +3379,14 @@ fn main() {
     };
 
     if !args.no_banner {
-        banner(&args, domain_label, &domain_notes, style, &log_writer);
+        banner(
+            &args,
+            domain_label,
+            &domain_notes,
+            style,
+            &log_writer,
+            run_ctx.network_namespace.as_deref(),
+        );
     } else {
         // Banner suppressed: domain-mode notes (pcap fallback, PTR disabled) would be
         // invisible. Emit them on stderr so degradation is never silent; stdout stays a
@@ -4338,6 +4400,10 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
                 apply_config_value("no_descendants", "true", &mut args)?;
                 i += 1;
             }
+            "--pid-netns" => {
+                apply_config_value("pid_netns", "true", &mut args)?;
+                i += 1;
+            }
             "--interval-ms" => {
                 i += 1;
                 let value = require_value(argv, i, "--interval-ms")?;
@@ -4595,6 +4661,9 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
         }
     }
 
+    if args.pid_netns && args.pids.len() != 1 {
+        return Err("--pid-netns requires exactly one --pid target".to_string());
+    }
     if args.patterns.is_empty() && args.pids.is_empty() {
         args.patterns = default_patterns();
     }
@@ -5282,6 +5351,7 @@ fn monitor_option_indices(argv: &[String]) -> Vec<usize> {
                 | "--list-presets"
                 | "--no-config"
                 | "--no-descendants"
+                | "--pid-netns"
                 | "--json"
                 | "--summary-only"
                 | "--pcap"
@@ -5736,6 +5806,7 @@ OPTIONS:\n\
   --pattern <str>           Process name or cmdline substring to match (repeatable)\n\
   --exclude-pattern <str>   Exclude processes matching substring (repeatable)\n\
   --pid <pid>               Monitor a specific PID (repeatable)\n\
+  --pid-netns               Observe the network namespace of one --pid target (Linux)\n\
   --no-descendants          Do not include descendant processes\n\
   --interval-ms <ms>        Poll interval (default: 1000)\n\
   --json                    Emit JSON lines to stdout\n\
@@ -6155,6 +6226,7 @@ fn banner(
     notes: &[String],
     style: OutputStyle,
     log_writer: &Option<Arc<LogWriter>>,
+    network_namespace: Option<&str>,
 ) {
     let patterns = if args.patterns.is_empty() {
         "claude, codex, gemini".to_string()
@@ -6162,7 +6234,7 @@ fn banner(
         args.patterns.join(", ")
     };
     let headline = paint("rano", style.accent(), true, false, style.color);
-    let line = format!(
+    let mut line = format!(
         "{} patterns=[{}] interval={}ms json={} domain={} udp={} listening={} once={} sqlite={} stats={}ms log_file={} log_dir={}",
         headline,
         display_text(&patterns),
@@ -6194,6 +6266,9 @@ fn banner(
         ),
     );
 
+    if let Some(namespace) = network_namespace {
+        line.push_str(&format!(" network_namespace={namespace}"));
+    }
     if args.json {
         monitor_eprintln!("{}", strip_ansi(&line));
     } else {
@@ -11740,6 +11815,7 @@ fn effective_config_values(args: &MonitorArgs) -> BTreeMap<&'static str, String>
             ),
         ),
         ("no_descendants", args.no_descendants.to_string()),
+        ("pid_netns", args.pid_netns.to_string()),
         ("interval_ms", args.interval_ms.to_string()),
         ("json", args.json.to_string()),
         ("summary_only", args.summary_only.to_string()),
@@ -13924,6 +14000,12 @@ fn format_report_json(
         if let Some(host) = &session.host {
             out.push_str(&format!("    \"host\": \"{}\",\n", escape_json(host)));
         }
+        if let Some(namespace) = &session.network_namespace {
+            out.push_str(&format!(
+                "    \"network_namespace\": \"{}\",\n",
+                escape_json(namespace)
+            ));
+        }
         if let Some(user) = &session.user {
             out.push_str(&format!("    \"user\": \"{}\",\n", escape_json(user)));
         }
@@ -14172,6 +14254,9 @@ fn output_report_pretty(
         }
         if let Some(host) = &session.host {
             println!("  Host:     {}", display_text(host));
+        }
+        if let Some(namespace) = &session.network_namespace {
+            println!("  Network namespace: {}", display_text(namespace));
         }
         if let Some(user) = &session.user {
             println!("  User:     {}", display_text(user));
@@ -14605,6 +14690,7 @@ struct SessionInfo {
     start_ts: Option<String>,
     end_ts: Option<String>,
     host: Option<String>,
+    network_namespace: Option<String>,
     user: Option<String>,
     patterns: Option<String>,
     connects: Option<u64>,
@@ -15079,7 +15165,14 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
     // Imported archives may retain only the session ID and some metadata.
     // Use SQL NULL for an absent field, preserving the finalization guard below.
     let mut columns = [
-        "start_ts", "end_ts", "host", "user", "patterns", "connects", "closes",
+        "start_ts",
+        "end_ts",
+        "host",
+        "user",
+        "patterns",
+        "connects",
+        "closes",
+        "network_namespace",
     ];
     for column in &mut columns {
         if !column_exists(conn, "sessions", column)? {
@@ -15105,6 +15198,7 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
             patterns: row.get(5)?,
             connects: optional_count(6)?,
             closes: optional_count(7)?,
+            network_namespace: row.get(8)?,
             sqlite: None,
             observation: None,
         })
@@ -15895,6 +15989,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     // Phase 3: indexes and views (safe now that all columns exist).
     ensure_column(conn, "sessions", "observer_pid", "INTEGER")?;
     ensure_column(conn, "sessions", "observer_start_time", "TEXT")?;
+    ensure_column(conn, "sessions", "network_namespace", "TEXT")?;
     ensure_column(conn, "sessions", "last_poll_ts", "TEXT")?;
     ensure_column(conn, "sessions", "active_at_poll", "INTEGER")?;
     ensure_column(conn, "sessions", "poll_valid", "INTEGER")?;
@@ -16016,8 +16111,8 @@ fn configure_query_connection(conn: &Connection) -> rusqlite::Result<()> {
 }
 fn insert_session(conn: &mut Connection, ctx: &RunContext) -> rusqlite::Result<()> {
     let changed = conn.execute(
-        "INSERT INTO sessions (run_id, start_ts, host, user, patterns, domain_mode, args, interval_ms, stats_interval_ms, session_name, observer_pid, observer_start_time)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO sessions (run_id, start_ts, host, user, patterns, domain_mode, args, interval_ms, stats_interval_ms, session_name, observer_pid, observer_start_time, network_namespace)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             &ctx.run_id,
             &ctx.start_ts,
@@ -16031,6 +16126,7 @@ fn insert_session(conn: &mut Connection, ctx: &RunContext) -> rusqlite::Result<(
             &ctx.session_name,
             ctx.observer.map(|identity| identity.pid),
             ctx.observer.map(|identity| identity.start_time.to_string()),
+            &ctx.network_namespace,
         ],
     )?;
     expect_single_row(changed)

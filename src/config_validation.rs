@@ -19,6 +19,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "pattern",
     "exclude_pattern",
     "pid",
+    "pid_netns",
     "no_descendants",
     "interval_ms",
     "json",

@@ -292,7 +292,7 @@ assert defaults['effective']['pattern']==['claude','codex','gemini'],'wrong defa
 assert defaults['introspection_redacted'] is True,'masking policy omitted'
 schema={
  'pattern':['first','second'],'exclude_pattern':['ignore-a','ignore-b'],'pid':[4294967295],
- 'no_descendants':True,'interval_ms':17,'json':True,'summary_only':False,'pcap':False,'domain_mode':'ptr',
+ 'pid_netns':True,'no_descendants':True,'interval_ms':17,'json':True,'summary_only':False,'pcap':False,'domain_mode':'ptr',
  'no_dns':True,'include_udp':True,'include_listening':True,'show_ancestry':True,
  'log_file':str(root/'schema.jsonl'),'log_dir':str(root/'schema-logs'),'log_format':'json','once':True,
  'color':'never','sqlite':str(root/'schema.sqlite'),'no_sqlite':True,'db_batch_size':3,'db_flush_ms':7,
