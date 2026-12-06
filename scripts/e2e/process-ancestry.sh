@@ -1924,7 +1924,7 @@ source.write_text(r'''
 #include <sys/syscall.h>
 #include <unistd.h>
 static ssize_t (*next_readlink)(const char *,char *,size_t);
-static int paused,recovery_paused;
+static int paused,retried,recovery_paused;
 __attribute__((constructor)) static void initialize(void) {
     next_readlink=dlsym(RTLD_NEXT,"readlink");
 }
@@ -1941,13 +1941,16 @@ ssize_t readlink(const char *path,char *buffer,size_t size) {
     const char *fail=getenv("RANO_TEST_FD_FAIL");
     if (fail && low && !strcmp(path,low) && !access(fail,F_OK)) {
         mark(getenv("RANO_TEST_FD_FAIL_PROBE"),'F');
-        errno=EACCES;
+        errno=getenv("RANO_TEST_FD_ENOENT") ? ENOENT : EACCES;
         return -1;
     }
     int selected=armed && !access(armed,F_OK);
     if (selected && low && !strcmp(path,low)) {
         if (!paused) mark(getenv("RANO_TEST_FD_LOW_PROBE"),'L');
-        else if (!recovery_paused) {
+        else if (getenv("RANO_TEST_FD_RETRY") && !retried) {
+            // Let the candidate finish its immediate ownership recapture.
+            retried=1;mark(getenv("RANO_TEST_FD_RETRY_PROBE"),'S');
+        } else if (!recovery_paused) {
             recovery_paused=1;
             const char *recover=getenv("RANO_TEST_FD_RECOVERY_RELEASE");
             mark(getenv("RANO_TEST_FD_RECOVERY_PROBE"),'R');
@@ -1961,6 +1964,9 @@ ssize_t readlink(const char *path,char *buffer,size_t size) {
     }
     ssize_t result=next_readlink(path,buffer,size);
     int saved=errno;
+    const char *peer=getenv("RANO_TEST_FD_PEER");
+    if (selected && !paused && peer && !strcmp(path,peer) && result>0)
+        mark(getenv("RANO_TEST_FD_PEER_PROBE"),'P');
     if (is_high) mark(getenv("RANO_TEST_FD_RESULT"),result<0 && saved==ENOENT ? 'N' : 'X');
     errno=saved;
     return result;
@@ -1977,6 +1983,15 @@ server=socket.socket();server.bind(('127.0.0.1',0));server.listen()
 original=socket.create_connection(server.getsockname());peer,_=server.accept();server.close()
 os.dup2(original.fileno(),100);original.close();client=socket.socket(fileno=100)
 progress=0;moved=False;extra=[]
+custodian=None
+if 'retain-original' in sys.argv:
+    # The socket table must still contain the old endpoints after this
+    # selected process drops them. Its child is outside --no-descendants.
+    receiver,notifier=os.pipe()
+    custodian=os.fork()
+    if custodian==0:
+        os.close(notifier);os.read(receiver,1);os._exit(0)
+    os.close(receiver)
 def proof():
     global progress
     client.sendall(b'held');assert peer.recv(4)==b'held'
@@ -1991,6 +2006,7 @@ def state(kind):
     return {'kind':kind,'pid':os.getpid(),'start_time':fields[19],
         'tasks':sorted(map(int,os.listdir('/proc/self/task'))),'low_fd':low,
         'fd':None if client is None else client.fileno(),
+        'peer_fd':None if peer is None else peer.fileno(),'custodian':custodian,
         'inodes':[os.readlink('/proc/self/fd/%d'%sock.fileno())[8:-1] for sock in sockets],
         'endpoints':[[*sock.getsockname(),*sock.getpeername()] for sock in sockets],
         'payload_roundtrips':progress}
@@ -2002,10 +2018,15 @@ try:
             assert not moved and client.fileno()==100
             os.dup2(100,low);os.close(client.detach());client=socket.socket(fileno=low);moved=True
             proof()
-        elif command=='extra':
+        elif command in ('extra','replace'):
             listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
             other_client=socket.create_connection(listener.getsockname());other_peer,_=listener.accept()
-            listener.close();extra.append((other_client,other_peer));proof()
+            listener.close()
+            if command=='replace':
+                assert custodian is not None
+                client.close();peer.close();client=other_client;peer=other_peer
+            else:extra.append((other_client,other_peer))
+            proof()
         elif command=='proof':proof()
         elif command=='close':
             client.close();peer.close();client=None;peer=None
@@ -2020,15 +2041,19 @@ finally:
     for pair in extra:
         for sock in pair:sock.close()
     if not moved:os.close(low)
+    if custodian is not None:os.close(notifier);os.waitpid(custodian,0)
 '''
 
-def exercise(executable,label,repaired):
+def exercise(executable,label,outcome,replace=False):
+    preserves=outcome!='false-close'
+    retries=outcome=='recaptured'
+    incomplete=outcome=='incomplete'
     executable=str(Path(executable).resolve(strict=True))
     case=root/label;case.mkdir();database=case/'events.sqlite'
-    holder=subprocess.Popen(['python3','-u','-c',holder_code,'claude'],executable=sys.executable,
+    holder=subprocess.Popen(['python3','-u','-c',holder_code,'claude',*(['retain-original'] if replace else [])],executable=sys.executable,
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
     monitor=None;release=case/'release';recovery_release=case/'recovery-release'
-    result={'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),'repaired':repaired}
+    result={'binary_sha256':hashlib.sha256(Path(executable).read_bytes()).hexdigest(),'expected_outcome':outcome}
     def receive():
         assert select.select([holder.stdout],[],[],10)[0], f'{label}: holder did not respond'
         line=holder.stdout.readline();assert line, f'{label}: holder exited unexpectedly'
@@ -2063,6 +2088,11 @@ def exercise(executable,label,repaired):
             RANO_TEST_FD_LOW_PROBE=str(low_probe),RANO_TEST_FD_HIGH_PROBE=str(high_probe),
             RANO_TEST_FD_RESULT=str(readlink_result),RANO_TEST_FD_RELEASE=str(release),
             RANO_TEST_FD_RECOVERY_PROBE=str(recovery_probe),RANO_TEST_FD_RECOVERY_RELEASE=str(recovery_release))
+        if retries:
+            environment.update(RANO_TEST_FD_RETRY='1',RANO_TEST_FD_RETRY_PROBE=str(case/'retry-probe'))
+        if replace:
+            environment.update(RANO_TEST_FD_PEER=f'/proc/{holder.pid}/task/{holder.pid}/fd/{ready["peer_fd"]}',
+                RANO_TEST_FD_PEER_PROBE=str(case/'peer-probe'))
         argv=[executable,'--no-config','--pid',str(holder.pid),'--no-descendants','--no-dns',
             '--no-banner','--json','--interval-ms','100','--stats-interval-ms','0',
             '--db-batch-size','1','--db-flush-ms','10','--sqlite',str(database),
@@ -2075,22 +2105,36 @@ def exercise(executable,label,repaired):
             armed.write_text('pause one read of the old socket descriptor')
             wait_until(lambda:high_probe.exists(),'socket readlink barrier')
             assert low_probe.exists() and low_probe.read_text(), 'destination FD was not scanned first'
-            moved=command('move');result['moved']=moved
-            for key in ['start_time','tasks','inodes','endpoints']:assert moved[key]==ready[key], key
-            assert moved['fd']==ready['low_fd'] and moved['payload_roundtrips']>ready['payload_roundtrips']
+            prior_poll=poll()[0]
+            moved=command('replace' if replace else 'move');result['moved']=moved
+            for key in ['start_time','tasks']:assert moved[key]==ready[key], key
+            assert moved['payload_roundtrips']>ready['payload_roundtrips']
+            if replace:
+                assert (case/'peer-probe').read_text(), 'old peer was not read before the barrier'
+                assert set(moved['inodes']).isdisjoint(ready['inodes'])
+                for field,inode in zip(('fd','peer_fd'),ready['inodes']):
+                    assert os.readlink(f'/proc/{ready["custodian"]}/fd/{ready[field]}')==f'socket:[{inode}]'
+            else:
+                assert moved['fd']==ready['low_fd'] and moved['inodes']==ready['inodes']
+                assert moved['endpoints']==ready['endpoints']
             release.write_text('resume actual kernel readlink')
             wait_until(lambda:readlink_result.exists() and recovery_probe.exists(),'next scan after actual ENOENT')
             assert readlink_result.read_text()=='N', 'original FD did not vanish during inspection'
             # Hold the following scan so the preceding poll's completeness and
             # active count cannot be replaced before their durable inspection.
-            expected_poll=(2,0) if repaired else (1,1)
-            wait_until(lambda:poll()[1:]==expected_poll,'the descriptor-race poll receipt')
-            assert len(events('connect'))==2 and len(events('close'))==(0 if repaired else 1)
+            expected_poll=(2,int(not incomplete)) if preserves else (1,1)
+            wait_until(lambda:poll()[0]!=prior_poll and poll()[1:]==expected_poll,'the descriptor-race poll receipt')
+            if retries:assert (case/'retry-probe').read_text()=='S'
+            expected_race_closes=2 if replace else int(not preserves)
+            assert len(events('connect'))==(4 if replace else 2) and len(events('close'))==expected_race_closes
+            if replace:
+                assert {json.loads(row['ownership_json'])['inode'] for row in events('close')}==set(ready['inodes'])
             early_alerts=[row for row in records(case/'stdout.jsonl') if row.get('type')=='alert']
-            assert len(early_alerts)==(0 if repaired else 1), 'held socket emitted a duration alert'
+            assert len(early_alerts)==expected_race_closes, 'duration alerts differ from actual episode closes'
             result['race_poll']=poll();result['alerts_before_real_close']=early_alerts
             recovery_release.write_text('permit a stable ownership scan')
-            wait_until(lambda:poll()[1:]==(2,1) and len(events('connect'))==(2 if repaired else 3),
+            expected_count=4 if replace else (2 if preserves else 3)
+            wait_until(lambda:poll()[1:]==(2,1) and len(events('connect'))==expected_count,
                 'complete scan after relocation')
             # Pause only the observer while proving continued payload progress
             # and making the true close occur wholly before its next scan.
@@ -2098,20 +2142,19 @@ def exercise(executable,label,repaired):
             wait_until(lambda:Path(f'/proc/{monitor.pid}/stat').read_text().rsplit(')',1)[1].split()[0]=='T',
                 'observer pause before true close')
             proof=command('proof');result['proof_after_recovery']=proof
-            for key in ['start_time','tasks','inodes','endpoints']:assert proof[key]==ready[key], key
+            for key in ['start_time','tasks','inodes','endpoints']:assert proof[key]==moved[key], key
             assert proof['payload_roundtrips']>moved['payload_roundtrips']
             closed=command('close');result['real_close']=closed
             assert not closed['inodes'] and not closed['endpoints']
             monitor.send_signal(signal.SIGCONT)
-            expected_count=2 if repaired else 3
             wait_until(lambda:len(events('close'))==expected_count and poll()[1:]==(0,1),'genuine socket closure')
             monitor.send_signal(signal.SIGTERM);monitor.wait(timeout=10)
         live=records(case/'stdout.jsonl');summaries=[row['summary'] for row in live if 'summary' in row]
         assert len(summaries)==1
         summary=summaries[0];result.update(summary=summary,exit_code=monitor.returncode)
         assert (summary['connects'],summary['closes'],summary['active'],summary['peak_active'])==(expected_count,expected_count,0,2), summary
-        assert (summary['incomplete_polls'],summary['observation_errors'])==((1,1) if repaired else (0,0)), summary
-        assert summary['observation_failed']==repaired and monitor.returncode==(1 if repaired else 0)
+        assert (summary['incomplete_polls'],summary['observation_errors'])==(int(incomplete),int(incomplete)), summary
+        assert summary['observation_failed']==incomplete and monitor.returncode==int(incomplete)
         assert not summary['log_failed'] and not summary['stdout_failed']
         durable=summary['sqlite'];row_count=expected_count*2
         assert (durable['observed'],durable['persisted'],durable['queue_lost'],durable['write_lost'],durable['metadata_lost'])==(row_count,row_count,0,0,0) and not durable['failed']
@@ -2123,7 +2166,7 @@ def exercise(executable,label,repaired):
         for row in observed:
             owner=json.loads(row['ownership_json'])
             assert row['pid']==owner['pid']==owner['root_pid']==holder.pid
-            assert owner['inode'] in ready['inodes'] and row['provider']=='anthropic'
+            assert owner['inode'] in ready['inodes']+moved['inodes'] and row['provider']=='anthropic'
             episodes.setdefault(owner['observation_id'],[]).append(row['event'])
         assert len(episodes)==expected_count and all(events==['connect','close'] for events in episodes.values())
         with sqlite3.connect(database) as conn:
@@ -2134,19 +2177,20 @@ def exercise(executable,label,repaired):
             session=conn.execute('SELECT end_ts,connects,closes,active_at_poll,poll_valid FROM sessions').fetchone()
             assert session[0] and session[1:]==(expected_count,expected_count,0,1), session
             health=conn.execute('SELECT polls,incomplete_polls,observation_errors,failed FROM session_observation_outcomes').fetchone()
-            assert health==(summary['polls'],summary['incomplete_polls'],summary['observation_errors'],int(repaired))
+            assert health==(summary['polls'],summary['incomplete_polls'],summary['observation_errors'],int(incomplete))
             assert conn.execute('SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed FROM session_sqlite_outcomes').fetchone()==(row_count,row_count,0,0,0,0)
             assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
         report=subprocess.run([executable,'report','--sqlite',str(database),'--latest','--json'],capture_output=True,text=True,timeout=10)
         (case/'report.json').write_text(report.stdout);(case/'report.stderr').write_text(report.stderr)
         assert report.returncode==0
         report=json.loads(report.stdout);observation=report['session']['observation']
-        assert observation['failed']==repaired and observation['polls']==summary['polls']
+        assert observation['failed']==incomplete and observation['polls']==summary['polls']
         assert (observation['incomplete_polls'],observation['observation_errors'])==(summary['incomplete_polls'],summary['observation_errors'])
         assert (report['summary']['connects'],report['summary']['closes'],report['summary']['duration_samples'])==(expected_count,expected_count,expected_count)
         result['passed']=True;(case/'result.json').write_text(json.dumps(result,indent=2))
-        detail=('preserved held episode, reported incomplete poll, recovered and observed genuine closes'
-            if repaired else 'same usable socket falsely closed/reopened with a duration alert and healthy success')
+        detail={'recaptured':'fresh complete ownership scan, exact socket episodes and healthy final receipts',
+            'incomplete':'held episode preserved but one recoverable FD race made the full session incomplete',
+            'false-close':'same usable socket falsely closed/reopened with a duration alert and healthy success'}[outcome]
         print(f'  PASS {label}: {detail}',flush=True)
     except BaseException as error:
         result['failure']=str(error);(case/'result.json').write_text(json.dumps(result,indent=2));raise
@@ -2204,6 +2248,31 @@ def exercise_partial(executable,label,repaired):
         assert os.readlink(unrelated)=='/dev/null', 'failure must affect an unrelated non-socket descriptor'
         environment=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_FD_LOW=unrelated,
             RANO_TEST_FD_FAIL=str(failure),RANO_TEST_FD_FAIL_PROBE=str(probe))
+        if repaired:
+            # One invocation supplies one poll; count the actual link reads
+            # to distinguish a bounded retry from an unbounded rescan or an
+            # unnecessary retry on a permission failure.
+            for fault,attempts in [('ENOENT',2),('EACCES',1)]:
+                single=case/f'once-{fault}';single.mkdir()
+                marker=single/'armed';marker.touch()
+                reads=single/'reads';db=single/'events.sqlite'
+                env=dict(environment,RANO_TEST_FD_FAIL=str(marker),RANO_TEST_FD_FAIL_PROBE=str(reads))
+                if fault=='ENOENT':env['RANO_TEST_FD_ENOENT']='1'
+                run=subprocess.run([executable,'--no-config','--pid',str(holder.pid),'--no-descendants',
+                    '--no-dns','--no-banner','--once','--json','--sqlite',str(db)],
+                    env=env,text=True,capture_output=True,timeout=10)
+                (single/'stdout.jsonl').write_text(run.stdout);(single/'stderr').write_text(run.stderr)
+                assert reads.read_text()=='F'*attempts and run.returncode==1, (fault,run.stderr)
+                rows=list(map(json.loads,run.stdout.splitlines()))
+                summary=next(row['summary'] for row in rows if 'summary' in row)
+                assert summary['observation_failed'] and summary['polls']==summary['incomplete_polls']==1
+                assert summary['observation_errors']>=1 and summary['peak_active']==0
+                assert (summary['connects'],summary['closes'],summary['sqlite']['persisted'])==(2,0,2)
+                with sqlite3.connect(db) as conn:
+                    known={json.loads(row[0])['inode'] for row in conn.execute("SELECT ownership_json FROM events WHERE event='connect'")}
+                    assert known==set(ready['inodes'])
+                    assert conn.execute('SELECT polls,incomplete_polls,failed FROM session_observation_outcomes').fetchone()==(1,1,1)
+                    assert conn.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()==(2,0)
         argv=[executable,'--no-config','--pid',str(holder.pid),'--no-descendants','--no-dns',
             '--no-banner','--json','--interval-ms','100','--stats-interval-ms','0',
             '--db-batch-size','1','--db-flush-ms','10','--sqlite',str(database),
@@ -2290,8 +2359,11 @@ def exercise_partial(executable,label,repaired):
         holder.stdin.close();holder.stdout.close();holder.stderr.close()
 
 baseline=os.environ.get('RANO_FD_RELOCATION_BASELINE')
-if baseline:exercise(baseline,'baseline-fd-relocation',False)
-exercise(sys.argv[1],'candidate-fd-relocation',True)
+if baseline:exercise(baseline,'baseline-fd-relocation','false-close')
+incumbent=os.environ.get('RANO_FD_RECAPTURE_BASELINE')
+if incumbent:exercise(incumbent,'incumbent-fd-relocation','incomplete')
+exercise(sys.argv[1],'candidate-fd-relocation','recaptured')
+exercise(sys.argv[1],'candidate-replaced-sockets','recaptured',replace=True)
 partial_baseline=os.environ.get('RANO_PARTIAL_FD_BASELINE')
 if partial_baseline:exercise_partial(partial_baseline,'baseline-partial-fds',False)
 exercise_partial(sys.argv[1],'candidate-partial-fds',True)

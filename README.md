@@ -158,7 +158,12 @@ do not make the surviving workers unobservable.
 An explicit nonleader thread ID keeps its narrower, single-thread descriptor
 scope. Detected task changes or inaccessible tables make the poll incomplete;
 earlier socket episodes remain open until a later complete observation can
-establish their closure. Successfully read sockets can still create new events
+establish their closure. If the only interruption is a descriptor that vanishes
+between enumeration and inspection, rano rescans all selected tasks of that
+process once in the same poll. A complete second scan with the same task
+identities and states supplies the socket evidence, including sockets moved
+to a different descriptor slot. Further churn still marks the poll incomplete.
+Successfully read sockets can still create new events
 during an incomplete descriptor scan, provided their process and supporting
 thread identities remain verified. An unreadable unrelated descriptor therefore
 does not hide every other socket in the process. Uncertain process, ancestry or

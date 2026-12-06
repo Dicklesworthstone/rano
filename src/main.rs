@@ -9276,10 +9276,56 @@ fn scan_process_task_inodes(
     own_namespace: &io::Result<PathBuf>,
     mut inspect_task: impl FnMut(&Path, u32) -> Option<TaskStat>,
 ) -> (HashSet<u64>, Vec<String>) {
-    let mut errors = Vec::new();
+    let mut scan = || capture_process_fds(process_dir, pid, own_namespace, &mut inspect_task);
+    let first = scan();
+    first.finish(pid, scan)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct ProcessFdSample {
+    inodes: HashSet<u64>,
+    verified_tasks: HashMap<ProcessIdentity, bool>, // true for terminal tasks
+    failures: Vec<String>,
+    vanished_fds: Vec<String>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl ProcessFdSample {
+    fn finish(mut self, pid: u32, rescan: impl FnOnce() -> Self) -> (HashSet<u64>, Vec<String>) {
+        if self.failures.is_empty() && !self.vanished_fds.is_empty() {
+            // A socket can move to a slot or private task table visited earlier.
+            // Recapture the whole selected process once. Mixing the two sets of
+            // positives could invent concurrency between sockets that replaced
+            // each other, so publish only the later sample.
+            let previous_tasks = self.verified_tasks;
+            self = rescan();
+            if self.failures.is_empty() && self.verified_tasks != previous_tasks {
+                self.failures.push(format!(
+                    "PID {pid} tasks changed between descriptor scans; socket observations incomplete"
+                ));
+            }
+        }
+        self.failures.append(&mut self.vanished_fds);
+        (self.inodes, self.failures)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_process_fds(
+    process_dir: &Path,
+    pid: u32,
+    own_namespace: &io::Result<PathBuf>,
+    inspect_task: &mut impl FnMut(&Path, u32) -> Option<TaskStat>,
+) -> ProcessFdSample {
+    let mut sample = ProcessFdSample::default();
+    let errors = &mut sample.failures;
     let tasks = match process_task_ids(process_dir, pid) {
         Ok(tasks) => tasks,
-        Err(error) => return (HashSet::new(), vec![error]),
+        Err(error) => {
+            errors.push(error);
+            return sample;
+        }
     };
     let mut observed_tasks = Vec::new();
     // Retain only one supporting task per distinct inode, even when thousands
@@ -9341,7 +9387,8 @@ fn scan_process_task_inodes(
                 continue;
             }
         };
-        let (task_inodes, fd_errors) = scan_task_fd_inodes(&fd_dir, entries);
+        let (task_inodes, fd_errors) =
+            scan_task_fd_inodes(&fd_dir, entries, &mut sample.vanished_fds);
         errors.extend(fd_errors);
         if inspect_task(&task_dir, *tid)
             .is_none_or(|stat| stat.process.identity != before.process.identity || stat.terminal)
@@ -9365,7 +9412,6 @@ fn scan_process_task_inodes(
         )),
         Err(error) => errors.push(error),
     }
-    let mut verified_tasks = HashSet::new();
     for (task_dir, before, was_terminal) in observed_tasks {
         if inspect_task(&task_dir, before.pid)
             .is_none_or(|stat| stat.process.identity != before || (!was_terminal && stat.terminal))
@@ -9375,20 +9421,21 @@ fn scan_process_task_inodes(
                 before.pid
             ));
         } else {
-            verified_tasks.insert(before);
+            sample.verified_tasks.insert(before, was_terminal);
         }
     }
-    let inodes = inode_tasks
+    sample.inodes = inode_tasks
         .into_iter()
-        .filter_map(|(inode, task)| verified_tasks.contains(&task).then_some(inode))
+        .filter_map(|(inode, task)| sample.verified_tasks.contains_key(&task).then_some(inode))
         .collect();
-    (inodes, errors)
+    sample
 }
 
 #[cfg(not(target_os = "macos"))]
 fn scan_task_fd_inodes(
     fd_dir: &Path,
     entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+    vanished_fds: &mut Vec<String>,
 ) -> (Vec<u64>, Vec<String>) {
     let mut inodes = Vec::new();
     let mut errors = Vec::new();
@@ -9410,7 +9457,7 @@ fn scan_task_fd_inodes(
                 // An enumerated fd can be moved to an already scanned slot or
                 // task while its socket remains open. Missing that link is
                 // incomplete ownership evidence, not proof of socket closure.
-                errors.push(format!(
+                vanished_fds.push(format!(
                     "descriptor {} disappeared during fd scan; socket observations incomplete: {}",
                     entry.path().display(),
                     error
@@ -19123,12 +19170,13 @@ mod tests {
             }
             Ok(entry)
         });
-        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, entries);
+        let mut interrupted = ProcessFdSample::default();
+        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, entries, &mut interrupted.vanished_fds);
         assert_eq!(inodes, [202]);
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("descriptor"));
-        assert!(errors[0].contains("100"));
-        assert!(errors[0].contains("disappeared during fd scan"));
+        assert!(errors.is_empty());
+        assert_eq!(interrupted.vanished_fds.len(), 1);
+        assert!(interrupted.vanished_fds[0].contains("100 disappeared during fd scan"));
+        interrupted.inodes.extend(inodes);
         assert_eq!(
             fs::read_link(&destination).unwrap(),
             PathBuf::from("socket:[101]")
@@ -19137,16 +19185,62 @@ mod tests {
         // A subsequent coherent scan recovers the same two socket identities.
         // Removing one link before enumeration is a real absence, and must
         // remain a complete scan so genuine closures are not suppressed.
-        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, fs::read_dir(&fd_dir).unwrap());
-        assert_eq!(
-            inodes.into_iter().collect::<HashSet<_>>(),
-            HashSet::from([101, 202])
-        );
+        let stable_scan = || {
+            let mut sample = ProcessFdSample::default();
+            let (inodes, errors) = scan_task_fd_inodes(
+                &fd_dir,
+                fs::read_dir(&fd_dir).unwrap(),
+                &mut sample.vanished_fds,
+            );
+            sample.inodes.extend(inodes);
+            sample.failures = errors;
+            sample
+        };
+        let (inodes, errors) = interrupted.finish(42, stable_scan);
+        assert_eq!(inodes, HashSet::from([101, 202]));
         assert!(errors.is_empty(), "{errors:?}");
         fs::rename(&destination, directory.join("closed-socket")).unwrap();
-        let (inodes, errors) = scan_task_fd_inodes(&fd_dir, fs::read_dir(&fd_dir).unwrap());
-        assert_eq!(inodes, [202]);
+        let (inodes, errors) = stable_scan().finish(42, || panic!("complete scan retried"));
+        assert_eq!(inodes, HashSet::from([202]));
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn descriptor_recapture_preserves_failures_and_replaces_provisional_evidence() {
+        let task = |start_time| ProcessIdentity {
+            pid: 42,
+            start_time,
+        };
+        let first = || ProcessFdSample {
+            inodes: HashSet::from([101]),
+            verified_tasks: HashMap::from([(task(1), false)]),
+            failures: Vec::new(),
+            vanished_fds: vec!["disappeared".into()],
+        };
+        let mut mixed = first();
+        mixed.failures.push("permission denied".into());
+        let (inodes, errors) = mixed.finish(42, || panic!("access failure retried"));
+        assert_eq!(inodes, HashSet::from([101]));
+        assert_eq!(errors, ["permission denied", "disappeared"]);
+
+        let (inodes, errors) = first().finish(42, || ProcessFdSample {
+            inodes: HashSet::from([202]),
+            ..first()
+        });
+        assert_eq!(inodes, HashSet::from([202]));
+        assert_eq!(errors, ["disappeared"]);
+
+        for (identity, terminal) in [(task(1), true), (task(2), false)] {
+            let (inodes, errors) = first().finish(42, || ProcessFdSample {
+                inodes: HashSet::new(),
+                verified_tasks: HashMap::from([(identity, terminal)]),
+                ..ProcessFdSample::default()
+            });
+            assert!(inodes.is_empty());
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("tasks changed between descriptor scans"));
+        }
     }
 
     #[test]
