@@ -3633,6 +3633,9 @@ fn main() {
                 .source
                 .map(pcap_capture::DomainSource::label);
             let evidence_json = format_domain_evidence_json(&domain_evidence);
+            // An exec can retain the socket, PID, start time and provider. Use
+            // the argv from this verified sample for later events in the episode.
+            let cmdline = command_lines.observed(identity, meta, args.redact_cmdline);
 
             if !active.contains_key(&key) {
                 let observation_id = format!(
@@ -3650,8 +3653,6 @@ fn main() {
                     (None, None)
                 };
 
-                // Durable sinks get the masked cmdline; display keeps the original.
-                let cmdline = command_lines.observed(identity, meta, args.redact_cmdline);
                 let ownership_json = format_socket_ownership_json(
                     entry.inode,
                     identity,
@@ -3786,6 +3787,8 @@ fn main() {
             } else if let Some(info) = active.get_mut(&key) {
                 info.last_seen = now;
                 info.last_observed_poll = stats.polls;
+                info.comm.clone_from(&meta.comm);
+                info.cmdline.clone_from(cmdline);
                 info.socket_owners.clone_from(owners);
                 info.socket_state.clone_from(&entry.state);
                 let association_changed =

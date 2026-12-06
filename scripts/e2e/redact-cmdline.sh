@@ -17,6 +17,7 @@ import csv
 import io
 import json
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -164,6 +165,84 @@ for mode in ['secrets', 'off', 'all', 'audit']:
         if monitor is not None and monitor.poll() is None:
             monitor.send_signal(signal.SIGINT); monitor.wait(timeout=20)
         holder.terminate(); holder.wait(timeout=5)
+
+if sys.platform.startswith('linux'):
+    # exec keeps the original TCP socket. A new listener is positive proof that
+    # the monitor sampled the replacement process before we close that socket.
+    case = root / 'inherited'
+    case.mkdir()
+    (case / 'holder.py').write_text("""
+import os, socket, sys
+from pathlib import Path
+stage = sys.argv[2]
+Path('/proc/self/comm').write_text('owner-' + stage)
+if stage == 'first':
+    conn = socket.create_connection(('127.0.0.1', int(sys.argv[1])))
+    conn.set_inheritable(True)
+    os.environ['HELD_SOCKET'] = str(conn.fileno())
+    input()
+    os.execv(sys.executable, ['python3', 'holder.py', sys.argv[1],
+             'second', 'claude', '--password', 'second test credential'])
+conn = socket.socket(fileno=int(os.environ['HELD_SOCKET']))
+marker = socket.socket()
+marker.bind(('127.0.0.1', 0))
+marker.listen()
+input()
+conn.close()
+input()
+""")
+    with socket.socket() as server:
+        server.bind(('127.0.0.1', 0))
+        server.listen()
+        holder = subprocess.Popen(
+            ['python3', 'holder.py', str(server.getsockname()[1]), 'first',
+             'claude', '--password', 'first test credential'],
+            executable=sys.executable, cwd=case, stdin=subprocess.PIPE, text=True)
+        monitor = None
+        try:
+            database, live, log = [case / name for name in ('events.sqlite', 'live.jsonl', 'log.jsonl')]
+            command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
+                       '--pattern', root.name + '-unmatched', '--interval-ms', '20', '--no-dns',
+                       '--no-banner', '--json', '--include-listening', '--redact-cmdline', 'secrets',
+                       '--sqlite', str(database), '--log-file', str(log), '--log-format', 'json']
+            with live.open('w') as stdout, (case / 'stderr').open('w') as stderr:
+                monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+                await_event(live, 'connect', monitor)
+                holder.stdin.write('\n'); holder.stdin.flush()
+                await_event(live, 'listen', monitor)
+                holder.stdin.write('\n'); holder.stdin.flush()
+                await_event(live, 'close', monitor)
+                monitor.send_signal(signal.SIGINT)
+                status = monitor.wait(timeout=20)
+            # A sample racing the exec may be rejected. Later positive samples
+            # must still update the retained episode and reach all three sinks.
+            summary = read_records(live)[-1]['summary']
+            assert status == int(summary['incomplete_polls'] > 0)
+            assert summary['sqlite']['persisted'] == 3 and not summary['sqlite']['failed']
+            if status:
+                diagnostics = (json.loads(line) for line in (case / 'stderr').read_text().splitlines()
+                               if line.startswith('{'))
+                errors = [e for e in diagnostics if e.get('type') == 'observation_error']
+                assert errors and all(f'tracked PID {holder.pid}:' in e['message'] for e in errors)
+            with sqlite3.connect(database) as conn:
+                conn.row_factory = sqlite3.Row
+                stored = conn.execute('SELECT * FROM events ORDER BY id').fetchall()
+            for records, durable in [(read_records(live), False), (read_records(log), True), (stored, True)]:
+                events = [r for r in records if 'event' in r.keys() and r['event'] in ('connect', 'close')]
+                assert [r['event'] for r in events] == ['connect', 'close'], 'inherited socket episode split'
+                owners = [json.loads(r['ownership_json']) for r in events]
+                assert owners[0]['observation_id'] == owners[1]['observation_id']
+                assert owners[0]['inode'] == owners[1]['inode']
+                for record, stage in zip(events, ('first', 'second')):
+                    assert record['pid'] == holder.pid and record['provider'] == 'anthropic'
+                    assert record['comm'] == 'owner-' + stage, f"stale {record['event']} comm: {record['comm']}"
+                    credential = '<redacted>' if durable else stage + ' test credential'
+                    assert record['cmdline'].endswith(f'{stage} claude --password {credential}'), 'wrong sampled argv'
+            print('  PASS inherited socket: stable episode, sampled process name and argv, durable redaction')
+        finally:
+            if monitor is not None and monitor.poll() is None:
+                monitor.send_signal(signal.SIGINT); monitor.wait(timeout=20)
+            holder.terminate(); holder.wait(timeout=5)
 PY
 
 e2e_section "Summary"
