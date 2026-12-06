@@ -64,17 +64,20 @@ def tls_records(hello, cuts):
         start = end
     return bytes(result)
 
-def dns_reply(name, address, ttl=300):
+def dns_question(name):
     encoded = b''.join(bytes([len(label)]) + label.encode('ascii') for label in name.split('.')) + b'\0'
-    message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + encoded
-               + struct.pack('!HH', 1, 1) + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, ttl, 4)
+    return encoded + struct.pack('!HH', 1, 1)
+
+def dns_reply(name, address, ttl=300):
+    message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + dns_question(name)
+               + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, ttl, 4)
                + socket.inet_aton(address))
     return struct.pack('!H', len(message)) + message
 
-def tcp_frame(flow, sequence, payload=b'', flags=0x18):
+def tcp_frame(flow, sequence, payload=b'', flags=0x18, *, ack=0):
     source, source_port, destination, destination_port = flow
     transport = (struct.pack('!HHIIBBHHH', source_port, destination_port, sequence & 0xffffffff,
-                             0, 0x50, flags, 65535, 0, 0) + payload)
+                             ack & 0xffffffff, 0x50, flags, 65535, 0, 0) + payload)
     ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(transport), 1, 0x4000, 64, 6, 0,
                      socket.inet_aton(source), socket.inet_aton(destination))
     return bytes(12) + b'\x08\x00' + ip + transport
@@ -227,6 +230,38 @@ try:
     split_dns = segmented(dns_flow, reply + extra, [1, 11, len(reply) + 1])
     dns_fixture = capture('split-dns', split_dns)
     observe('split-dns', dns_fixture, 'dns-split.fixture.test', 'dns', 2)
+    # Record a normal transaction across a re-opened resolver connection.
+    # Remove only the request record to simulate a capture gap. The wire
+    # acknowledgement in the response still covers the missing request.
+    client = (*dns_flow[2:], *dns_flow[:2])
+    name = 'paired.fixture.test'
+    query = struct.pack('!HHHHHH', 1, 0x0100, 1, 0, 0, 0) + dns_question(name)
+    query = struct.pack('!H', len(query)) + query
+    response = dns_reply(name, ready['remote'][0])
+    def paired_exchange(client_isn, server_isn):
+        consumed = client_isn + 1 + len(query)
+        return [
+            tcp_frame(client, client_isn, flags=0x02),
+            tcp_frame(dns_flow, server_isn, flags=0x12, ack=client_isn + 1),
+            tcp_frame(client, client_isn + 1, query, ack=server_isn + 1),
+            tcp_frame(dns_flow, server_isn + 1, response[:9], ack=consumed),
+            tcp_frame(dns_flow, server_isn + 10, response[9:], ack=consumed),
+        ]
+    closed = [tcp_frame(client, 2000, flags=0x02), tcp_frame(dns_flow, 4000, flags=0x12, ack=2001),
+              tcp_frame(client, 2001, flags=0x14, ack=4001)]
+    paired = paired_exchange(0xfffffff0, 8000)
+    observe('dns-paired-request', capture('dns-paired-request', closed + paired), name, 'dns', 1,
+            rejected=0, first_byte_frame=6)
+    missing_query = closed + paired[:2] + paired[3:]
+    missing_fixture = capture('dns-paired-request-gap', missing_query)
+    observe('dns-paired-request-gap', missing_fixture, 'unknown', None, 0, rejected=1)
+    recovered = capture('dns-paired-fresh-handshake', missing_query + paired_exchange(12000, 16000))
+    observe('dns-paired-fresh-handshake', recovered, name, 'dns', 1, rejected=1,
+            first_byte_frame=len(missing_query) + 3)
+    paired_baseline = os.environ.get('RANO_PCAP_PAIRED_ACK_BASELINE')
+    if paired_baseline:
+        observe('baseline-dns-paired-request-gap', missing_fixture, name, 'dns', 1,
+                str(Path(paired_baseline).resolve()), rejected=0, first_byte_frame=5)
     unfinished_dns = capture('unfinished-dns-at-eof', split_dns[:3])
     observe('unfinished-dns-at-eof', unfinished_dns, 'unknown', None, 0, rejected=1)
     # These pcaps contain exactly the same OpenSSL/DNS bytes as the ordered

@@ -1518,6 +1518,7 @@ struct TcpStream {
     syn_payload_len: u32,
     peer_syn_sequence: Option<u32>,
     next_sequence: u32,
+    contiguous_bytes: u32,
     buffer: Vec<u8>,
     pending: Vec<PendingTcpSegment>,
     reorder_allowed: bool,
@@ -1545,6 +1546,7 @@ impl TcpStream {
             syn_payload_len,
             peer_syn_sequence: None,
             next_sequence: syn_sequence.wrapping_add(1),
+            contiguous_bytes: 0,
             buffer: Vec::new(),
             pending: Vec::new(),
             reorder_allowed: false,
@@ -1558,6 +1560,10 @@ impl TcpStream {
 
     fn matches_syn(&self, sequence: u32, acknowledgement: Option<u32>) -> bool {
         self.syn_sequence == sequence && self.syn_acknowledgement == acknowledgement
+    }
+
+    fn covers_ack(&self, acknowledgement: u32) -> bool {
+        acknowledgement.wrapping_sub(self.syn_sequence.wrapping_add(1)) <= self.contiguous_bytes
     }
 
     fn block(&mut self) {
@@ -1791,6 +1797,9 @@ impl TcpStream {
             }
             self.buffer.extend_from_slice(&payload[..take]);
             self.next_sequence = self.next_sequence.wrapping_add(take as u32);
+            // After a full turn of the sequence space every ACK value has
+            // occurred. A wrapped counter could incorrectly reject valid data.
+            self.contiguous_bytes = self.contiguous_bytes.saturating_add(take as u32);
             payload = &payload[take..];
             if self.buffer.len() < header_end {
                 continue;
@@ -2089,7 +2098,26 @@ impl TcpReassembly {
             return;
         };
         stream.last_seen = now;
-        let accepted = if captured_at
+        // On a replacement DNS connection, a contiguous server sequence
+        // alone can belong to more than one generation. When we observed
+        // both sides of this handshake, ACKs in a response must be supported
+        // by the client SYN and observed contiguous request bytes. A missing
+        // request can therefore leave the response unresolved.
+        let unverified_ack = !syn
+            && !packet.payload.is_empty()
+            && !stream.reorder_allowed
+            && stream.state == TcpStreamState::Reading
+            && stream.syn_acknowledgement.is_some()
+            && self.flows.get(&reverse).is_some_and(|peer| {
+                peer.syn_acknowledgement.is_none()
+                    && peer.peer_syn_sequence == Some(stream.syn_sequence)
+                    && (packet.tcp_flags & 0x10 == 0
+                        || !peer.covers_ack(packet.tcp_acknowledgement))
+            });
+        let accepted = if unverified_ack {
+            stream.block();
+            false
+        } else if captured_at
             .duration_since(stream.last_captured_at)
             .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
         {
@@ -7261,6 +7289,25 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_peer_ack_range_tracks_contiguous_bytes_across_wrap() {
+        let captured = SystemTime::now();
+        let syn = u32::MAX - 2;
+        let mut peer = TcpStream::new(TcpStreamKind::Dns, syn, None, 0, captured, Instant::now());
+        assert!(peer.covers_ack(syn + 1));
+        assert!(!peer.covers_ack(syn) && !peer.covers_ack(0));
+        assert!(peer.accept(syn + 1, &[0, 8, 1, 2], captured, 32, |_, _| {}));
+        for acknowledgement in [syn + 1, u32::MAX, 0, 1, 2] {
+            assert!(peer.covers_ack(acknowledgement));
+        }
+        assert!(!peer.covers_ack(syn) && !peer.covers_ack(3));
+        peer.contiguous_bytes = u32::MAX - 1;
+        assert!(peer.accept(2, &[3, 4], captured, 32, |_, _| {}));
+        assert_eq!(peer.contiguous_bytes, u32::MAX);
+        assert!(peer.covers_ack(syn));
     }
 
     #[cfg(feature = "pcap")]

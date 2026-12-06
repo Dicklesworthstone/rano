@@ -73,6 +73,13 @@ possible candidates incomplete through its TTL.
 > rejected streams add no finalization rejection. This counter records discarded
 > protocol evidence; it does not establish network packet-loss counts.
 
+While both directions of a reused DNS-over-TCP connection retain a matching
+handshake, response payload must acknowledge a position observed on the client side.
+This includes SYN payload and requests spanning the TCP sequence-number wrap.
+A capture missing those request bytes can leave the response unresolved.
+Connections whose earlier and current sequence and acknowledgement ranges
+overlap can still be ambiguous.
+
 # Pcap Domain Attribution Design
 
 Status: implemented capture contract with historical design sketches for bead rust_agent_network_observer-35w.1.1. Per-flow correlation and capture-health repairs are tracked by reality-check tasks .9/.10; independent verification remains open. Code blocks below illustrate the design and are not substitute source definitions.
