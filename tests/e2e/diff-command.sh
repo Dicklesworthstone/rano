@@ -163,10 +163,12 @@ e2e_run "rano diff quality controls and held-socket persistence loss" \
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
 
 binary, directory, baseline = sys.argv[1:4]
 directory = Path(directory)
@@ -438,6 +440,76 @@ try:
     assert unchanged.stdout.count("State: degraded") == 2, unchanged.stdout
     decoded(compare(live_path, "retained", "retained", strict=True))
     print("PASS: actual all-event loss stays inspectable, exposes degraded quality, and strict mode rejects either side before stdout")
+
+    # Four socket episodes produce eight retained rows, but only the two
+    # peer-bearing connections contribute to sessions.connects and closes.
+    mixed = directory / "mixed-socket-kinds.sqlite"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bound:
+        bound.bind(("127.0.0.1", 0))
+        monitor = subprocess.Popen([
+            binary, "--no-config", "--pid", str(os.getpid()), "--no-descendants",
+            "--no-dns", "--include-listening", "--json", "--no-banner",
+            "--interval-ms", "40", "--db-batch-size", "1", "--db-flush-ms", "20",
+            "--sqlite", str(mixed),
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def wait_for_rows(expected):
+            end = time.monotonic() + 15
+            while time.monotonic() < end:
+                assert monitor.poll() is None, monitor.communicate()
+                if mixed.exists():
+                    try:
+                        with sqlite3.connect(mixed) as db:
+                            if db.execute("SELECT COUNT(*) FROM events").fetchone() == (expected,):
+                                return
+                    except sqlite3.OperationalError as error:
+                        if "no such table" not in str(error) and "locked" not in str(error):
+                            raise
+                time.sleep(0.025)
+            raise AssertionError(f"monitor did not persist {expected} live mixed-kind rows")
+
+        try:
+            wait_for_rows(4)
+            client.close()
+            server.close()
+            listener.close()
+            bound.close()
+            wait_for_rows(8)
+        finally:
+            monitor.send_signal(signal.SIGINT)
+            output, errors = monitor.communicate(timeout=10)
+        assert monitor.returncode == 0, (output, errors)
+
+    with sqlite3.connect(mixed) as db:
+        run_id, connects, closes = db.execute("SELECT run_id, connects, closes FROM sessions").fetchone()
+        assert (connects, closes) == (2, 2)
+        assert dict(db.execute("SELECT event, COUNT(*) FROM events GROUP BY event")) == {
+            "connect": 2, "close": 4, "bind": 1, "listen": 1,
+        }
+        assert db.execute("SELECT observed, persisted FROM session_sqlite_outcomes").fetchone() == (8, 8)
+
+    def strict_readers(path):
+        for command, flags in [
+            ("report", ["--run-id", run_id, "--json"]),
+            ("export", ["--run-id", run_id, "--format", "csv"]),
+            ("diff", ["--old", run_id, "--new", run_id, "--json"]),
+        ]:
+            yield command, invoke([command, "--strict", "--sqlite", str(path), *flags], command + "-" + path.stem)
+
+    for command, result in strict_readers(mixed):
+        assert result.returncode == 0 and result.stdout, (command, result.stderr)
+    for original, replacement in [("connect", "close"), ("close", "bind")]:
+        damaged = directory / f"retyped-{original}.sqlite"
+        with sqlite3.connect(mixed) as source, sqlite3.connect(damaged) as db:
+            source.backup(db)
+            changed = db.execute("""UPDATE events SET event=? WHERE id=(
+                SELECT min(id) FROM events WHERE event=?
+                AND json_extract(ownership_json, '$.socket_kind')='endpoint')""", (replacement, original))
+            assert changed.rowcount == 1 and db.execute("SELECT COUNT(*) FROM events").fetchone() == (8,)
+        for command, result in strict_readers(damaged):
+            assert result.returncode != 0 and not result.stdout, (command, original, result.stdout)
+            assert run_id in result.stderr, result.stderr
+    print("PASS: strict readers accept genuine local/endpoint closes and reject retyped endpoint events at equal row count")
     print(f"Retained quality fixtures: {directory}")
 finally:
     server.close()

@@ -14955,13 +14955,38 @@ fn report_endpoint_predicate(conn: &Connection) -> Result<String, String> {
     ))
 }
 
+/// An imported close can lack all evidence distinguishing a peer endpoint
+/// from a listener or bound UDP socket. The ordinary report includes it by
+/// convention. Only completeness checks need the range of possible totals.
+fn unclassified_close_predicate(conn: &Connection) -> Result<String, String> {
+    let mut missing = vec!["event='close'"];
+    if column_exists(conn, "events", "remote_port")? {
+        missing.push("remote_port IS NULL");
+    }
+    if column_exists(conn, "events", "remote_ip")? {
+        missing.push("remote_ip IS NULL");
+    }
+    if column_exists(conn, "events", "ownership_json")? {
+        missing.push(
+            "CASE WHEN json_valid(ownership_json) THEN \
+            json_extract(ownership_json,'$.socket_kind') IS NULL AND \
+            json_extract(ownership_json,'$.remote_present') IS NULL ELSE 1 END",
+        );
+    }
+    Ok(missing.join(" AND "))
+}
+
 fn endpoint_event_predicate(
     has_remote_ip: bool,
     has_remote_port: bool,
     has_ownership: bool,
 ) -> String {
     let legacy_peer = if has_remote_ip {
-        "(remote_ip IS NULL OR remote_ip NOT IN ('0.0.0.0','::'))"
+        // Imported IPv6 unspecified addresses may be expanded, compressed,
+        // or end in dotted IPv4 zeros. Leave the view usable in plain SQLite.
+        "(remote_ip IS NULL OR (remote_ip <> '0.0.0.0' AND NOT \
+         (instr(remote_ip,':') > 0 AND \
+          replace(remote_ip,'0.0.0.0','0:0') NOT GLOB '*[^0:]*')))"
     } else {
         "1"
     };
@@ -15549,6 +15574,116 @@ fn add_quality_count(total: &mut u64, count: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// The strict projection appends the retained row count, paired recorded and
+/// retained endpoint totals, and the number of closes lacking peer evidence.
+fn verify_archived_totals(
+    row: &rusqlite::Row<'_>,
+    run_id: &str,
+    outcome: &SqliteOutcome,
+) -> Result<(), String> {
+    let invalid = |error| format!("Invalid quality accounting for session '{run_id}': {error}");
+    let count = |index| {
+        row.get(index)
+            .and_then(|value| decode_sqlite_count(index, value))
+            .map_err(invalid)
+    };
+    let retained = count(17)?;
+    if retained != outcome.persisted {
+        return Err(format!(
+            "--strict rejected session '{run_id}': SQLite receipt records {} persisted events, \
+             but the archive contains {retained}. Omit --strict to inspect the retained rows.",
+            outcome.persisted
+        ));
+    }
+    // A failed writer can legitimately retain fewer endpoints than the monitor
+    // saw. Its failure receipt already disqualifies that session.
+    if outcome.failed {
+        return Ok(());
+    }
+    for (name, column, uncertain) in [("connects", 18, 0), ("closes", 20, count(22)?)] {
+        let Some(recorded) = row.get::<_, Option<i64>>(column).map_err(invalid)? else {
+            continue;
+        };
+        let expected = decode_sqlite_count(column, recorded).map_err(invalid)?;
+        let maximum = count(column + 1)?;
+        let minimum = maximum - uncertain;
+        if !(minimum..=maximum).contains(&expected) {
+            let retained = if uncertain == 0 {
+                maximum.to_string()
+            } else {
+                format!("between {minimum} and {maximum} possible endpoint {name}")
+            };
+            return Err(format!(
+                "--strict rejected session '{run_id}': finalized session records {expected} endpoint {name}, \
+                 but the archive contains {retained}. Omit --strict to inspect the retained rows."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Count all rows of each selected session, including those outside the report
+/// window. A legacy archive may have neither endpoint counter in its catalog.
+fn append_retained_totals(
+    conn: &Connection,
+    has_sessions: bool,
+    sql: &mut String,
+) -> Result<String, String> {
+    let has_connects = has_sessions && column_exists(conn, "sessions", "connects")?;
+    let has_closes = has_sessions && column_exists(conn, "sessions", "closes")?;
+    if !has_connects && !has_closes {
+        sql.push_str(
+            ", retained AS (SELECT run_id,COUNT(*) AS n FROM events \
+            WHERE run_id IN (SELECT run_id FROM chosen) GROUP BY run_id)",
+        );
+        return Ok(",COALESCE(retained.n,0),NULL,NULL,NULL,NULL,0".to_string());
+    }
+    let endpoint = report_endpoint_predicate(conn)?;
+    let mut opening_join = "";
+    let classification = if has_closes {
+        let unknown = unclassified_close_predicate(conn)?;
+        let mut opening_endpoint = "NULL";
+        if column_exists(conn, "events", "observation_id")? {
+            // Group only identities needed by an unclassified close. Healthy
+            // modern archives build no opening groups. A legacy schema needs
+            // no index and duplicate matches cannot multiply event counts.
+            sql.push_str(&format!(
+                ", needed AS (SELECT run_id,observation_id FROM events WHERE {unknown} \
+                 AND run_id IN (SELECT run_id FROM chosen) AND observation_id IS NOT NULL AND observation_id<>''), \
+                 openings AS (SELECT run_id,observation_id,CASE \
+                 WHEN COUNT(*)=COUNT(*) FILTER (WHERE {endpoint}) THEN 1 \
+                 WHEN COUNT(*)=COUNT(*) FILTER (WHERE event IN ('listen','bind')) THEN 0 END AS was_endpoint \
+                 FROM events WHERE event IN ('connect','listen','bind') AND (run_id,observation_id) IN \
+                 (SELECT run_id,observation_id FROM needed) GROUP BY run_id,observation_id)"
+            ));
+            opening_join = " LEFT JOIN openings USING(run_id,observation_id)";
+            opening_endpoint = "openings.was_endpoint";
+        }
+        format!("CASE WHEN {unknown} THEN {opening_endpoint} ELSE ({endpoint}) END")
+    } else {
+        endpoint
+    };
+    sql.push_str(&format!(
+        ", evidence AS (SELECT events.run_id,event,{classification} AS is_endpoint \
+         FROM events{opening_join} WHERE events.run_id IN (SELECT run_id FROM chosen)), \
+         retained AS (SELECT run_id,COUNT(*) AS n, \
+         COUNT(*) FILTER (WHERE event='connect' AND is_endpoint) AS connects, \
+         COUNT(*) FILTER (WHERE event='close' AND is_endpoint IS NOT 0) AS closes, \
+         COUNT(*) FILTER (WHERE event='close' AND is_endpoint IS NULL) AS unknown_closes \
+         FROM evidence GROUP BY run_id)"
+    ));
+    let mut retained_counts = String::from(",COALESCE(retained.n,0)");
+    for (present, name) in [(has_connects, "connects"), (has_closes, "closes")] {
+        if present {
+            retained_counts.push_str(&format!(",s.{name},COALESCE(retained.{name},0)"));
+        } else {
+            retained_counts.push_str(",NULL,NULL");
+        }
+    }
+    retained_counts.push_str(",COALESCE(retained.unknown_closes,0)");
+    Ok(retained_counts)
+}
+
 fn query_session_quality(
     conn: &Connection,
     filter: &ReportFilter,
@@ -15638,20 +15773,13 @@ fn query_session_quality(
     // resulting rows so the Rust side retains only fixed-size aggregate counts.
     let mut sql =
         format!("WITH selected AS ({selected}), chosen AS (SELECT DISTINCT run_id FROM selected)");
-    // Receipts describe the full original session. Count all surviving rows for its
-    // identity, including rows outside the export's time/provider/domain filters.
-    // Group once so older archives without an index need no full scan per session.
-    let retained_count = if verify_retained_rows {
-        sql.push_str(
-            ", retained AS (SELECT run_id,COUNT(*) AS n FROM events \
-                      WHERE run_id IN (SELECT run_id FROM chosen) GROUP BY run_id)",
-        );
-        ",COALESCE(retained.n,0)"
+    let retained_counts = if verify_retained_rows {
+        append_retained_totals(conn, has_sessions, &mut sql)?
     } else {
-        ""
+        String::new()
     };
     sql.push_str(&format!(
-        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_count} FROM chosen"
+        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_counts} FROM chosen"
     ));
     if verify_retained_rows {
         sql.push_str(" LEFT JOIN retained ON retained.run_id=chosen.run_id");
@@ -15709,15 +15837,7 @@ fn query_session_quality(
                 format!("Invalid quality accounting for session '{run_id}': {error}")
             })?;
             if verify_retained_rows {
-                let retained =
-                    decode_sqlite_count(17, row.get(17).map_err(row_error)?).map_err(row_error)?;
-                if retained != outcome.persisted {
-                    return Err(format!(
-                        "--strict rejected session '{run_id}': SQLite receipt records {} persisted events, \
-                         but the archive contains {retained}. Omit --strict to inspect the retained rows.",
-                        outcome.persisted
-                    ));
-                }
+                verify_archived_totals(row, &run_id, &outcome)?;
             }
             add_quality_count(&mut quality.sqlite_accounted, 1)?;
             add_quality_count(&mut quality.sqlite_failed, u64::from(outcome.failed))?;
@@ -23289,6 +23409,140 @@ mod tests {
         filter.run_id = Some("b".into());
         let err = query_session_quality(&conn, &filter, true).unwrap_err();
         assert!(err.contains("0 persisted events") && err.contains("archive contains 1"));
+    }
+
+    #[test]
+    fn strict_quality_compares_each_available_endpoint_total_in_imported_catalogs() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "DROP VIEW session_summary;
+             ALTER TABLE sessions DROP COLUMN connects;
+             INSERT INTO sessions(run_id,start_ts,end_ts,closes) VALUES ('archive','2026-01-01','2026-01-02',0);
+             INSERT INTO session_sqlite_outcomes VALUES ('archive',2,2,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES ('archive',1,0,0,0,NULL,NULL);
+             INSERT INTO events(ts,run_id,event,remote_port,provider) VALUES
+             ('2026-01-01','archive','connect',443,'unknown'),('2026-01-01','archive','close',0,'unknown');",
+        ).unwrap();
+        let filter = ReportFilter {
+            run_id: Some("archive".into()),
+            since: None,
+            until: None,
+        };
+        assert_eq!(
+            query_session_quality(&conn, &filter, true).unwrap().state(),
+            "no_recorded_failures"
+        );
+        conn.execute("UPDATE events SET remote_port=443 WHERE event='close'", [])
+            .unwrap();
+        let error = query_session_quality(&conn, &filter, true).unwrap_err();
+        assert!(error.contains("0 endpoint closes") && error.contains("archive contains 1"));
+        conn.execute("UPDATE events SET remote_port=NULL WHERE event='close'", [])
+            .unwrap();
+        // With the peer evidence removed, this row could still be the
+        // local-only close that the imported session originally contained.
+        assert!(query_session_quality(&conn, &filter, true).is_ok());
+        conn.execute("UPDATE sessions SET closes=2", []).unwrap();
+        assert!(
+            query_session_quality(&conn, &filter, true)
+                .unwrap_err()
+                .contains("between 0 and 1")
+        );
+        conn.execute("UPDATE sessions SET closes=NULL", []).unwrap();
+        assert_eq!(
+            query_session_quality(&conn, &filter, true).unwrap().state(),
+            "no_recorded_failures"
+        );
+    }
+
+    #[test]
+    fn strict_imported_closes_use_only_agreeing_openings_in_the_same_run() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts,connects,closes) VALUES ('a','2026-01-01','2026-01-02',1,0);
+             INSERT INTO session_sqlite_outcomes VALUES ('a',3,3,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES ('a',1,0,0,0,NULL,NULL);
+             INSERT INTO events(ts,run_id,event,provider,observation_id) VALUES
+             ('2026-01-01','a','listen','unknown','socket'),('2026-01-01','a','close','unknown','socket'),
+             ('2026-01-01','a','connect','unknown','elsewhere'),('2026-01-01','b','connect','unknown','socket');",
+        ).unwrap();
+        let filter = ReportFilter {
+            run_id: Some("a".into()),
+            since: None,
+            until: None,
+        };
+        assert!(query_session_quality(&conn, &filter, true).is_ok());
+        conn.execute("UPDATE sessions SET closes=1", []).unwrap();
+        assert!(
+            query_session_quality(&conn, &filter, true)
+                .unwrap_err()
+                .contains("archive contains 0")
+        );
+        // Conflicting same-run opening kinds leave both classifications possible.
+        conn.execute(
+            "UPDATE events SET observation_id='socket' WHERE run_id='a' AND event='connect'",
+            [],
+        )
+        .unwrap();
+        assert!(query_session_quality(&conn, &filter, true).is_ok());
+        conn.execute("UPDATE sessions SET closes=0", []).unwrap();
+        assert!(query_session_quality(&conn, &filter, true).is_ok());
+        // With only the endpoint opener matching, the closure must count.
+        conn.execute(
+            "UPDATE events SET observation_id=NULL WHERE event='listen'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            query_session_quality(&conn, &filter, true)
+                .unwrap_err()
+                .contains("archive contains 1")
+        );
+        // A close's own evidence takes precedence over an imported opening ID.
+        for address in ["0:0:0:0:0:0:0:0", "0000::0", "::0.0.0.0"] {
+            conn.execute(
+                "UPDATE events SET remote_ip=?1 WHERE event='close'",
+                [address],
+            )
+            .unwrap();
+            assert!(
+                query_session_quality(&conn, &filter, true).is_ok(),
+                "{address}"
+            );
+        }
+        conn.execute(
+            "UPDATE events SET remote_ip='::ffff:192.0.2.1' WHERE event='close'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            query_session_quality(&conn, &filter, true)
+                .unwrap_err()
+                .contains("archive contains 1")
+        );
+    }
+
+    #[test]
+    fn strict_count_only_archive_does_not_require_socket_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(run_id TEXT,ts TEXT);
+             CREATE TABLE sessions(run_id TEXT,start_ts TEXT,end_ts TEXT);
+             CREATE TABLE session_sqlite_outcomes(run_id TEXT,observed INTEGER,persisted INTEGER,queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+             INSERT INTO events VALUES ('a','2026-01-01');
+             INSERT INTO sessions VALUES ('a','2026-01-01','2026-01-02');
+             INSERT INTO session_sqlite_outcomes VALUES ('a',1,1,0,0,0,0);",
+        ).unwrap();
+        let filter = ReportFilter {
+            run_id: Some("a".into()),
+            since: None,
+            until: None,
+        };
+        assert_eq!(
+            query_session_quality(&conn, &filter, true)
+                .unwrap()
+                .sqlite_accounted,
+            1
+        );
     }
 
     #[test]
