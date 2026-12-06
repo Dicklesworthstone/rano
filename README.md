@@ -529,6 +529,7 @@ rano report --since 2026-01-17 --until 2026-01-18
 
 # Output options
 rano report --latest --json                # JSON output
+rano report --latest --strict --json       # Verify the archive before reporting
 rano report --latest --top 5               # Top 5 domains/IPs
 rano report --sqlite /path/to/rano.sqlite  # Custom database
 
@@ -582,6 +583,13 @@ when all selected final receipts are available without recorded failure, or
 `no_selected_sessions` when the selection contains no sessions or unidentified
 events. Legacy and unfinished sessions retain explicit unavailable counts;
 events without a run identity are counted separately.
+
+`report --strict` checks each selected session's retained event count against its
+final SQLite receipt in the same snapshot as the report. The check covers the
+entire session even when the report shows a smaller time window. A count
+mismatch, a missing or failed final receipt, an unidentified event in the
+selection, or a selection with no sessions causes a nonzero exit before any
+pretty or JSON output. A finalized, lossless session with zero events passes.
 
 Quality receipts cover full sessions overlapping the selection, even when
 event metrics use a narrower time window. Selection includes both contributing

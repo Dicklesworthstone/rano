@@ -38,6 +38,7 @@ rano report --sqlite /path/to/rano.sqlite --latest
 | `--since <ts>` | Start of time range (UTC or relative) | - |
 | `--until <ts>` | End of time range (UTC, exclusive) | no upper bound |
 | `--json` | Output as JSON | false |
+| `--strict` | Require clean final observation and SQLite receipts and matching retained event counts for every selected session | false |
 | `--top <n>` | Limit top-N entries | 10 |
 | `--sqlite <path>` | SQLite database path | observer.sqlite |
 

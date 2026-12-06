@@ -1235,6 +1235,7 @@ struct ReportArgs {
     since: Option<String>,
     until: Option<String>,
     json: bool,
+    strict: bool,
     top: usize,
     color: ColorMode,
 }
@@ -1248,6 +1249,7 @@ impl Default for ReportArgs {
             since: None,
             until: None,
             json: false,
+            strict: false,
             top: 10,
             color: ColorMode::Auto,
         }
@@ -4735,6 +4737,10 @@ fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
                 args.latest = true;
                 i += 1;
             }
+            "--strict" => {
+                args.strict = true;
+                i += 1;
+            }
             "--run-id" => {
                 i += 1;
                 let value = require_value(argv, i, "--run-id")?;
@@ -5807,9 +5813,10 @@ USAGE:\n  rano report [options]\n\n\
 OPTIONS:\n\
   --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
   --latest          Report on most recent session\n\
-  --run-id <id>     Report on specific session by run_id\n\
+  --run-id <id>     Report on a session by run ID or name\n\
   --since <ts>      Start of time range (RFC3339, date, or relative like 1h/24h/7d)\n\
   --until <ts>      End of time range (RFC3339, exclusive)\n\
+  --strict          Require clean final receipts and matching full-session row counts\n\
   --json            Output as JSON\n\
   --top <n>         Limit top-N entries (default: 10)\n\
   --color <mode>    Color output: auto|always|never (default: auto)\n\
@@ -12055,13 +12062,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
             true,
         );
         ensure_export_running(&RUNNING)?;
-        let quality = quality?;
-        if quality.state() != "no_recorded_failures" {
-            return Err(format!(
-                "--strict export requires finalized observation and SQLite receipts without recorded failures.\n{}",
-                quality.pretty()
-            ));
-        }
+        quality?.require_clean("export")?;
     }
 
     let projection = export_projection(conn, &fields)?;
@@ -13489,16 +13490,32 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
         until,
     };
 
+    let quality = query_session_quality(conn, &filter, args.strict)?;
+    if args.strict {
+        quality.require_clean("report")?;
+    }
+
     if args.json {
-        output_report_json(&conn, &filter, args.top, has_sessions, has_ancestry)?;
+        print!(
+            "{}",
+            format_report_json(
+                conn,
+                &filter,
+                args.top,
+                has_sessions,
+                has_ancestry,
+                &quality
+            )?
+        );
     } else {
         output_report_pretty(
-            &conn,
+            conn,
             &filter,
             args.top,
             has_sessions,
             has_ancestry,
             color_enabled,
+            &quality,
         )?;
     }
 
@@ -13846,26 +13863,13 @@ fn parse_relative_time(s: &str) -> Option<String> {
     format_utc_seconds(i64::try_from(target).ok()?, 0).ok()
 }
 
-fn output_report_json(
-    conn: &Connection,
-    filter: &ReportFilter,
-    top: usize,
-    has_sessions: bool,
-    has_ancestry: bool,
-) -> Result<(), String> {
-    print!(
-        "{}",
-        format_report_json(conn, filter, top, has_sessions, has_ancestry)?
-    );
-    Ok(())
-}
-
 fn format_report_json(
     conn: &Connection,
     filter: &ReportFilter,
     top: usize,
     has_sessions: bool,
     has_ancestry: bool,
+    quality: &ReportQuality,
 ) -> Result<String, String> {
     let mut out = String::from("{\n");
 
@@ -13954,9 +13958,6 @@ fn format_report_json(
         out.push_str("  },\n");
     }
 
-    // Aggregate reports need the same loss and visibility context as a single
-    // session, including runs whose failures left no surviving event rows.
-    let quality = query_report_quality(conn, filter)?;
     out.push_str(&format!("  \"quality\": {},\n", quality.json()));
 
     // Summary statistics
@@ -14110,6 +14111,7 @@ fn output_report_pretty(
     has_sessions: bool,
     has_ancestry: bool,
     color: bool,
+    quality: &ReportQuality,
 ) -> Result<(), String> {
     // Title
     println!(
@@ -14210,7 +14212,6 @@ fn output_report_pretty(
         }
     }
 
-    let quality = query_report_quality(conn, filter)?;
     println!(
         "\n{}",
         if color {
@@ -15155,6 +15156,16 @@ struct ReportQuality {
 }
 
 impl ReportQuality {
+    fn require_clean(&self, command: &str) -> Result<(), String> {
+        if self.state() == "no_recorded_failures" {
+            return Ok(());
+        }
+        Err(format!(
+            "--strict {command} requires finalized observation and SQLite receipts without recorded failures.\n{}",
+            self.pretty()
+        ))
+    }
+
     fn state(&self) -> &'static str {
         if self.degraded_sessions > 0 {
             "degraded"
@@ -15236,10 +15247,6 @@ fn add_quality_count(total: &mut u64, count: u64) -> Result<(), String> {
         "Report quality accounting exceeds the supported integer range".to_string()
     })?;
     Ok(())
-}
-
-fn query_report_quality(conn: &Connection, filter: &ReportFilter) -> Result<ReportQuality, String> {
-    query_session_quality(conn, filter, false)
 }
 
 fn query_session_quality(
@@ -16279,6 +16286,24 @@ fn push_json_map_provider(out: &mut String, key: &str, map: &BTreeMap<Provider, 
 
 #[cfg(test)]
 mod tests {
+    fn query_report_quality(
+        conn: &Connection,
+        filter: &ReportFilter,
+    ) -> Result<ReportQuality, String> {
+        query_session_quality(conn, filter, false)
+    }
+
+    fn format_report_json(
+        conn: &Connection,
+        filter: &ReportFilter,
+        top: usize,
+        has_sessions: bool,
+        has_ancestry: bool,
+    ) -> Result<String, String> {
+        let quality = query_report_quality(conn, filter)?;
+        super::format_report_json(conn, filter, top, has_sessions, has_ancestry, &quality)
+    }
+
     fn finish_ptr_requests(resolver: &mut PtrResolver) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !resolver.pending.is_empty() && Instant::now() < deadline {

@@ -183,8 +183,8 @@ with sqlite3.connect(database) as conn:
           ('2026-01-10T10:32:00Z',NULL,'connect','unknown','192.0.2.3',443,NULL);
     """)
 
-def run(label, options=(), *, success=True, pretty=False, executable=binary):
-    args = [executable, 'report', '--sqlite', str(database), *options]
+def run(label, options=(), *, success=True, pretty=False, executable=binary, db=database):
+    args = [executable, 'report', '--sqlite', str(db), *options]
     args += ['--no-color'] if pretty else ['--json']
     result = subprocess.run(args, capture_output=True, text=True, timeout=20)
     (root / f'{label}.stdout').write_text(result.stdout)
@@ -255,6 +255,54 @@ assert result.returncode != 0 and 'write_lost=3' in result.stderr
 assert destination.read_bytes() == b'previous archive\n'
 assert 'Events without run identity: 1' in result.stderr
 print('PASS strict export checks whole-session quality before stdout and file writes', flush=True)
+
+for label, opts, reason in [
+        ('aggregate', [], 'State: degraded'),
+        ('unfinished', ['--run-id', 'unfinished'], 'State: unknown'),
+        ('missing', ['--run-id', 'missing'], 'State: unknown'),
+        ('legacy', ['--run-id', 'legacy'], 'State: unknown'),
+        ('unselected', ['--run-id', 'empty', '--since', '2026-01-11'], 'no_selected_sessions')]:
+    result = run(f'strict-{label}', ['--strict', *opts], success=False)
+    assert not result.stdout and reason in result.stderr, result.stderr
+
+# Keep a clean two-session archive and alter only rows outside the selected interval.
+strict_db = root / 'strict.sqlite'
+with sqlite3.connect(database) as source, sqlite3.connect(strict_db) as conn:
+    source.backup(conn)
+    for table in ['events', 'sessions', 'session_sqlite_outcomes', 'session_observation_outcomes']:
+        conn.execute(f"DELETE FROM {table} WHERE run_id IS NULL OR run_id NOT IN ('healthy','empty')")
+    conn.execute("ALTER TABLE sessions ADD COLUMN session_name TEXT")
+    conn.execute("UPDATE sessions SET session_name='build agent' WHERE run_id='healthy'")
+    conn.execute("UPDATE sessions SET start_ts='2026-01-09', end_ts='2026-01-09' WHERE run_id='empty'")
+
+selections = [
+    ('all', [], 2), ('latest', ['--latest'], 2), ('named', ['--run-id', 'build agent'], 2),
+    ('window', ['--since', '2026-01-10T10:00:00Z', '--until', '2026-01-10T10:10:00Z'], 1),
+]
+for pretty in [False, True]:
+    for label, opts, expected in [*selections, ('empty', ['--run-id', 'empty'], 0)]:
+        result = run(f'strict-clean-{label}-{pretty}', ['--strict', *opts], db=strict_db, pretty=pretty)
+        if pretty:
+            assert 'State: no_recorded_failures' in result.stdout
+        else:
+            assert json.loads(result.stdout)['summary']['total_events'] == expected
+
+for change, actual in [('missing', 1), ('extra', 3)]:
+    with sqlite3.connect(strict_db) as conn:
+        if change == 'missing':
+            conn.execute("DELETE FROM events WHERE event='connect'")
+        else:
+            conn.executemany("INSERT INTO events(ts,run_id,event,provider) VALUES (?,'healthy','connect','openai')",
+                             [('2026-01-10T09:55:00Z',), ('2026-01-10T09:56:00Z',)])
+    for label, opts, _ in selections:
+        for pretty in [False, True]:
+            result = run(f'strict-{change}-{label}-{pretty}', ['--strict', *opts], db=strict_db,
+                         pretty=pretty, success=False)
+            assert not result.stdout and 'session \'healthy\'' in result.stderr
+            assert f'2 persisted events, but the archive contains {actual}' in result.stderr
+    ordinary = json.loads(run(f'ordinary-{change}', selections[-1][1], db=strict_db).stdout)
+    assert ordinary['summary']['total_events'] == 1 and ordinary['quality']['state'] == 'no_recorded_failures'
+print('PASS strict report rejects missing or extra rows outside the event window before pretty or JSON output', flush=True)
 
 with sqlite3.connect(database) as conn:
     conn.execute("INSERT INTO sessions(run_id,start_ts,end_ts) VALUES ('clock-rollback','2026-01-10T12:00:00Z','2026-01-10T11:00:00Z')")
