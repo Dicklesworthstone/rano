@@ -1227,8 +1227,8 @@ fn spawn_capture<T: pcap::Activated + Send + 'static>(
     counters: Arc<CaptureCounters>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        let mut tcp_streams = TcpReassembly::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut tcp_streams = TcpReassembly::new();
             while !stop.load(Ordering::Acquire) {
                 match cap.next_packet() {
                     Ok(packet) => {
@@ -1254,12 +1254,10 @@ fn spawn_capture<T: pcap::Activated + Send + 'static>(
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(pcap::Error::NoMorePackets) if counters.offline => {
-                        counters.state.store(1, Ordering::Release);
-                        return;
+                        return Ok(1);
                     }
                     Err(error) => {
-                        counters.fail(format!("pcap read failed: {error}"));
-                        return;
+                        return Err(format!("pcap read failed: {error}"));
                     }
                 }
                 if !counters.offline {
@@ -1273,16 +1271,21 @@ fn spawn_capture<T: pcap::Activated + Send + 'static>(
                                 .store(u64::from(stats.if_dropped), Ordering::Relaxed);
                         }
                         Err(error) => {
-                            counters.fail(format!("pcap capture statistics unavailable: {error}"));
-                            return;
+                            return Err(format!("pcap capture statistics unavailable: {error}"));
                         }
                     }
                 }
             }
-            counters.state.store(2, Ordering::Release);
+            Ok(2)
         }));
-        if result.is_err() {
-            counters.fail("pcap capture worker panicked".to_string());
+        // EOF, cancellation and errors all discard pending protocol bytes.
+        // Publish terminal health only after those losses have been counted,
+        // including when an unexpected panic unwinds the capture loop.
+        tcp_streams.finish(&counters);
+        match result {
+            Ok(Ok(state)) => counters.state.store(state, Ordering::Release),
+            Ok(Err(error)) => counters.fail(error),
+            Err(_) => counters.fail("pcap capture worker panicked".to_string()),
         }
     })
 }
@@ -1675,6 +1678,19 @@ impl TcpReassembly {
         {
             counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn finish(&mut self, counters: &CaptureCounters) {
+        let unfinished = self
+            .flows
+            .values()
+            .filter(|stream| !stream.buffer.is_empty())
+            .count();
+        counters
+            .rejected_frames
+            .fetch_add(unfinished as u64, Ordering::Relaxed);
+        self.flows.clear();
+        self.allocated_bytes = 0;
     }
 
     fn expire(&mut self, now: Instant, counters: &CaptureCounters) {
@@ -7415,6 +7431,190 @@ mod tests {
             "one-byte segments must not cause linear reallocations"
         );
         assert!(stream.buffer.is_empty());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_finish_counts_only_unfinished_protocol_bytes_once() {
+        let tls = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let dns = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let hello = build_tls_client_hello("finish.test");
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "finish.test",
+            1,
+            &[("finish.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        for (flow, complete, frame) in [
+            (
+                tls,
+                FlowKey {
+                    local_port: 40002,
+                    ..tls
+                },
+                hello.clone(),
+            ),
+            (
+                dns,
+                FlowKey {
+                    remote_port: 53001,
+                    ..dns
+                },
+                response,
+            ),
+        ] {
+            capture.feed(flow, (1000, 0, 0x02), &frame[..7], captured, now);
+            assert_eq!(
+                capture
+                    .feed(complete, (2000, 0, 0x02), &frame, captured, now)
+                    .len(),
+                1
+            );
+        }
+        let idle = FlowKey {
+            local_port: 40003,
+            ..tls
+        };
+        capture.feed(idle, (3000, 0, 0x02), &[], captured, now);
+        let blocked = FlowKey {
+            local_port: 40004,
+            ..tls
+        };
+        capture.feed(blocked, (4000, 0, 0x02), &hello[..7], captured, now);
+        let mut conflicting = hello[..7].to_vec();
+        conflicting[0] ^= 1;
+        capture.feed(blocked, (4001, 0, 0x18), &conflicting, captured, now);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+        assert!(capture.streams.allocated_bytes > 0);
+        let remembered = capture.streams.known_flows.len();
+
+        capture.streams.finish(&capture.counters);
+        assert!(capture.streams.flows.is_empty());
+        assert_eq!(capture.streams.allocated_bytes, 0);
+        assert_eq!(capture.streams.known_flows.len(), remembered);
+        let health = capture.counters.snapshot();
+        assert_eq!(health.rejected_frames, 3);
+        assert_eq!(
+            (health.mappings, health.delivered, health.mapping_lost),
+            (2, 2, 0)
+        );
+        capture.streams.finish(&capture.counters);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 3);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn native_capture_finalizes_partial_streams_on_eof_error_and_stop() {
+        use std::io::Write as _;
+
+        let mut partial = build_test_tcp_packet_ipv4();
+        partial[38..42].copy_from_slice(&1000u32.to_be_bytes());
+        partial.extend_from_slice(&build_tls_client_hello("unfinished.test")[..20]);
+        let ip_len = u16::try_from(partial.len() - 14).unwrap();
+        partial[16..18].copy_from_slice(&ip_len.to_be_bytes());
+        for terminal in ["eof", "error", "stop"] {
+            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "rano-tcp-finish-{}-{terminal}-{}.pcap",
+                std::process::id(),
+                timestamp.as_nanos(),
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&0xa1b2c3d4u32.to_le_bytes()).unwrap();
+            file.write_all(&2u16.to_le_bytes()).unwrap();
+            file.write_all(&4u16.to_le_bytes()).unwrap();
+            for word in [0u32, 0, 65_535, 1] {
+                file.write_all(&word.to_le_bytes()).unwrap();
+            }
+            let mut frames = vec![partial.clone()];
+            if terminal == "stop" {
+                // The second complete DNS packet blocks on a full channel,
+                // after the earlier partial TLS stream was retained. This
+                // gives cancellation a deterministic boundary before EOF.
+                frames.extend([
+                    build_test_stacked_vlan_packet(&[]),
+                    build_test_stacked_vlan_packet(&[]),
+                ]);
+            }
+            for frame in &frames {
+                for word in [
+                    timestamp.as_secs() as u32,
+                    timestamp.subsec_micros(),
+                    frame.len() as u32,
+                    frame.len() as u32,
+                ] {
+                    file.write_all(&word.to_le_bytes()).unwrap();
+                }
+                file.write_all(frame).unwrap();
+            }
+            if terminal == "error" {
+                // A truncated next packet header is a libpcap read error,
+                // distinct from ordinary EOF after the valid partial stream.
+                file.write_all(&[1, 2, 3, 4]).unwrap();
+            }
+            drop(file);
+            let mut capture = pcap::Capture::from_file(&path).unwrap();
+            let link = validate_datalink(capture.get_datalink()).unwrap();
+            capture.filter(link.filter(), true).unwrap();
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let counters = Arc::new(CaptureCounters {
+                offline: true,
+                ..CaptureCounters::default()
+            });
+            let worker = spawn_capture(capture, link, sender, stop.clone(), counters.clone());
+            let mut reached_backpressure = false;
+            if terminal == "stop" {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if counters.mappings.load(Ordering::Acquire) == 2 {
+                        reached_backpressure = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::Release);
+            }
+            worker.join().unwrap();
+            let health = counters.snapshot();
+            assert_eq!(health.rejected_frames, 1, "{terminal}: {health:?}");
+            assert_eq!(health.packets, frames.len() as u64, "{health:?}");
+            match terminal {
+                "eof" => {
+                    assert_eq!(health.state, "complete");
+                    assert!(!health.unhealthy());
+                }
+                "error" => {
+                    assert_eq!(health.state, "failed");
+                    assert!(health.error.as_deref().unwrap().contains("pcap read failed"));
+                }
+                "stop" => {
+                    assert!(
+                        reached_backpressure,
+                        "capture never reached the cancellation boundary"
+                    );
+                    assert_eq!(health.state, "stopped");
+                    assert_eq!(
+                        (health.mappings, health.delivered, health.mapping_lost),
+                        (2, 1, 1)
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let messages: Vec<_> = receiver.try_iter().collect();
+            assert_eq!(messages.len(), usize::from(terminal == "stop"));
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| matches!(message, PcapMsg::DnsMapping { .. }))
+            );
+        }
     }
 
     #[cfg(feature = "pcap")]

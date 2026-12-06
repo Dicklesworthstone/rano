@@ -16,6 +16,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Count unfinished DNS/TLS stream evidence when capture ends, is cancelled or
+  fails. Final capture health now includes retained partial streams exactly once;
+  completed, SYN-only and previously rejected streams are not double-counted.
+
 - Expose observation and persistence quality in aggregate reports, including
   empty sessions and runs that lost all event rows. Preserve unknown accounting
   for unfinished/legacy history, distinguish full-session receipts from filtered

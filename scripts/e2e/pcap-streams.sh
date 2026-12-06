@@ -100,7 +100,7 @@ def capture(label, packets, ages=None):
             output.write(packet)
     return path
 
-def observe(label, fixture, expected_name, expected_source, mappings, executable=binary):
+def observe(label, fixture, expected_name, expected_source, mappings, executable=binary, *, rejected=None):
     database = root / f'{label}.sqlite'
     file_log = root / f'{label}.file.jsonl'
     args = [executable, '--no-config', '--pcap', '--once', '--no-dns', '--json', '--no-banner',
@@ -122,6 +122,8 @@ def observe(label, fixture, expected_name, expected_source, mappings, executable
     assert health['offline'] and health['state'] == 'complete' and not health['unhealthy'], health
     assert health['mappings'] == health['delivered'] == health['drained'] == mappings, health
     assert health['mapping_lost'] == 0, health
+    if rejected is not None:
+        assert health['rejected_frames'] == rejected, f'{label}: {health}'
     for rows in [stdout, logged]:
         outgoing = [row for row in rows if row.get('event') == 'connect'
                     and row['local'] == local_endpoint and row['remote'] == remote_endpoint]
@@ -165,6 +167,10 @@ try:
     observe('complete-without-syn', capture('complete-without-syn', [tcp_frame(flow, 100, hello)]),
             'split.fixture.test', 'sni', 1)
     observe('split-without-syn', capture('split-without-syn', split_tls[1:]), 'unknown', None, 0)
+    unfinished_tls = capture('unfinished-tls-at-eof', split_tls[:-1])
+    observe('unfinished-tls-at-eof', unfinished_tls, 'unknown', None, 0, rejected=1)
+    observe('empty-capture-control', capture('empty-capture-control', []), 'unknown', None, 0, rejected=0)
+    observe('completed-tls-control', tls_fixture, 'split.fixture.test', 'sni', 1, rejected=0)
 
     records = tls_records(hello, [1, 2, 3, 37, len(hello) - 12])
     record_packets = segmented(flow, records, [2, 7, 13, len(records) - 3])
@@ -203,6 +209,16 @@ try:
     split_dns = segmented(dns_flow, reply + extra, [1, 11, len(reply) + 1])
     dns_fixture = capture('split-dns', split_dns)
     observe('split-dns', dns_fixture, 'dns-split.fixture.test', 'dns', 2)
+    unfinished_dns = capture('unfinished-dns-at-eof', split_dns[:3])
+    observe('unfinished-dns-at-eof', unfinished_dns, 'unknown', None, 0, rejected=1)
+
+    finalization_baseline = os.environ.get('RANO_PCAP_FINALIZATION_BASELINE')
+    if finalization_baseline:
+        reference = str(Path(finalization_baseline).resolve())
+        observe('baseline-unfinished-tls-at-eof', unfinished_tls, 'unknown', None, 0, reference, rejected=0)
+        observe('baseline-unfinished-dns-at-eof', unfinished_dns, 'unknown', None, 0, reference, rejected=0)
+        observe('baseline-completed-tls-control', tls_fixture, 'split.fixture.test', 'sni', 1, reference, rejected=0)
+        print('PASS same-capture baseline misses unfinished stream accounting; completed control remains valid', flush=True)
     expired = segmented(dns_flow, dns_reply('expired.fixture.test', ready['remote'][0], ttl=1), [1])
     observe('dns-first-byte-ttl', capture('dns-first-byte-ttl', expired, [10, 10, 0]), 'unknown', None, 1)
     observe('offline-idle-expiry', capture('offline-idle-expiry', expired, [40, 40, 0]), 'unknown', None, 0)

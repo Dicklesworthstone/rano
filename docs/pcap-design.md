@@ -52,6 +52,10 @@
 > expiry or closure. If history fills, SYN-less fallback is disabled for the
 > rest of that capture; observed SYNs can still establish streams. Discarded
 > unfinished buffers and suppressed payloads increment `rejected_frames`.
+> Capture EOF, cancellation and read failures also count each remaining unfinished
+> direction once before publishing terminal health. SYN-only, completed and already
+> rejected streams add no finalization rejection. This counter records discarded
+> protocol evidence; it does not establish network packet-loss counts.
 > Out-of-order buffering remains unsupported.
 
 # Pcap Domain Attribution Design
