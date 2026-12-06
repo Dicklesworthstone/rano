@@ -14,6 +14,14 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Reassemble out-of-order DNS and TLS segments in a tuple's first observed TCP
+  epoch. Up to 32 pending ranges within 256 KiB share the existing 4 MiB payload
+  budget, preserve original capture timestamps and validate overlaps before
+  emitting names. Known replacement epochs retain ordered processing; unfinished
+  queued data remains visible in capture rejection counters.
+
 ### Fixed
 
 - Retire obsolete process/root/provider attribution during a failed socket-table

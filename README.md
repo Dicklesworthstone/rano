@@ -413,26 +413,34 @@ observations. Offline EOF is successful completion; truncated-file read errors
 are failures. Queue delivery/drain counters describe parsed messages, not a
 guarantee that every message contains unexpired hostname evidence.
 DNS-over-TCP capture processes coalesced replies and can reassemble length prefixes
-and message bodies split across ordered TCP segments after an observed SYN. TLS
-capture can likewise assemble the first visible ClientHello across consecutive
-TLS records and ordered TCP segments. Each completed DNS message or ClientHello
-retains its first-byte capture
-time, so delayed replay does not refresh old evidence.
+and message bodies split across TCP segments after an observed SYN. TLS capture
+can likewise assemble the first visible ClientHello across consecutive TLS records
+and TCP segments. In a tuple's first observed connection epoch, later segments can
+arrive before earlier ones: up to 32 disjoint ranges within a 256 KiB forward
+window wait for the missing bytes. Every queued overlap is checked before any
+hostname is emitted. Each completed DNS message or ClientHello retains its
+first-byte capture time, so delayed replay does not refresh old evidence.
 
 Reassembly tracks at most 128 directional flows and reserves at most 4 MiB of
-payload buffers, with a 30-second idle limit in both processing and capture time.
+payload buffers, including queued ranges and temporary copies while they drain,
+with a 30-second idle limit in both processing and capture time.
 DNS buffers are bounded by the DNS length field. Each TLS record is limited to
 16 KiB; a ClientHello can span at most 256 handshake records and 256 KiB of handshake
 content. All retained TLS record headers count against the shared wire-buffer
 budget; completed multi-record decoding uses one temporary copy of at most
-256 KiB. Identical retransmissions are accepted; gaps, conflicting overlaps and
-inconsistent connection generations cannot supply assembled hostname evidence.
+256 KiB. Identical retransmissions are accepted; unfilled gaps cannot supply
+assembled hostname evidence, and conflicting overlaps reject the affected stream.
+FIN/RST still retires an incomplete direction immediately.
 Starting capture midstream permits complete messages in one packet for previously
 unseen directions; fragmented messages require a captured SYN. Connection history
 retains up to 4096 directions independently of payload buffers, so retiring a
 known stream cannot restore midstream fallback. When that history fills, SYN-less
 fallback stops for the rest of the capture, while observed SYNs can still establish
-streams. Rejected payloads and discarded unfinished buffers are counted in
+streams. A separate history of up to 4096 observed directions restricts queueing
+to the first observed epoch. Replacement, retired or previously observed tuples
+retain ordered processing; history exhaustion disables new queue grants while
+existing eligible streams may finish. Rejected payloads and discarded unfinished
+buffers, including pending-only streams at shutdown, are counted in
 `rejected_frames`. These limits are separate from the DNS/SNI cache controlled by
 `--pcap-cache-max`.
 Examples:
@@ -468,7 +476,7 @@ so a completion-state race cannot discard its final mappings.
 The pcap E2E scripts generate current packet fixtures for real held sockets and
 also test real live capture inside a private Linux network namespace. TLS
 extraction requires one complete visible ClientHello within the bounded record
-and stream assembly limits above. Out-of-order buffering, encrypted ClientHello
+and stream assembly limits above. Reordering outside these bounds, encrypted ClientHello
 inner names and encrypted DNS
 are not reconstructed; an outer SNI name is not proof of an ECH inner name.
 

@@ -37,11 +37,14 @@
 > create flow evidence.
 
 > **Bounded TCP reassembly:** Observed SYNs anchor directional sequence state for
-> DNS length-framed messages and the first visible TLS ClientHello. Ordered segments
-> and identical retransmissions are accepted; gaps, conflicting overlaps and
-> incompatible SYN/SYN-ACK epochs do not produce assembled names. First-byte
-> capture timestamps survive framing. At most 128 directions and 4 MiB of reserved
-> wire buffers are retained, with 30-second processing/capture idle limits. DNS
+> DNS length-framed messages and the first visible TLS ClientHello. A tuple's first
+> observed epoch can retain 32 disjoint future ranges within a 256 KiB forward
+> window until every intervening byte arrives. All queued overlaps are validated
+> before publishing a hostname; conflicts reject the affected stream. Original
+> first-byte capture timestamps survive queueing and framing. At most 128 directions
+> and 4 MiB of reserved wire buffers are retained, including queued payload capacity
+> and the popped range while it is copied into a protocol buffer. Processing and
+> capture idle limits remain 30 seconds. DNS
 > frames are limited by their 16-bit wire length; TLS plaintext records by 16 KiB.
 > One ClientHello can span up to 256 consecutive handshake records and 256 KiB of
 > handshake content. Its record headers also count against the shared wire-buffer
@@ -50,13 +53,17 @@
 > unseen directions. A bounded history of 4096 directions prevents retired,
 > rejected or completed streams from regaining that fallback after eviction,
 > expiry or closure. If history fills, SYN-less fallback is disabled for the
-> rest of that capture; observed SYNs can still establish streams. Discarded
+> rest of that capture; observed SYNs can still establish streams. A separate
+> monotone history of 4096 observed directions restricts queue eligibility. The
+> first matching, previously unseen server SYN/ACK can join its retained client
+> epoch. Known replacement/recovered tuples keep ordered processing, and history
+> overflow denies new queues while existing eligible queues may finish. FIN/RST
+> still retires immediately without waiting for an unfilled gap. Discarded
 > unfinished buffers and suppressed payloads increment `rejected_frames`.
 > Capture EOF, cancellation and read failures also count each remaining unfinished
 > direction once before publishing terminal health. SYN-only, completed and already
 > rejected streams add no finalization rejection. This counter records discarded
 > protocol evidence; it does not establish network packet-loss counts.
-> Out-of-order buffering remains unsupported.
 
 # Pcap Domain Attribution Design
 
@@ -372,7 +379,7 @@ NAT64 addresses remain distinct.
 - **TCP port 443**: Standard HTTPS
 - **TCP other ports**: Not selected; `--pcap-sni-ports` is not implemented
 - Implementation: Complete visible ClientHello across bounded consecutive TLS
-  records, with SYN-anchored reassembly across ordered TCP segments
+  records, with SYN-anchored ordered assembly and bounded first-epoch reordering
 
 ## Integration with Main Loop
 
@@ -482,9 +489,11 @@ JSON/pretty/file summaries expose packets, rejected frames, mappings, delivery,
 drain, loss, kernel/interface drop snapshots, state and error. These counters
 describe parser messages; expired evidence can remain unresolved after draining.
 Malformed lengths and unsupported IP fragments cannot supply DNS/SNI. TCP
-reassembly never invents missing bytes: sequence gaps, unverifiable overlapping
-extensions and conflicting retransmissions stop that stream until a fresh
-connection epoch. TLS extraction requires one complete visible ClientHello within
+reassembly never invents missing bytes: bounded first-epoch gaps wait for their
+missing ranges, while out-of-window gaps, unverifiable overlapping extensions and
+conflicting retransmissions stop that stream until a fresh connection epoch.
+Known replacement epochs retain the existing ordered-only gap policy. TLS
+extraction requires one complete visible ClientHello within
 the record-count, handshake-size and shared wire-buffer limits above.
 
 ## Performance Considerations

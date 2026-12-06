@@ -36,6 +36,9 @@ const TCP_REASSEMBLY_MAX_FLOWS: usize = 128;
 const TCP_REASSEMBLY_MAX_HISTORY: usize = 4096;
 const TCP_REASSEMBLY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const TCP_REASSEMBLY_IDLE_TTL: Duration = Duration::from_secs(30);
+// Bound sparse reordering independently of the shared payload allocation cap.
+const TCP_REASSEMBLY_MAX_PENDING: usize = 32;
+const TCP_REASSEMBLY_MAX_WINDOW: usize = 256 * 1024;
 // ClientHello may span TLS records. Bound both handshake content and framing
 // overhead; all retained wire bytes also count against the shared TCP budget.
 const TLS_CLIENT_HELLO_MAX_BYTES: usize = 256 * 1024;
@@ -1447,6 +1450,13 @@ enum TcpStreamState {
 }
 
 #[cfg(feature = "pcap")]
+struct PendingTcpSegment {
+    sequence: u32,
+    payload: Vec<u8>,
+    captured_at: SystemTime,
+}
+
+#[cfg(feature = "pcap")]
 struct TcpStream {
     kind: TcpStreamKind,
     syn_sequence: u32,
@@ -1455,6 +1465,8 @@ struct TcpStream {
     peer_syn_sequence: Option<u32>,
     next_sequence: u32,
     buffer: Vec<u8>,
+    pending: Vec<PendingTcpSegment>,
+    reorder_allowed: bool,
     tls: TlsHandshakeProgress,
     frame_captured_at: Option<SystemTime>,
     last_captured_at: SystemTime,
@@ -1480,6 +1492,8 @@ impl TcpStream {
             peer_syn_sequence: None,
             next_sequence: syn_sequence.wrapping_add(1),
             buffer: Vec::new(),
+            pending: Vec::new(),
+            reorder_allowed: false,
             tls: TlsHandshakeProgress::default(),
             frame_captured_at: None,
             last_captured_at: captured_at,
@@ -1494,16 +1508,107 @@ impl TcpStream {
 
     fn block(&mut self) {
         self.buffer = Vec::new();
+        self.pending = Vec::new();
         self.frame_captured_at = None;
         self.state = TcpStreamState::Blocked;
     }
 
-    /// Consume only contiguous bytes or verified retransmissions. Already
-    /// emitted DNS frames are not retained: an overlap extending from that
+    fn pending_bytes(&self) -> usize {
+        self.pending
+            .iter()
+            .map(|segment| segment.payload.capacity())
+            .sum()
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.buffer.capacity() + self.pending_bytes()
+    }
+
+    fn has_incomplete_bytes(&self) -> bool {
+        !self.buffer.is_empty() || !self.pending.is_empty()
+    }
+
+    /// Keep disjoint ranges with their original capture times. Validate every
+    /// overlap before publishing any completed frame from the arriving packet.
+    fn queue_segment(
+        &mut self,
+        sequence: u32,
+        payload: &[u8],
+        captured_at: SystemTime,
+        byte_budget: usize,
+    ) -> bool {
+        let start = sequence.wrapping_sub(self.next_sequence) as usize;
+        let Some(end) = start.checked_add(payload.len()) else {
+            return false;
+        };
+        if end > TCP_REASSEMBLY_MAX_WINDOW || (start > 0 && !self.reorder_allowed) {
+            return false;
+        }
+
+        let mut uncovered = Vec::new();
+        let mut cursor = start;
+        for segment in &self.pending {
+            let old_start = segment.sequence.wrapping_sub(self.next_sequence) as usize;
+            let old_end = old_start + segment.payload.len();
+            let overlap_start = start.max(old_start);
+            let overlap_end = end.min(old_end);
+            if overlap_start < overlap_end
+                && payload[overlap_start - start..overlap_end - start]
+                    != segment.payload[overlap_start - old_start..overlap_end - old_start]
+            {
+                return false;
+            }
+            if old_end <= cursor {
+                continue;
+            }
+            if old_start >= end {
+                break;
+            }
+            if cursor < old_start {
+                uncovered.push((cursor - start, old_start - start));
+            }
+            cursor = cursor.max(old_end).min(end);
+        }
+        if cursor < end {
+            uncovered.push((cursor - start, end - start));
+        }
+        // Gap-filling ranges are consumed immediately. They cannot leave more
+        // future ranges than existed before this call, even for a full queue.
+        // At most 2 * MAX_PENDING + 1 descriptors briefly coexist; their small
+        // metadata allocation is separate from the shared payload byte cap.
+        if start > 0 && self.pending.len() + uncovered.len() > TCP_REASSEMBLY_MAX_PENDING {
+            return false;
+        }
+        let mut remaining = byte_budget.saturating_sub(self.allocated_bytes());
+        for (from, to) in uncovered {
+            let len = to - from;
+            if len > remaining {
+                return false;
+            }
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(len).is_err() || bytes.capacity() > remaining {
+                return false;
+            }
+            bytes.extend_from_slice(&payload[from..to]);
+            remaining -= bytes.capacity();
+            self.pending.push(PendingTcpSegment {
+                sequence: sequence.wrapping_add(from as u32),
+                payload: bytes,
+                captured_at,
+            });
+        }
+        self.pending
+            .sort_unstable_by_key(|segment| segment.sequence.wrapping_sub(self.next_sequence));
+        true
+    }
+
+    /// Publish only contiguous bytes or verified retransmissions. Future bytes
+    /// wait for every intervening byte, within a bounded first-epoch queue.
+    /// Emitted DNS frames are not retained: an overlap extending from that
     /// discarded prefix cannot be verified and must not introduce new bytes.
     fn accept(
         &mut self,
-        sequence: u32,
+        mut sequence: u32,
         mut payload: &[u8],
         captured_at: SystemTime,
         byte_budget: usize,
@@ -1513,7 +1618,8 @@ impl TcpStream {
             return true;
         }
         let delta = sequence.wrapping_sub(self.next_sequence) as i32;
-        if delta > 0 {
+        if delta == i32::MIN {
+            // Exactly half the sequence space has no unambiguous ordering.
             self.block();
             return false;
         }
@@ -1540,8 +1646,48 @@ impl TcpStream {
                 return false;
             }
             payload = &payload[overlap..];
+            sequence = self.next_sequence;
         }
 
+        if sequence == self.next_sequence && self.pending.is_empty() {
+            // Ordered traffic retains the allocation-free segment fast path.
+            return self.accept_contiguous(payload, captured_at, byte_budget, &mut emit);
+        }
+        if !self.queue_segment(sequence, payload, captured_at, byte_budget) {
+            self.block();
+            return false;
+        }
+        while self
+            .pending
+            .first()
+            .is_some_and(|segment| segment.sequence == self.next_sequence)
+        {
+            let segment = self.pending.remove(0);
+            // The popped range still owns its allocation while being copied.
+            // Charge it until it is dropped, including protocol-buffer growth.
+            let remaining = byte_budget
+                .saturating_sub(self.pending_bytes())
+                .saturating_sub(segment.payload.capacity());
+            if !self.accept_contiguous(&segment.payload, segment.captured_at, remaining, &mut emit)
+            {
+                self.block();
+                return false;
+            }
+            if self.state != TcpStreamState::Reading {
+                self.pending = Vec::new();
+                break;
+            }
+        }
+        true
+    }
+
+    fn accept_contiguous(
+        &mut self,
+        mut payload: &[u8],
+        captured_at: SystemTime,
+        byte_budget: usize,
+        emit: &mut impl FnMut(&[u8], SystemTime),
+    ) -> bool {
         while !payload.is_empty() {
             if self.buffer.is_empty() {
                 // Each DNS frame gets its own first-byte capture time, even
@@ -1630,6 +1776,11 @@ struct TcpReassembly {
     flows: HashMap<FlowKey, TcpStream>,
     known_flows: HashSet<FlowKey>,
     history_complete: bool,
+    // Reordering needs stronger history than the existing midstream fallback:
+    // even a previously seen ACK/data packet makes a later SYN a reused tuple.
+    // Keep this separate so ordered/no-SYN parsing retains its existing policy.
+    reorder_seen: HashSet<FlowKey>,
+    reorder_history_complete: bool,
     allocated_bytes: usize,
     max_flows: usize,
     max_history: usize,
@@ -1643,6 +1794,8 @@ impl TcpReassembly {
             flows: HashMap::new(),
             known_flows: HashSet::new(),
             history_complete: true,
+            reorder_seen: HashSet::new(),
+            reorder_history_complete: true,
             allocated_bytes: 0,
             max_flows: TCP_REASSEMBLY_MAX_FLOWS,
             max_history: TCP_REASSEMBLY_MAX_HISTORY,
@@ -1652,7 +1805,7 @@ impl TcpReassembly {
 
     fn remove(&mut self, flow: &FlowKey) -> Option<TcpStream> {
         let stream = self.flows.remove(flow)?;
-        self.allocated_bytes -= stream.buffer.capacity();
+        self.allocated_bytes -= stream.allocated_bytes();
         Some(stream)
     }
 
@@ -1671,10 +1824,24 @@ impl TcpReassembly {
         }
     }
 
+    fn remember_reordering(&mut self, flow: FlowKey) {
+        if self.reorder_seen.contains(&flow) {
+            return;
+        }
+        if self.reorder_seen.len() < self.max_history {
+            self.reorder_seen.insert(flow);
+        } else {
+            // Never forget a previously observed direction and then qualify
+            // its later SYN as fresh. Existing first-epoch queues may finish;
+            // future epochs keep the established ordered-only behavior.
+            self.reorder_history_complete = false;
+        }
+    }
+
     fn discard(&mut self, flow: &FlowKey, counters: &CaptureCounters) {
         if self
             .remove(flow)
-            .is_some_and(|stream| !stream.buffer.is_empty())
+            .is_some_and(|stream| stream.has_incomplete_bytes())
         {
             counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -1684,7 +1851,7 @@ impl TcpReassembly {
         let unfinished = self
             .flows
             .values()
-            .filter(|stream| !stream.buffer.is_empty())
+            .filter(|stream| stream.has_incomplete_bytes())
             .count();
         counters
             .rejected_frames
@@ -1698,8 +1865,8 @@ impl TcpReassembly {
         self.flows.retain(|_, stream| {
             let retain = now.saturating_duration_since(stream.last_seen) < TCP_REASSEMBLY_IDLE_TTL;
             if !retain {
-                freed += stream.buffer.capacity();
-                if !stream.buffer.is_empty() {
+                freed += stream.allocated_bytes();
+                if stream.has_incomplete_bytes() {
                     counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1741,6 +1908,9 @@ impl TcpReassembly {
             remote_ip: flow.local_ip,
             remote_port: flow.local_port,
         };
+        let unseen_direction = !self.reorder_seen.contains(&flow);
+        let unseen_tuple = unseen_direction && !self.reorder_seen.contains(&reverse);
+        self.remember_reordering(flow);
         if packet.tcp_flags & 0x04 != 0 {
             self.remember(flow);
             self.remember(reverse);
@@ -1750,6 +1920,24 @@ impl TcpReassembly {
         }
         let syn = packet.tcp_flags & 0x02 != 0;
         let fin = packet.tcp_flags & 0x01 != 0;
+        // The first observed reply SYN may join a still-tracked first client
+        // epoch. A repeated/recovered direction or exhausted history cannot
+        // inherit eligibility, even if its sequence happens to match.
+        let first_syn_ack = syn
+            && packet.tcp_flags & 0x10 != 0
+            && unseen_direction
+            && self.reorder_history_complete
+            && self.flows.get(&reverse).is_some_and(|peer| {
+                peer.reorder_allowed
+                    && peer.state != TcpStreamState::Blocked
+                    && peer.syn_acknowledgement.is_none()
+                    && peer.peer_syn_sequence.is_none()
+                    && packet
+                        .tcp_acknowledgement
+                        .wrapping_sub(peer.syn_sequence.wrapping_add(1))
+                        <= peer.syn_payload_len
+            });
+        let allow_reordering = (unseen_tuple && self.reorder_history_complete) || first_syn_ack;
         if syn {
             self.remember(flow);
             self.remember(reverse);
@@ -1801,7 +1989,7 @@ impl TcpReassembly {
         {
             if stream
                 .as_ref()
-                .is_some_and(|stream| !stream.buffer.is_empty())
+                .is_some_and(|stream| stream.has_incomplete_bytes())
             {
                 counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
             }
@@ -1818,14 +2006,19 @@ impl TcpReassembly {
                     self.discard(&oldest, counters);
                 }
             }
-            stream = Some(TcpStream::new(
+            let mut replacement = TcpStream::new(
                 kind,
                 packet.tcp_sequence,
                 syn_acknowledgement,
                 packet.payload.len() as u32,
                 captured_at,
                 now,
-            ));
+            );
+            // Queueing never broadens the accepted byte order of a known
+            // replacement epoch. This includes nonconsecutive ISN reuse and
+            // streams whose old payload state was evicted, expired or retired.
+            replacement.reorder_allowed = allow_reordering;
+            stream = Some(replacement);
         }
         let Some(mut stream) = stream else {
             // Complete-packet fallback is only for genuinely unseen tuples.
@@ -1869,11 +2062,11 @@ impl TcpReassembly {
             stream.block();
             false
         };
-        if !accepted || (fin && !stream.buffer.is_empty()) {
+        if !accepted || (fin && stream.has_incomplete_bytes()) {
             counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
         }
         if !fin {
-            self.allocated_bytes += stream.buffer.capacity();
+            self.allocated_bytes += stream.allocated_bytes();
             self.flows.insert(flow, stream);
         }
     }
@@ -6456,11 +6649,20 @@ mod tests {
                 self.streams
                     .flows
                     .values()
-                    .map(|stream| stream.buffer.capacity())
+                    .map(TcpStream::allocated_bytes)
                     .sum::<usize>()
             );
             assert!(self.streams.allocated_bytes <= self.streams.max_bytes);
             assert!(self.streams.flows.len() <= self.streams.max_flows);
+            assert!(self.streams.reorder_seen.len() <= self.streams.max_history);
+            for stream in self.streams.flows.values() {
+                assert!(stream.pending.len() <= TCP_REASSEMBLY_MAX_PENDING);
+                for segment in &stream.pending {
+                    let ahead = segment.sequence.wrapping_sub(stream.next_sequence) as usize;
+                    assert!(ahead > 0);
+                    assert!(ahead + segment.payload.len() <= TCP_REASSEMBLY_MAX_WINDOW);
+                }
+            }
             self.receiver.try_iter().collect()
         }
     }
@@ -6473,6 +6675,681 @@ mod tests {
             remote_ip: flow.local_ip,
             remote_port: flow.local_port,
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_reorders_tls_permutations_and_keeps_first_byte_time() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = fragment_client_hello(&build_tls_client_hello("reordered.test"), &[1, 2, 27]);
+        let boundaries = [0, 2, 25, 43, hello.len()];
+        let captured = SystemTime::now() - Duration::from_secs(10);
+        let now = Instant::now();
+        for syn_sequence in [1000u32, u32::MAX - 20] {
+            for first in 0..4 {
+                for second in 0..4 {
+                    for third in 0..4 {
+                        if first == second || first == third || second == third {
+                            continue;
+                        }
+                        let order = [first, second, third, 6 - first - second - third];
+                        let first_byte_time = captured
+                            + Duration::from_secs(
+                                order.iter().position(|part| *part == 0).unwrap() as u64 + 1,
+                            );
+                        let mut capture = TcpTestCapture::new();
+                        capture.feed(flow, (syn_sequence, 0, 0x02), &[], captured, now);
+                        for (arrival, part) in order.into_iter().enumerate() {
+                            let start = boundaries[part];
+                            let end = boundaries[part + 1];
+                            let messages = capture.feed(
+                                flow,
+                                (syn_sequence.wrapping_add(1 + start as u32), 0, 0x18),
+                                &hello[start..end],
+                                captured + Duration::from_secs(arrival as u64 + 1),
+                                now,
+                            );
+                            if arrival == 3 {
+                                assert!(matches!(
+                                    messages.as_slice(),
+                                    [PcapMsg::SniMapping { hostname, captured_at, .. }]
+                                        if hostname == "reordered.test"
+                                            && *captured_at == first_byte_time
+                                ));
+                            } else {
+                                assert!(messages.is_empty(), "a missing range cannot emit SNI");
+                            }
+                        }
+                        assert_eq!(capture.streams.allocated_bytes, 0);
+                        assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_reorders_dns_without_refreshing_queued_timestamps() {
+        let flow = reverse_test_flow(flow("203.0.113.1".parse().unwrap(), 53, 53000));
+        let first = dns_response_with_records(
+            "earlier-sequence.test",
+            1,
+            &[("earlier-sequence.test", 1, 120, vec![203, 0, 113, 1])],
+        );
+        let second = dns_response_with_records(
+            "earlier-capture.test",
+            1,
+            &[("earlier-capture.test", 1, 30, vec![203, 0, 113, 2])],
+        );
+        let first = frame_tcp_dns(&[&first]);
+        let second = frame_tcp_dns(&[&second]);
+        let captured = SystemTime::now() - Duration::from_secs(10);
+        let now = Instant::now();
+        let syn_sequence = u32::MAX - 20;
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (syn_sequence, 1001, 0x12), &[], captured, now);
+        for seconds in [1, 2] {
+            assert!(
+                capture
+                    .feed(
+                        flow,
+                        (
+                            syn_sequence.wrapping_add(1 + first.len() as u32),
+                            1001,
+                            0x18
+                        ),
+                        &second,
+                        captured + Duration::from_secs(seconds),
+                        now,
+                    )
+                    .is_empty()
+            );
+            assert_eq!(capture.streams.flows[&flow].pending.len(), 1);
+            assert_eq!(capture.streams.allocated_bytes, second.len());
+        }
+        let messages = capture.feed(
+            flow,
+            (syn_sequence.wrapping_add(1), 1001, 0x18),
+            &[first, second].concat(),
+            captured + Duration::from_secs(3),
+            now,
+        );
+        assert_eq!(messages.len(), 2);
+        for (message, expected, ttl, seconds) in [
+            (&messages[0], "earlier-sequence.test", 120, 3),
+            (&messages[1], "earlier-capture.test", 30, 1),
+        ] {
+            assert!(matches!(
+                message,
+                PcapMsg::DnsMapping { hostname, ttl_seconds, captured_at, .. }
+                    if hostname == expected && *ttl_seconds == ttl
+                        && *captured_at == captured + Duration::from_secs(seconds)
+            ));
+        }
+        assert!(capture.streams.flows[&flow].pending.is_empty());
+        assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_checks_queued_overlaps_before_emitting_any_mapping() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("queued-overlap.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for conflict in ["none", "future", "gap-fill"] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            for _ in 0..16 {
+                assert!(
+                    capture
+                        .feed(flow, (1031, 0, 0x18), &hello[30..50], captured, now)
+                        .is_empty()
+                );
+                assert_eq!(capture.streams.allocated_bytes, 20);
+                assert_eq!(capture.streams.flows[&flow].pending.len(), 1);
+            }
+            let mut overlapping = hello[20..60].to_vec();
+            if conflict == "future" {
+                overlapping[10] ^= 1;
+            }
+            assert!(
+                capture
+                    .feed(flow, (1021, 0, 0x18), &overlapping, captured, now)
+                    .is_empty()
+            );
+            let mut fill = hello.clone();
+            if conflict == "gap-fill" {
+                fill[35] ^= 1;
+            }
+            let messages = capture.feed(flow, (1001, 0, 0x18), &fill, captured, now);
+            if conflict == "none" {
+                assert!(
+                    matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }]
+                    if hostname == "queued-overlap.test")
+                );
+                assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+            } else {
+                assert!(messages.is_empty());
+                assert!(capture.streams.flows[&flow].state == TcpStreamState::Blocked);
+                assert!(
+                    capture
+                        .feed(flow, (1001, 0, 0x18), &hello, captured, now)
+                        .is_empty()
+                );
+                assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+            }
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+
+        // A later conflict in this same packet must also suppress an otherwise
+        // complete earlier DNS frame: validate all queued overlaps before emit.
+        let dns_flow = reverse_test_flow(FlowKey {
+            remote_port: 53,
+            ..flow
+        });
+        let response = dns_response_with_records(
+            "queued-conflict.test",
+            1,
+            &[("queued-conflict.test", 1, 60, vec![203, 0, 113, 1])],
+        );
+        let one_frame = frame_tcp_dns(&[&response]);
+        let mut both = frame_tcp_dns(&[&response, &response]);
+        let queued_start = one_frame.len() + 20;
+        let mut capture = TcpTestCapture::new();
+        capture.feed(dns_flow, (1000, 1, 0x12), &[], captured, now);
+        assert!(
+            capture
+                .feed(
+                    dns_flow,
+                    (1001 + queued_start as u32, 1, 0x18),
+                    &both[queued_start..],
+                    captured,
+                    now,
+                )
+                .is_empty()
+        );
+        both[queued_start + 5] ^= 1;
+        assert!(
+            capture
+                .feed(dns_flow, (1001, 1, 0x18), &both, captured, now)
+                .is_empty()
+        );
+        assert_eq!(capture.counters.snapshot().mappings, 0);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+        assert_eq!(capture.streams.allocated_bytes, 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_bounds_sparse_ranges_and_allows_a_full_queue_to_drain() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("bounded-reordering.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for overflow in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            for index in 1..=TCP_REASSEMBLY_MAX_PENDING {
+                assert!(
+                    capture
+                        .feed(
+                            flow,
+                            (1001 + index as u32, 0, 0x18),
+                            &hello[index..index + 1],
+                            captured,
+                            now,
+                        )
+                        .is_empty()
+                );
+            }
+            assert_eq!(
+                capture.streams.flows[&flow].pending.len(),
+                TCP_REASSEMBLY_MAX_PENDING
+            );
+            assert_eq!(capture.streams.allocated_bytes, TCP_REASSEMBLY_MAX_PENDING);
+            if overflow {
+                let index = TCP_REASSEMBLY_MAX_PENDING + 1;
+                assert!(
+                    capture
+                        .feed(
+                            flow,
+                            (1001 + index as u32, 0, 0x18),
+                            &hello[index..index + 1],
+                            captured,
+                            now,
+                        )
+                        .is_empty()
+                );
+            }
+            let messages = capture.feed(flow, (1001, 0, 0x18), &hello, captured, now);
+            if overflow {
+                assert!(messages.is_empty());
+                assert!(capture.streams.flows[&flow].state == TcpStreamState::Blocked);
+                assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+            } else {
+                assert!(
+                    matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }]
+                    if hostname == "bounded-reordering.test")
+                );
+                assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+            }
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_pending_allocations_and_drain_copies_share_the_budget() {
+        let first = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let second = FlowKey {
+            local_port: 40002,
+            ..first
+        };
+        let hello = build_tls_client_hello("pending-budget.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.streams.max_bytes = 48;
+        for flow in [first, second] {
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            assert!(
+                capture
+                    .feed(flow, (1021, 0, 0x18), &hello[20..40], captured, now)
+                    .is_empty()
+            );
+        }
+        assert_eq!(capture.streams.allocated_bytes, 40);
+        assert!(
+            capture
+                .feed(first, (1046, 0, 0x18), &hello[45..54], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&first].state == TcpStreamState::Blocked);
+        assert_eq!(capture.streams.allocated_bytes, 20);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+
+        // Queueing and protocol assembly momentarily own separate copies.
+        // The popped segment must remain charged until that copy is dropped.
+        let mut capture = TcpTestCapture::new();
+        capture.streams.max_bytes = hello.len();
+        capture.feed(first, (1000, 0, 0x02), &[], captured, now);
+        assert!(
+            capture
+                .feed(first, (1006, 0, 0x18), &hello[5..], captured, now)
+                .is_empty()
+        );
+        assert_eq!(capture.streams.allocated_bytes, hello.len() - 5);
+        assert!(
+            capture
+                .feed(first, (1001, 0, 0x18), &hello[..5], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&first].state == TcpStreamState::Blocked);
+        assert_eq!(capture.streams.allocated_bytes, 0);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_rejects_unbounded_and_half_space_sequence_gaps() {
+        let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let hello = build_tls_client_hello("bounded-gap.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for ahead in [TCP_REASSEMBLY_MAX_WINDOW as u32, 0x8000_0000] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            assert!(
+                capture
+                    .feed(
+                        flow,
+                        (1001u32.wrapping_add(ahead), 0, 0x18),
+                        &[0],
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&flow].state == TcpStreamState::Blocked);
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+            assert!(
+                capture
+                    .feed(flow, (1001, 0, 0x18), &hello, captured, now)
+                    .is_empty()
+            );
+            capture.feed(flow, (2000, 0, 0x02), &[], captured, now);
+            assert!(!capture.streams.flows[&flow].reorder_allowed);
+            assert!(matches!(
+                capture.feed(flow, (2001, 0, 0x18), &hello, captured, now).as_slice(),
+                [PcapMsg::SniMapping { hostname, .. }] if hostname == "bounded-gap.test"
+            ));
+        }
+        let mut capture = TcpTestCapture::new();
+        capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+        assert!(
+            capture
+                .feed(
+                    flow,
+                    (1000 + TCP_REASSEMBLY_MAX_WINDOW as u32, 0, 0x18),
+                    &[0],
+                    captured,
+                    now,
+                )
+                .is_empty()
+        );
+        assert_eq!(capture.streams.flows[&flow].pending.len(), 1);
+        assert_eq!(capture.streams.allocated_bytes, 1);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+        capture.streams.finish(&capture.counters);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_first_syn_ack_inherits_queue_permission_only_once() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "first-epoch.test",
+            1,
+            &[("first-epoch.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for syn_payload_len in [0, 7] {
+            let acknowledgement = 1001 + syn_payload_len as u32;
+            let mut capture = TcpTestCapture::new();
+            capture.feed(
+                client,
+                (1000, 0, 0x02),
+                &response[..syn_payload_len],
+                captured,
+                now,
+            );
+            capture.feed(server, (5000, acknowledgement, 0x12), &[], captured, now);
+            assert!(capture.streams.flows[&server].reorder_allowed);
+            assert!(
+                capture
+                    .feed(
+                        server,
+                        (5021, acknowledgement, 0x18),
+                        &response[20..],
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+            let queued = capture.streams.flows[&server].pending_bytes();
+            capture.feed(server, (5000, acknowledgement, 0x12), &[], captured, now);
+            assert_eq!(capture.streams.flows[&server].pending_bytes(), queued);
+            assert!(capture.streams.flows[&server].reorder_allowed);
+            assert!(matches!(
+                capture.feed(server, (5001, acknowledgement, 0x18), &response[..20], captured, now).as_slice(),
+                [PcapMsg::DnsMapping { hostname, .. }] if hostname == "first-epoch.test"
+            ));
+            assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+        }
+        for reason in ["seen-server", "seen-client", "bad-ack", "history-overflow"] {
+            let mut capture = TcpTestCapture::new();
+            capture.streams.max_history = 2;
+            if reason == "seen-client" {
+                capture.feed(client, (900, 0, 0x10), &[], captured, now);
+            }
+            capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+            if reason == "seen-server" {
+                capture.feed(server, (5001, 1001, 0x10), &[], captured, now);
+            }
+            if reason == "history-overflow" {
+                for local_port in [53001, 53002] {
+                    let other = FlowKey {
+                        local_port,
+                        ..client
+                    };
+                    capture.feed(other, (900, 0, 0x10), &[], captured, now);
+                }
+                assert!(!capture.streams.reorder_history_complete);
+            }
+            let acknowledgement = if reason == "bad-ack" { 999 } else { 1001 };
+            capture.feed(server, (5000, acknowledgement, 0x12), &[], captured, now);
+            assert!(!capture.streams.flows[&server].reorder_allowed, "{reason}");
+            assert!(
+                capture
+                    .feed(
+                        server,
+                        (5021, acknowledgement, 0x18),
+                        &response[20..],
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&server].state == TcpStreamState::Blocked);
+            assert!(
+                capture
+                    .feed(
+                        server,
+                        (5001, acknowledgement, 0x18),
+                        &response,
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_replacements_cannot_queue_old_epoch_tails() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "old-epoch.test",
+            1,
+            &[("old-epoch.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for discard_old in [false, true] {
+            for new_client in [500, 2000] {
+                for new_server in [4900, 5000] {
+                    for prefix_first in [false, true] {
+                        let mut capture = TcpTestCapture::new();
+                        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+                        assert!(
+                            capture
+                                .feed(server, (5021, 1001, 0x18), &response[20..], captured, now)
+                                .is_empty()
+                        );
+                        if discard_old {
+                            capture.feed(server, (5001, 1001, 0x04), &[], captured, now);
+                        }
+                        capture.feed(client, (new_client, 0, 0x02), &[], captured, now);
+                        capture.feed(
+                            server,
+                            (new_server, new_client + 1, 0x12),
+                            &[],
+                            captured,
+                            now,
+                        );
+                        assert!(!capture.streams.flows[&server].reorder_allowed);
+                        if prefix_first {
+                            assert!(
+                                capture
+                                    .feed(
+                                        server,
+                                        (new_server + 1, new_client + 1, 0x18),
+                                        &response[..10],
+                                        captured,
+                                        now,
+                                    )
+                                    .is_empty()
+                            );
+                        }
+                        // This old tail is either twenty or 120 bytes beyond
+                        // the replacement's start, even if its ACK looks newer.
+                        assert!(
+                            capture
+                                .feed(server, (5021, 1001, 0x18), &response[20..], captured, now)
+                                .is_empty()
+                        );
+                        assert!(capture.streams.flows[&server].state == TcpStreamState::Blocked);
+                        assert_eq!(capture.counters.snapshot().mappings, 0);
+                        assert_eq!(capture.counters.snapshot().rejected_frames, 2);
+                        assert_eq!(capture.streams.allocated_bytes, 0);
+                        // Ordered recovery stays available after observed SYN.
+                        capture.feed(client, (3000, 0, 0x02), &[], captured, now);
+                        capture.feed(server, (7000, 3001, 0x12), &[], captured, now);
+                        assert!(!capture.streams.flows[&server].reorder_allowed);
+                        assert_eq!(
+                            capture
+                                .feed(server, (7001, 3001, 0x18), &response, captured, now)
+                                .len(),
+                            1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_queue_history_survives_retirement_and_overflow() {
+        let first = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let second = FlowKey {
+            local_port: 40002,
+            ..first
+        };
+        let hello = build_tls_client_hello("history-queue.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for retirement in ["replace", "reset", "expire", "evict"] {
+            let mut capture = TcpTestCapture::new();
+            capture.streams.max_flows = 1;
+            capture.feed(first, (1000, 0, 0x02), &[], captured, now);
+            assert!(
+                capture
+                    .feed(first, (1021, 0, 0x18), &hello[20..], captured, now)
+                    .is_empty()
+            );
+            let later = if retirement == "expire" {
+                now + Duration::from_secs(60)
+            } else {
+                now
+            };
+            match retirement {
+                "reset" => {
+                    capture.feed(first, (1001, 0, 0x04), &[], captured, later);
+                }
+                "expire" => capture.streams.expire(later, &capture.counters),
+                "evict" => {
+                    capture.feed(second, (5000, 0, 0x02), &[], captured, later);
+                }
+                _ => {}
+            }
+            capture.feed(first, (2000, 0, 0x02), &[], captured, later);
+            assert!(!capture.streams.flows[&first].reorder_allowed);
+            assert!(capture.streams.flows[&first].pending.is_empty());
+            assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+            // Nonconsecutive local ISN reuse cannot recover queue eligibility.
+            capture.feed(first, (1000, 0, 0x02), &[], captured, later);
+            assert!(!capture.streams.flows[&first].reorder_allowed);
+            assert!(
+                capture
+                    .feed(first, (1021, 0, 0x18), &hello[20..], captured, later)
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&first].state == TcpStreamState::Blocked);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 2);
+        }
+
+        let mut capture = TcpTestCapture::new();
+        capture.streams.max_history = 1;
+        capture.feed(first, (1000, 0, 0x02), &[], captured, now);
+        assert!(capture.streams.flows[&first].reorder_allowed);
+        assert!(
+            capture
+                .feed(first, (1021, 0, 0x18), &hello[20..], captured, now)
+                .is_empty()
+        );
+        // Exhaust exact history without retiring the already eligible queue.
+        capture.feed(second, (9000, 0, 0x10), &[], captured, now);
+        assert!(!capture.streams.reorder_history_complete);
+        capture.feed(first, (1000, 0, 0x02), &[], captured, now);
+        assert!(capture.streams.flows[&first].reorder_allowed);
+        assert_eq!(
+            capture
+                .feed(first, (1001, 0, 0x18), &hello[..20], captured, now)
+                .len(),
+            1
+        );
+        assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+        capture.feed(second, (2000, 0, 0x02), &[], captured, now);
+        assert!(!capture.streams.flows[&second].reorder_allowed);
+        assert!(
+            capture
+                .feed(second, (2021, 0, 0x18), &hello[20..], captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&second].state == TcpStreamState::Blocked);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_finishes_pending_only_streams_and_frees_completed_tls_queue() {
+        let tls = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let dns = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let hello = build_tls_client_hello("pending-finish.test");
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "pending-finish.test",
+            1,
+            &[("pending-finish.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for (flow, payload) in [(tls, &hello), (dns, &response)] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
+            assert!(
+                capture
+                    .feed(flow, (1101, 0, 0x18), payload, captured, now)
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&flow].buffer.is_empty());
+            assert_eq!(capture.streams.flows[&flow].pending.len(), 1);
+            assert!(capture.streams.allocated_bytes > 0);
+            capture.streams.finish(&capture.counters);
+            assert!(capture.streams.flows.is_empty());
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+            assert_eq!(capture.counters.snapshot().mappings, 0);
+            capture.streams.finish(&capture.counters);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+        }
+        let mut capture = TcpTestCapture::new();
+        capture.feed(tls, (1000, 0, 0x02), &[], captured, now);
+        assert!(
+            capture
+                .feed(tls, (9000, 0, 0x18), &[1, 2, 3], captured, now)
+                .is_empty()
+        );
+        assert_eq!(
+            capture
+                .feed(tls, (1001, 0, 0x18), &hello, captured, now)
+                .len(),
+            1
+        );
+        assert!(capture.streams.flows[&tls].state == TcpStreamState::Complete);
+        assert!(capture.streams.flows[&tls].pending.is_empty());
+        assert_eq!(capture.streams.allocated_bytes, 0);
+        capture.streams.finish(&capture.counters);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 0);
     }
 
     #[cfg(feature = "pcap")]
@@ -6719,7 +7596,7 @@ mod tests {
 
     #[cfg(feature = "pcap")]
     #[test]
-    fn tcp_reassembly_conflicts_and_gaps_block_complete_packet_fallback_until_new_syn() {
+    fn tcp_reassembly_conflicts_and_unbounded_gaps_block_fallback_until_new_syn() {
         let flow = flow("203.0.113.1".parse().unwrap(), 443, 40001);
         let hello = build_tls_client_hello("original.test");
         let fresh = build_tls_client_hello("fresh.test");
@@ -6734,7 +7611,10 @@ mod tests {
                 bytes[0] ^= 1;
                 (1011, bytes)
             } else {
-                (1032, hello[30..].to_vec())
+                (
+                    1031 + TCP_REASSEMBLY_MAX_WINDOW as u32 + 1,
+                    hello[30..].to_vec(),
+                )
             };
             assert!(
                 capture
@@ -7138,19 +8018,22 @@ mod tests {
             (tls_flow, build_tls_client_hello("retired.test")),
             (dns_flow, dns),
         ] {
-            for state in ["partial", "blocked", "complete"] {
+            for state in ["partial", "pending", "blocked", "complete"] {
                 for retirement in ["eviction", "idle", "fin", "reset", "synack", "peer_syn"] {
                     let mut capture = TcpTestCapture::new();
                     capture.streams.max_flows = 1;
                     capture.feed(flow, (1000, 0, 0x02), &[], captured, now);
                     let initial = if state == "complete" {
                         &frame[..]
+                    } else if state == "pending" {
+                        &frame[20..]
                     } else {
                         &frame[..20]
                     };
+                    let initial_sequence = if state == "pending" { 1021 } else { 1001 };
                     assert_eq!(
                         capture
-                            .feed(flow, (1001, 0, 0x18), initial, captured, now)
+                            .feed(flow, (initial_sequence, 0, 0x18), initial, captured, now)
                             .len(),
                         usize::from(state == "complete"),
                     );
@@ -7181,7 +8064,7 @@ mod tests {
                         "fin" => {
                             capture.feed(
                                 flow,
-                                (1001 + initial.len() as u32, 0, 0x11),
+                                (initial_sequence + initial.len() as u32, 0, 0x11),
                                 &[],
                                 captured,
                                 now,

@@ -14,6 +14,7 @@ python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "TCP stream attributi
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import select
 import socket
@@ -100,7 +101,20 @@ def capture(label, packets, ages=None):
             output.write(packet)
     return path
 
-def observe(label, fixture, expected_name, expected_source, mappings, executable=binary, *, rejected=None):
+def packet_time(fixture, index):
+    # Read the independent capture's wire timestamp, without using rano's parser.
+    with fixture.open('rb') as source:
+        source.seek(24)
+        for current in range(index + 1):
+            header = source.read(16)
+            assert len(header) == 16, 'capture omitted the expected first-byte packet'
+            seconds, micros, length, _ = struct.unpack('<IIII', header)
+            if current == index:
+                return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=micros)
+            source.seek(length, 1)
+
+def observe(label, fixture, expected_name, expected_source, mappings, executable=binary, *,
+            rejected=None, first_byte_frame=None):
     database = root / f'{label}.sqlite'
     file_log = root / f'{label}.file.jsonl'
     args = [executable, '--no-config', '--pcap', '--once', '--no-dns', '--json', '--no-banner',
@@ -134,6 +148,9 @@ def observe(label, fixture, expected_name, expected_source, mappings, executable
         if expected_source is not None:
             evidence = json.loads(row['ownership_json'])['domain_evidence']
             assert evidence['capture_kind'] == 'offline', evidence
+            if first_byte_frame is not None:
+                captured = datetime.fromisoformat(evidence['captured_at'].replace('Z', '+00:00'))
+                assert captured == packet_time(fixture, first_byte_frame), f'{label}: first-byte time differs: {evidence}'
     with sqlite3.connect(database) as connection:
         durable = connection.execute(
             "SELECT domain,domain_source FROM events WHERE event='connect' AND local_port=? AND remote_port=443",
@@ -141,7 +158,8 @@ def observe(label, fixture, expected_name, expected_source, mappings, executable
         ).fetchall()
         assert durable == [(expected_name, expected_source)], f'{label}: SQLite attribution differs: {durable}'
     receipt = {'label': label, 'binary': executable, 'pcap_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(),
-               'expected_domain': expected_name, 'expected_source': expected_source, 'summary': summary}
+               'expected_domain': expected_name, 'expected_source': expected_source,
+               'first_byte_frame': first_byte_frame, 'summary': summary}
     (root / f'{label}.receipt.json').write_text(json.dumps(receipt, indent=2))
     print(f'PASS {label}: held tuple={local_endpoint}->{remote_endpoint}, domain={expected_name}, mappings={mappings}', flush=True)
 
@@ -211,6 +229,68 @@ try:
     observe('split-dns', dns_fixture, 'dns-split.fixture.test', 'dns', 2)
     unfinished_dns = capture('unfinished-dns-at-eof', split_dns[:3])
     observe('unfinished-dns-at-eof', unfinished_dns, 'unknown', None, 0, rejected=1)
+    # These pcaps contain exactly the same OpenSSL/DNS bytes as the ordered
+    # positive controls. Only TCP arrival order and capture times differ.
+    reordered_tls = [split_tls[0], split_tls[4], *split_tls[1:4]]
+    reorder_tls_fixture = capture('out-of-order-tls', reordered_tls, [2, 2, 1, .5, 0])
+    observe('out-of-order-tls', reorder_tls_fixture, 'split.fixture.test', 'sni', 1,
+            rejected=0, first_byte_frame=2)
+    reordered_dns = [split_dns[index] for index in (0, 4, 2, 1, 3)]
+    reorder_dns_fixture = capture('out-of-order-dns', reordered_dns, [2, 2, 1.5, 1, 0])
+    observe('out-of-order-dns', reorder_dns_fixture, 'dns-split.fixture.test', 'dns', 2,
+            rejected=0, first_byte_frame=3)
+
+    wrapped = segmented(flow, hello, [2, 5, 37], 0xfffffffe)
+    observe('out-of-order-sequence-wrap', capture('out-of-order-sequence-wrap',
+            [wrapped[0], wrapped[4], *wrapped[1:4]]), 'split.fixture.test', 'sni', 1, rejected=0)
+    observe('out-of-order-identical-retransmission', capture('out-of-order-identical-retransmission',
+            [split_tls[0], split_tls[4], split_tls[4], *split_tls[1:4]]),
+            'split.fixture.test', 'sni', 1, rejected=0)
+    observe('out-of-order-multi-record-tls', capture('out-of-order-multi-record-tls',
+            [record_packets[0], record_packets[5], *record_packets[1:5]]),
+            'split.fixture.test', 'sni', 1, rejected=0)
+
+    assert len(hello) > 97, 'OpenSSL ClientHello is too short for independent overlap ranges'
+    queued = tcp_frame(flow, 4001 + 37, hello[37:97])
+    overlap = tcp_frame(flow, 4001 + 67, hello[67:])
+    prefix = tcp_frame(flow, 4001, hello[:37])
+    observe('out-of-order-compatible-overlap', capture('out-of-order-compatible-overlap',
+            [split_tls[0], queued, overlap, prefix]), 'split.fixture.test', 'sni', 1, rejected=0)
+    different = bytes([hello[67] ^ 0x20]) + hello[68:]
+    # The conflicting byte arrives before any contiguous ClientHello exists.
+    # Filling the gap and replaying a whole hello must not revive that epoch.
+    observe('out-of-order-conflicting-overlap', capture('out-of-order-conflicting-overlap',
+            [split_tls[0], queued, tcp_frame(flow, 4001 + 67, different), prefix,
+             tcp_frame(flow, 4001, hello)]), 'unknown', None, 0, rejected=1)
+
+    # A self-contained valid message still supplies no evidence while its
+    # preceding stream bytes are missing. EOF must account for that queue.
+    observe('pending-only-tls-at-eof', capture('pending-only-tls-at-eof',
+            [split_tls[0], tcp_frame(flow, 4101, hello)]), 'unknown', None, 0, rejected=1)
+    observe('pending-only-dns-at-eof', capture('pending-only-dns-at-eof',
+            [split_dns[0], tcp_frame(dns_flow, 4101, reply)]), 'unknown', None, 0, rejected=1)
+    observe('out-of-order-without-syn', capture('out-of-order-without-syn', reordered_tls[1:]),
+            'unknown', None, 0)
+
+    # Thirty-three separated bytes exceed the supported 32 queued ranges.
+    # Likewise a future segment beyond 256 KiB cannot become trusted later.
+    separated = [tcp_frame(flow, 4001 + offset, hello[offset:offset + 1])
+                 for offset in range(2, 68, 2)]
+    observe('out-of-order-range-limit', capture('out-of-order-range-limit',
+            [split_tls[0], *separated, tcp_frame(flow, 4001, hello)]), 'unknown', None, 0, rejected=1)
+    observe('out-of-order-gap-limit', capture('out-of-order-gap-limit',
+            [split_tls[0], tcp_frame(flow, 4001 + 256 * 1024 + 1, hello[:2]),
+             tcp_frame(flow, 4001, hello)]), 'unknown', None, 0, rejected=1)
+
+    reorder_baseline = os.environ.get('RANO_PCAP_REORDER_BASELINE')
+    if reorder_baseline:
+        reference = str(Path(reorder_baseline).resolve())
+        observe('baseline-out-of-order-tls', reorder_tls_fixture, 'unknown', None, 0, reference, rejected=1)
+        observe('baseline-out-of-order-dns', reorder_dns_fixture, 'unknown', None, 0, reference, rejected=1)
+        observe('baseline-ordered-tls-control', tls_fixture, 'split.fixture.test', 'sni', 1, reference, rejected=0)
+        observe('baseline-ordered-dns-control', dns_fixture, 'dns-split.fixture.test', 'dns', 2, reference, rejected=0)
+        print('PASS same-capture baseline rejects reordered DNS/TLS; both ordered controls retain attribution', flush=True)
+
     expired = segmented(dns_flow, dns_reply('expired.fixture.test', ready['remote'][0], ttl=1), [1])
     observe('dns-first-byte-ttl', capture('dns-first-byte-ttl', expired, [10, 10, 0]), 'unknown', None, 1)
     observe('offline-idle-expiry', capture('offline-idle-expiry', expired, [40, 40, 0]), 'unknown', None, 0)
