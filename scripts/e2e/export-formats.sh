@@ -355,6 +355,117 @@ for format_name in ('csv', 'jsonl'):
         broken.stderr.close()
 
 assert hashlib.sha256(database.read_bytes()).hexdigest() == original_hash
+
+# The final SQLite row has the wrong storage class. A streaming consumer
+# receives all preceding rows, proving this failure occurs after real output.
+malformed = artifacts / 'malformed.sqlite'
+malformed.write_bytes(database.read_bytes())
+with sqlite3.connect(malformed) as connection:
+    connection.execute('UPDATE events SET cmdline=? WHERE id=?', [b'bad type', count])
+# Keep the input small enough for SQLite to sort in memory under RLIMIT_FSIZE.
+small = artifacts / 'small.sqlite'
+with sqlite3.connect(small) as connection:
+    connection.execute('CREATE TABLE events (id INTEGER PRIMARY KEY, ts TEXT, provider TEXT, cmdline TEXT)')
+    connection.executemany('INSERT INTO events VALUES (?,?,?,?)',
+                           ((i, '2026-01-01T00:00:00Z', 'anthropic', command_line) for i in range(64)))
+prior = b'previous complete export\n'
+for format_name in ('csv', 'jsonl'):
+    command = [binary, 'export', '--format', format_name, '--fields', 'ts,provider,cmdline', '--sqlite']
+    broken = subprocess.run(command + [str(malformed)], capture_output=True, timeout=20)
+    assert broken.returncode > 0 and b'Failed to read row' in broken.stderr
+    assert len(records(broken.stdout, format_name)) == count - 1
+    destination = artifacts / f'retained.{format_name}'
+    destination.write_bytes(prior)
+    destination.chmod(0o640)
+    linked = artifacts / f'linked.{format_name}'
+    os.link(destination, linked)
+    alias = artifacts / f'alias.{format_name}'
+    alias.symlink_to(destination.name)
+    fresh = artifacts / f'unpublished.{format_name}'
+    for output in (alias, fresh):
+        result = subprocess.run(command + [str(malformed), '--output', str(output)],
+                                capture_output=True, timeout=20)
+        assert result.returncode > 0 and b'Failed to read row' in result.stderr
+        assert destination.read_bytes() == prior, 'late decode error replaced the previous archive'
+        assert linked.read_bytes() == prior and alias.is_symlink() and not fresh.exists()
+
+    # Exercise failure of the actual regular-file writer, independently of SQLite.
+    import resource
+    def limit_archive_size():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16384, 16384))
+    failed = subprocess.run(command + [str(small), '--output', str(alias)], capture_output=True,
+                            preexec_fn=limit_archive_size, timeout=20)
+    assert failed.returncode > 0 and b'Write error' in failed.stderr, failed.stderr
+    assert alias.read_bytes() == prior and linked.read_bytes() == prior
+
+    # Signal after bytes reach the staging file. A cancelled export must
+    # remove its staging directory without touching the original destination.
+    export = subprocess.Popen(command + [str(database), '--output', str(alias)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 10
+        while not any(p.stat().st_size > 0 for p in artifacts.glob('.rano-export-*/*')):
+            assert export.poll() is None and time.monotonic() < deadline, 'no staged rows observed'
+            time.sleep(.001)
+        export.send_signal(signal.SIGTERM)
+        _, errors = export.communicate(timeout=15)
+        assert export.returncode > 0 and b'Export interrupted' in errors, errors
+        assert alias.read_bytes() == prior
+    finally:
+        if export.poll() is None:
+            export.kill(); export.wait(timeout=5)
+    assert not list(artifacts.glob('.rano-export-*'))
+    subprocess.run(command + [str(database), '--output', str(alias)], capture_output=True,
+                   check=True, timeout=20)
+    assert len(records(alias.read_bytes(), format_name)) == count
+    assert alias.is_symlink() and destination.stat().st_mode & 0o777 == 0o640
+    assert linked.read_bytes() == prior
+    print(f'PASS {format_name}: committed complete archive, preserved prior data on late decode/write/cancel failures')
+
+if sys.platform.startswith('linux'):
+    import errno
+    import struct
+    restricted = artifacts / 'restricted.jsonl'
+    restricted.write_bytes(prior)
+    restricted.chmod(0o640)
+    # Linux ACL v2 with a named user and a group mask. Copying just its
+    # st_mode would expose data to the owning group, which has no access.
+    acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', tag, mode, uid)
+        for tag, mode, uid in [(1, 6, 0xffffffff), (2, 4, os.geteuid()), (4, 0, 0xffffffff),
+                               (16, 4, 0xffffffff), (32, 0, 0xffffffff)])
+    try:
+        os.setxattr(restricted, 'system.posix_acl_access', acl)
+    except OSError as error:
+        if error.errno != errno.ENOTSUP:
+            raise
+    else:
+        protected = subprocess.run(command + [str(small), '--output', str(restricted)],
+                                   capture_output=True, timeout=20)
+        assert protected.returncode > 0 and b'permissions' in protected.stderr
+        assert restricted.read_bytes() == prior and os.getxattr(restricted, 'system.posix_acl_access') == acl
+        print('PASS existing ACL preserved on refusal')
+if os.geteuid() != 0:
+    readonly = artifacts / 'no-staging'
+    readonly.mkdir()
+    retained = readonly / 'events.jsonl'
+    retained.write_bytes(prior)
+    readonly.chmod(0o555)
+    try:
+        denied = subprocess.run(command + [str(small), '--output', str(retained)],
+                                capture_output=True, timeout=20)
+        assert denied.returncode > 0 and retained.read_bytes() == prior
+    finally:
+        readonly.chmod(0o755)
+if Path('/dev/stdout').exists():
+    descriptor_command = command + [str(small), '--output', '/dev/stdout']
+    streamed = subprocess.run(descriptor_command, capture_output=True, check=True, timeout=20)
+    assert len(records(streamed.stdout, format_name)) == 64
+    captured = artifacts / 'descriptor.jsonl'
+    with captured.open('w+b') as output:
+        subprocess.run(descriptor_command, stdout=output, check=True, timeout=20)
+        output.seek(0)
+        assert output.read() == streamed.stdout
 print(f'PASS cancellation/complete/broken-pipe matrix; evidence retained at {artifacts}')
 PY
 

@@ -1249,6 +1249,19 @@ rollback-journal files, including symbolic-link and hard-link aliases. Choose a
 separate destination for shell redirection too: the shell opens `>` targets before
 rano starts.
 
+For a regular file, `--output` stages the export in a private directory beside
+the resolved destination. After every row is encoded and the file is synced,
+rano publishes it with an atomic rename. Readers can keep using the previous
+complete file during the export. A decoding error, disk write failure or
+interruption before publication leaves the previous file in place. A new
+destination appears only on success. Staging requires write access to the
+parent directory and space for the complete new file.
+
+An output symlink continues to point at its target. Other hard links to the
+previous file keep the previous data. Replacement preserves Unix ownership and
+access mode. If rano cannot preserve the existing file's access controls or
+extended attributes, it reports an error and leaves the existing file in place.
+
 `rano export --strict --format jsonl --since 24h --output daily.jsonl`
 checks the receipts in the same SQLite snapshot as the exported rows. An
 unrecorded interval (no selected sessions), unidentified events, unfinished
@@ -1268,12 +1281,12 @@ Cancellation releases the SQLite read snapshot so a stalled consumer cannot
 keep it pinned after shutdown. Diagnostics are best effort if stderr is also
 blocked. Ordinary backpressure remains in effect while the export is running.
 
-On Unix, a named-pipe output must already have a reader; otherwise opening it
-fails promptly with an actionable error. Already formatted records are flushed
-when the destination remains writable. A cancelled stream can end partway
-through a large record that exceeds the pipe's atomic-write size. Treat every
-interrupted export as an incomplete archive, even when its retained records
-parse successfully.
+On Unix, a named-pipe output needs an active reader when the export starts.
+Standard output, named pipes and explicit descriptor paths such as
+`/dev/stdout` receive a stream. Rano flushes formatted records while the
+destination remains writable. A cancelled stream can end partway through a
+large record that exceeds the pipe's atomic-write size. Its retained records
+represent a partial export even when they parse successfully.
 
 ### Output Fields
 

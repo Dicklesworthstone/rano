@@ -12162,15 +12162,16 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     // been requested. A signal during streaming must leave a failed export,
     // never a successful but incomplete archive.
     ensure_export_running(&RUNNING)?;
-    let mut writer = open_export_output(&args.output, path)?;
+    let mut destination = open_export_output(&args.output, path)?;
     write_export_rows(
         &mut rows,
         &fields,
         args.format,
         args.no_header,
-        &mut writer,
+        destination.writer(),
         &RUNNING,
-    )
+    )?;
+    destination.publish(&RUNNING)
 }
 
 fn ensure_export_running(running: &AtomicBool) -> Result<(), String> {
@@ -12201,7 +12202,7 @@ fn write_export_rows(
     fields: &[String],
     format: ExportFormat,
     no_header: bool,
-    writer: &mut impl Write,
+    writer: &mut dyn Write,
     running: &AtomicBool,
 ) -> Result<(), String> {
     let result: Result<(), String> = (|| {
@@ -12497,9 +12498,23 @@ fn glob_to_sql_like(pattern: &str) -> String {
 /// Resolve a destination even when the final file does not yet exist. In
 /// particular, a dangling symlink must not create a new SQLite sidecar before
 /// the file-identity check can reject it.
-fn resolve_export_output_path(path: &Path) -> io::Result<PathBuf> {
+fn resolve_export_output_path(path: &Path) -> io::Result<(PathBuf, bool)> {
     let mut path = path.to_path_buf();
+    let mut descriptor = false;
     for _ in 0..40 {
+        // /dev/stdout and symlinks through /dev/fd/N name an open descriptor,
+        // even when that descriptor happens to point at a regular file.
+        #[cfg(unix)]
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.parse::<u32>().is_ok())
+        {
+            if let Some(parent) = path.parent().and_then(|p| fs::canonicalize(p).ok()) {
+                descriptor |= parent == Path::new("/dev/fd")
+                    || (parent.starts_with("/proc") && parent.ends_with("fd"));
+            }
+        }
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 let target = fs::read_link(&path)?;
@@ -12509,7 +12524,7 @@ fn resolve_export_output_path(path: &Path) -> io::Result<PathBuf> {
                     path.parent().unwrap_or_else(|| Path::new(".")).join(target)
                 };
             }
-            Ok(_) => return fs::canonicalize(path),
+            Ok(_) => return Ok((fs::canonicalize(path)?, descriptor)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let name = path.file_name().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "output has no file name")
@@ -12518,7 +12533,7 @@ fn resolve_export_output_path(path: &Path) -> io::Result<PathBuf> {
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
-                return Ok(fs::canonicalize(parent)?.join(name));
+                return Ok((fs::canonicalize(parent)?.join(name), descriptor));
             }
             Err(error) => return Err(error),
         }
@@ -12601,12 +12616,200 @@ impl Write for ExportOutput<'_> {
     }
 }
 
+enum ExportDestination {
+    Stream(ExportOutput<'static>),
+    Regular {
+        writer: BufWriter<tempfile::NamedTempFile>,
+        requested: PathBuf,
+        target: PathBuf,
+        previous: Option<fs::File>,
+        // The final file may be group-readable. Only this process's user
+        // should be able to open the staged archive before it is published.
+        _directory: tempfile::TempDir,
+    },
+}
+
+impl ExportDestination {
+    fn writer(&mut self) -> &mut dyn Write {
+        match self {
+            Self::Stream(writer) => writer,
+            Self::Regular { writer, .. } => writer,
+        }
+    }
+
+    fn regular(requested: &Path, target: PathBuf, previous: Option<fs::File>) -> io::Result<Self> {
+        let mut directory = tempfile::Builder::new();
+        directory.prefix(".rano-export-");
+        let mut file = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            directory.permissions(fs::Permissions::from_mode(0o700));
+            // Apply the ordinary creation mode and the caller's umask to new files.
+            file.permissions(fs::Permissions::from_mode(0o666));
+        }
+        let directory =
+            directory.tempdir_in(target.parent().expect("resolved output has a parent"))?;
+        let staged = file.tempfile_in(directory.path())?;
+        if let Some(existing) = &previous {
+            preserve_export_permissions(existing, staged.as_file())?;
+        }
+        Ok(Self::Regular {
+            writer: BufWriter::new(staged),
+            requested: requested.to_owned(),
+            target,
+            previous,
+            _directory: directory,
+        })
+    }
+
+    fn publish(self, running: &AtomicBool) -> Result<(), String> {
+        let Self::Regular {
+            writer,
+            requested,
+            target,
+            previous,
+            _directory,
+        } = self
+        else {
+            return Ok(());
+        };
+        let staged = writer
+            .into_inner()
+            .map_err(|error| format!("Write error: {error}"))?;
+        if !matches!(resolve_export_output_path(&requested), Ok((path, false)) if path == target) {
+            return Err("Export destination changed before publication".to_string());
+        }
+        if let Some(previous) = &previous {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let original = previous.metadata().map_err(|error| error.to_string())?;
+                let current = fs::symlink_metadata(&target).map_err(|error| error.to_string())?;
+                if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+                    return Err("Export destination changed before publication".to_string());
+                }
+            }
+            // Respect access changes made during a long export.
+            preserve_export_permissions(previous, staged.as_file())
+                .map_err(|error| error.to_string())?;
+        }
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(|error| format!("Failed to sync export file: {error}"))?;
+        ensure_export_running(running)?;
+        let published = if previous.is_some() {
+            staged.persist(&target)
+        } else {
+            staged.persist_noclobber(&target)
+        };
+        published
+            .map(|_| ())
+            .map_err(|error| format!("Failed to publish export file: {error}"))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preserve_export_permissions(source: &fs::File, staged: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let original = source.metadata()?;
+    let new = staged.metadata()?;
+    let unsupported = || {
+        io::Error::other(
+            "cannot preserve extended export file permissions; choose a new destination",
+        )
+    };
+    if original.mode() & 0o7000 != 0 {
+        return Err(unsupported());
+    }
+    if (original.uid(), original.gid()) != (new.uid(), new.gid()) {
+        fchown(staged, Some(original.uid()), Some(original.gid()))?;
+    }
+    // Do not discard ACLs, labels or capabilities, or give an existing
+    // file an inherited ACL from its directory. A matching SELinux context
+    // on otherwise ordinary files is common and safe to preserve.
+    let label = |file: &fs::File| -> io::Result<Vec<u8>> {
+        let mut names = [0u8; 256];
+        // SAFETY: the fd is borrowed from file, and the mutable buffer spans len bytes.
+        #[cfg(target_os = "linux")]
+        let len =
+            unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+        #[cfg(target_os = "macos")]
+        let len = unsafe {
+            libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len(), 0)
+        };
+        if len < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOTSUP) => Ok(Vec::new()),
+                Some(libc::ERANGE) => Err(unsupported()),
+                _ => Err(error),
+            };
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        if &names[..len as usize] == b"security.selinux\0" {
+            let mut value = vec![0u8; 4096];
+            // SAFETY: name is NUL-terminated and the output buffer is writable.
+            let size = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    c"security.selinux".as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            value.truncate(size as usize);
+            return Ok(value);
+        }
+        Err(unsupported())
+    };
+    if label(source)? != label(staged)? {
+        return Err(unsupported());
+    }
+    staged.set_permissions(original.permissions())?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // Darwin ACLs are distinct from xattrs. Preserve them explicitly.
+        if original.st_flags() != 0 {
+            return Err(unsupported());
+        }
+        // SAFETY: both descriptors are live and only ACL metadata is requested.
+        if unsafe {
+            libc::fcopyfile(
+                source.as_raw_fd(),
+                staged.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn preserve_export_permissions(_: &fs::File, _: &fs::File) -> io::Result<()> {
+    Err(io::Error::other(
+        "cannot verify existing export permissions on this platform; choose a new destination",
+    ))
+}
+
 fn open_export_output(
     path: &Option<PathBuf>,
     sqlite_path: &Path,
-) -> Result<Box<dyn Write>, String> {
+) -> Result<ExportDestination, String> {
     let Some(output_path) = path else {
-        return Ok(Box::new(ExportOutput {
+        return Ok(ExportDestination::Stream(ExportOutput {
             file: None,
             running: &RUNNING,
             failure: None,
@@ -12626,7 +12829,7 @@ fn open_export_output(
             output_path.display()
         )
     };
-    let resolved = resolve_export_output_path(output_path)
+    let (resolved, descriptor) = resolve_export_output_path(output_path)
         .map_err(|error| format!("Failed to resolve output file: {error}"))?;
     if protected.contains(&resolved) {
         return Err(refused());
@@ -12634,15 +12837,16 @@ fn open_export_output(
 
     let mut options = OpenOptions::new();
     options.write(true);
-    // Linux/macOS can check the opened descriptor's device/inode. Other
-    // platforms conservatively create a new destination instead of replacing
-    // one whose identity cannot be checked here.
-    #[cfg(unix)]
-    options.create(true).truncate(false);
-    #[cfg(not(unix))]
-    options.create_new(true);
-    let file = open_output_file(&mut options, output_path)
-        .map_err(|error| format!("Failed to open output file: {error}"))?;
+    // Open the requested spelling. In particular /dev/stdout can resolve to a
+    // synthetic procfs pipe name which is only openable through the original fd.
+    let file = match open_output_file(&mut options, output_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !descriptor => {
+            return ExportDestination::regular(output_path, resolved, None)
+                .map_err(|error| format!("Failed to stage export file: {error}"));
+        }
+        Err(error) => return Err(format!("Failed to open output file: {error}")),
+    };
     let output = file
         .metadata()
         .map_err(|error| format!("Failed to identify output file: {error}"))?;
@@ -12665,20 +12869,19 @@ fn open_export_output(
             }
         }
     }
+    if output.is_file() && !descriptor {
+        return ExportDestination::regular(output_path, resolved, Some(file))
+            .map_err(|error| format!("Failed to stage export file: {error}"));
+    }
     if output.is_file() {
         file.set_len(0)
-            .map_err(|error| format!("Failed to replace output file: {error}"))?;
+            .map_err(|error| format!("Failed to truncate output descriptor: {error}"))?;
     }
-    let writer = ExportOutput {
+    Ok(ExportDestination::Stream(ExportOutput {
         file: Some(file),
         running: &RUNNING,
         failure: None,
-    };
-    if output.is_file() {
-        Ok(Box::new(BufWriter::new(writer)))
-    } else {
-        Ok(Box::new(writer))
-    }
+    }))
 }
 
 // ============================================================================
@@ -22523,14 +22726,24 @@ mod tests {
         fs::write(&output, b"replace this longer prior export").unwrap();
         let alias = directory.path().join("export-link.csv");
         symlink(&output, &alias).unwrap();
-        let mut writer = open_export_output(&Some(alias), &database).unwrap();
-        writer.write_all(b"a,b\r\n1,2\r\n").unwrap();
-        writer.flush().unwrap();
+        let mut writer = open_export_output(&Some(alias.clone()), &database).unwrap();
+        writer.writer().write_all(b"a,b\r\n1,2\r\n").unwrap();
+        writer.writer().flush().unwrap();
+        assert_eq!(
+            fs::read(&alias).unwrap(),
+            b"replace this longer prior export"
+        );
+        writer.publish(&AtomicBool::new(true)).unwrap();
+        assert!(alias.is_symlink());
         assert_eq!(fs::read(&output).unwrap(), b"a,b\r\n1,2\r\n");
         let fresh = directory.path().join("new.jsonl");
         let mut writer = open_export_output(&Some(fresh.clone()), &database).unwrap();
-        writer.write_all(b"{\"event\":\"connect\"}\n").unwrap();
-        writer.flush().unwrap();
+        writer
+            .writer()
+            .write_all(b"{\"event\":\"connect\"}\n")
+            .unwrap();
+        assert!(!fresh.exists());
+        writer.publish(&AtomicBool::new(true)).unwrap();
         assert_eq!(fs::read(&fresh).unwrap(), b"{\"event\":\"connect\"}\n");
         assert_eq!(
             conn.query_row("SELECT value FROM retained", [], |row| row
@@ -22538,6 +22751,33 @@ mod tests {
                 .unwrap(),
             "safe"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staged_export_preserves_destinations_changed_during_streaming() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("history.sqlite");
+        fs::write(&database, b"history sentinel").unwrap();
+        for existing in [false, true] {
+            let output = dir.path().join(format!("export-{existing}"));
+            let alias = dir.path().join(format!("link-{existing}"));
+            symlink(&output, &alias).unwrap();
+            if existing {
+                fs::write(&output, b"previous export").unwrap();
+            }
+            let mut staged = open_export_output(&Some(alias.clone()), &database).unwrap();
+            staged.writer().write_all(b"new export").unwrap();
+            // An independent process installs a hard link to the database
+            // while rows are being serialized. Never overwrite that new entry.
+            let replacement = dir.path().join("replacement");
+            fs::hard_link(&database, &replacement).unwrap();
+            fs::rename(&replacement, &output).unwrap();
+            assert!(staged.publish(&AtomicBool::new(true)).is_err());
+            assert_eq!(fs::read(&alias).unwrap(), b"history sentinel");
+            assert_eq!(fs::read(&database).unwrap(), b"history sentinel");
+        }
     }
 
     #[test]
