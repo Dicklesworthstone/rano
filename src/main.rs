@@ -14984,32 +14984,54 @@ fn append_report_filter(sql: &mut String, params: &mut Vec<String>, filter: &Rep
 /// reject a known absent peer. Older schemas can lack that evidence: their
 /// connect/close event names remain usable when no contrary fact is stored.
 fn report_endpoint_predicate(conn: &Connection) -> Result<String, String> {
-    Ok(endpoint_event_predicate(
-        column_exists(conn, "events", "remote_ip")?,
-        column_exists(conn, "events", "remote_port")?,
-        column_exists(conn, "events", "ownership_json")?,
-    ))
+    let ip = column_exists(conn, "events", "remote_ip")?;
+    let port = column_exists(conn, "events", "remote_port")?;
+    let ownership = column_exists(conn, "events", "ownership_json")?;
+    let endpoint = endpoint_event_predicate(ip, port, ownership);
+    if column_exists(conn, "events", "observation_id")? && column_exists(conn, "events", "run_id")?
+    {
+        Ok(episode_endpoint_predicate(
+            &endpoint,
+            &unclassified_close_predicate(ip, port, ownership),
+            "events",
+        ))
+    } else {
+        Ok(endpoint)
+    }
 }
 
-/// An imported close can lack all evidence distinguishing a peer endpoint
-/// from a listener or bound UDP socket. The ordinary report includes it by
-/// convention. Only completeness checks need the range of possible totals.
-fn unclassified_close_predicate(conn: &Connection) -> Result<String, String> {
+/// A close with no peer or socket-kind evidence can inherit an opening's kind.
+fn unclassified_close_predicate(ip: bool, port: bool, ownership: bool) -> String {
     let mut missing = vec!["event='close'"];
-    if column_exists(conn, "events", "remote_port")? {
+    if port {
         missing.push("remote_port IS NULL");
     }
-    if column_exists(conn, "events", "remote_ip")? {
+    if ip {
         missing.push("remote_ip IS NULL");
     }
-    if column_exists(conn, "events", "ownership_json")? {
+    if ownership {
         missing.push(
             "CASE WHEN json_valid(ownership_json) THEN \
             json_extract(ownership_json,'$.socket_kind') IS NULL AND \
             json_extract(ownership_json,'$.remote_present') IS NULL ELSE 1 END",
         );
     }
-    Ok(missing.join(" AND "))
+    missing.join(" AND ")
+}
+
+/// Ordinary metrics include ambiguous closes by convention. The only linked
+/// openings that rule out an endpoint are exclusively listen/bind rows of the
+/// same identified run and episode. The set is independent of the event window
+/// and SQLite builds it lazily, only if an unclassified, identified close occurs.
+fn episode_endpoint_predicate(endpoint: &str, unknown: &str, table: &str) -> String {
+    format!(
+        "({endpoint}) AND CASE WHEN {unknown} AND {table}.run_id<>'' AND {table}.observation_id<>'' \
+         AND ({table}.run_id,{table}.observation_id) IN (\
+             SELECT run_id,observation_id FROM events WHERE event IN ('connect','listen','bind') \
+             AND run_id<>'' AND observation_id<>'' GROUP BY run_id,observation_id \
+             HAVING COUNT(*) FILTER (WHERE event='connect')=0\
+         ) THEN 0 ELSE 1 END"
+    )
 }
 
 fn endpoint_event_predicate(
@@ -15674,10 +15696,13 @@ fn append_retained_totals(
         );
         return Ok(",COALESCE(retained.n,0),NULL,NULL,NULL,NULL,0".to_string());
     }
-    let endpoint = report_endpoint_predicate(conn)?;
+    let ip = column_exists(conn, "events", "remote_ip")?;
+    let port = column_exists(conn, "events", "remote_port")?;
+    let ownership = column_exists(conn, "events", "ownership_json")?;
+    let endpoint = endpoint_event_predicate(ip, port, ownership);
     let mut opening_join = "";
     let classification = if has_closes {
-        let unknown = unclassified_close_predicate(conn)?;
+        let unknown = unclassified_close_predicate(ip, port, ownership);
         let mut opening_endpoint = "NULL";
         if column_exists(conn, "events", "observation_id")? {
             // Group only identities needed by an unclassified close. Healthy
@@ -16353,6 +16378,9 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "sessions", "active_at_poll", "INTEGER")?;
     ensure_column(conn, "sessions", "poll_valid", "INTEGER")?;
     let endpoint = endpoint_event_predicate(true, true, true);
+    let unknown = unclassified_close_predicate(true, true, true);
+    let provider_endpoint = episode_endpoint_predicate(&endpoint, &unknown, "events");
+    let session_endpoint = episode_endpoint_predicate(&endpoint, &unknown, "e");
     conn.execute_batch(&format!(
         "
         CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
@@ -16369,7 +16397,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
             SELECT provider,
                    COUNT(*) AS events,
                    SUM(CASE WHEN ({endpoint}) AND event='connect' THEN 1 ELSE 0 END) AS connects,
-                   SUM(CASE WHEN ({endpoint}) AND event='close' THEN 1 ELSE 0 END) AS closes
+                   SUM(CASE WHEN ({provider_endpoint}) AND event='close' THEN 1 ELSE 0 END) AS closes
             FROM events GROUP BY provider;
         CREATE VIEW IF NOT EXISTS provider_domains AS
             SELECT provider, domain, COUNT(*) AS events
@@ -16412,7 +16440,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
                    s.domain_mode,
                    COUNT(e.id) AS events,
                    SUM(CASE WHEN ({endpoint}) AND e.event='connect' THEN 1 ELSE 0 END) AS connects,
-                   SUM(CASE WHEN ({endpoint}) AND e.event='close' THEN 1 ELSE 0 END) AS closes
+                   SUM(CASE WHEN ({session_endpoint}) AND e.event='close' THEN 1 ELSE 0 END) AS closes
             FROM sessions s LEFT JOIN events e ON e.run_id = s.run_id
             GROUP BY s.run_id;
         RELEASE SAVEPOINT migrate_connection_views;
@@ -23533,6 +23561,46 @@ mod tests {
             until: None,
         };
         assert!(query_session_quality(&conn, &filter, true).is_ok());
+        // The report, both SQLite views, and the domain comparison must
+        // agree with the strict reader about this identifiable local close.
+        conn.execute(
+            "UPDATE events SET domain='local.test',duration_ms=42,ts='2026-01-02' WHERE event='close'",
+            [],
+        )
+        .unwrap();
+        let summary = query_summary(&conn, &filter).unwrap();
+        assert_eq!(
+            (
+                summary.total_events,
+                summary.closes,
+                summary.duration_samples,
+                summary.peak_active
+            ),
+            (3, 0, 0, Some(1))
+        );
+        let providers = query_providers(&conn, &filter).unwrap();
+        assert_eq!((providers[0].closes, providers[0].domains), (0, 0));
+        assert!(get_session_domain_counts(&conn, "a").unwrap().is_empty());
+        assert!(query_top_domains(&conn, &filter, 5).unwrap().is_empty());
+        for sql in [
+            "SELECT closes FROM provider_counts WHERE provider='unknown'",
+            "SELECT closes FROM session_summary WHERE run_id='a'",
+        ] {
+            assert_eq!(
+                conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
+                0
+            );
+        }
+        let clipped = ReportFilter {
+            run_id: filter.run_id.clone(),
+            since: Some("2026-01-02".to_string()),
+            until: None,
+        };
+        let summary = query_summary(&conn, &clipped).unwrap();
+        assert_eq!(
+            (summary.total_events, summary.closes, summary.peak_active),
+            (1, 0, None)
+        );
         conn.execute("UPDATE sessions SET closes=1", []).unwrap();
         assert!(
             query_session_quality(&conn, &filter, true)
@@ -23546,6 +23614,7 @@ mod tests {
         )
         .unwrap();
         assert!(query_session_quality(&conn, &filter, true).is_ok());
+        assert_eq!(query_summary(&conn, &filter).unwrap().closes, 1);
         conn.execute("UPDATE sessions SET closes=0", []).unwrap();
         assert!(query_session_quality(&conn, &filter, true).is_ok());
         // With only the endpoint opener matching, the closure must count.

@@ -603,9 +603,13 @@ events without a run identity are counted separately.
 final SQLite receipt in the same snapshot as the report. Strict report, export
 and diff also reconcile retained endpoint openings and closures against each
 available finalized session total. Listener and bound UDP lifetimes are counted
-separately. For an imported close missing peer fields, strict readers use its
-observation ID to find matching openings in the same session. If the opening
-kind remains unknown or conflicting, either classification is possible. These checks cover the
+separately. For an imported close missing peer fields, the report, diff, and
+strict receipt checks use its observation ID to find matching openings in the
+same session, including openings before the selected window. When all matching
+openings are listeners or bound UDP sockets, the close contributes only to raw
+event counts. When its kind remains unknown or conflicting, report metrics
+count the close as an endpoint by convention and strict receipt checks allow
+either classification. These checks cover the
 entire session even when the report shows a smaller time window. A count
 mismatch, a missing or failed final receipt, an unidentified event in the
 selection, or a selection with no sessions causes a nonzero exit before any
