@@ -8664,10 +8664,10 @@ fn write_domain_transaction(
              ownership_json=json_set(COALESCE(ownership_json,'{}'),'$.domain_evidence',json(?3)),
              alert=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE alert END,
              alert_json=COALESCE(alert_json,?4)
-             WHERE run_id=?5 AND observation_id=?6 AND event='connect'
+             WHERE run_id=?5 COLLATE BINARY AND observation_id=?6 COLLATE BINARY AND event='connect'
              AND (ownership_json IS NULL OR CASE WHEN json_valid(ownership_json)
                   THEN json_type(ownership_json)='object' ELSE 0 END)
-             AND (SELECT COUNT(*) FROM events WHERE run_id=?5 AND observation_id=?6
+             AND (SELECT COUNT(*) FROM events WHERE run_id=?5 COLLATE BINARY AND observation_id=?6 COLLATE BINARY
                   AND event='connect')=1",
         )?;
         for update in updates {
@@ -8765,7 +8765,7 @@ fn publish_session_poll(
             break;
         }
         let result = conn.execute(
-            "UPDATE sessions SET last_poll_ts=?1, active_at_poll=?2, poll_valid=?3, domain_mode=?5 WHERE run_id=?4",
+            "UPDATE sessions SET last_poll_ts=?1, active_at_poll=?2, poll_valid=?3, domain_mode=?5 WHERE run_id=?4 COLLATE BINARY",
             params![
                 poll.ts,
                 poll.active as i64,
@@ -13093,7 +13093,7 @@ fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<
     let mut params: Vec<String> = Vec::new();
 
     if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     if let Some(ref since) = filter.since {
@@ -13747,12 +13747,15 @@ fn require_strict_diff_quality(result: &DiffResult) -> Result<(), String> {
     Ok(())
 }
 
+// Run and observation IDs are opaque identities. Legacy schemas may attach
+// NOCASE or RTRIM to these columns, so identity comparisons, grouping, and
+// joins explicitly select SQLite's bytewise BINARY collation.
 fn resolve_session_reference(conn: &Connection, reference: &str) -> Result<String, String> {
     let has_sessions = table_exists(conn, "sessions")?;
     if has_sessions {
         let exists: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE run_id=?)",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE run_id = ? COLLATE BINARY)",
                 [reference],
                 |row| row.get(0),
             )
@@ -13764,7 +13767,7 @@ fn resolve_session_reference(conn: &Connection, reference: &str) -> Result<Strin
     if table_exists(conn, "events")? {
         let exists: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?)",
+                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id = ? COLLATE BINARY)",
                 [reference],
                 |row| row.get(0),
             )
@@ -13775,7 +13778,7 @@ fn resolve_session_reference(conn: &Connection, reference: &str) -> Result<Strin
     }
     if has_sessions && column_exists(conn, "sessions", "session_name")? {
         let mut stmt = conn
-            .prepare("SELECT run_id FROM sessions WHERE session_name=? ORDER BY run_id LIMIT 2")
+            .prepare("SELECT run_id FROM sessions WHERE session_name = ? COLLATE BINARY ORDER BY run_id COLLATE BINARY LIMIT 2")
             .map_err(|error| format!("Failed to prepare session-name query: {}", error))?;
         let matches: Vec<String> = stmt
             .query_map([reference], |row| row.get(0))
@@ -13805,7 +13808,7 @@ fn get_session_domain_counts(
 ) -> Result<HashMap<String, i64>, String> {
     let endpoint = report_endpoint_predicate(conn)?;
     let sql = format!(
-        "SELECT domain,COUNT(*) FROM events WHERE run_id=? AND domain IS NOT NULL \
+        "SELECT domain,COUNT(*) FROM events WHERE run_id = ? COLLATE BINARY AND domain IS NOT NULL \
          AND domain NOT IN ('','unknown') AND ({endpoint}) GROUP BY domain"
     );
     let mut stmt = conn
@@ -13829,7 +13832,8 @@ fn get_session_domain_counts(
 }
 
 fn get_session_processes(conn: &Connection, run_id: &str) -> Result<HashSet<String>, String> {
-    let sql = "SELECT DISTINCT COALESCE(comm, 'unknown') FROM events WHERE run_id = ?";
+    let sql =
+        "SELECT DISTINCT COALESCE(comm, 'unknown') FROM events WHERE run_id = ? COLLATE BINARY";
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
@@ -13854,7 +13858,7 @@ fn get_session_provider_counts(
 ) -> Result<HashMap<String, i64>, String> {
     // Imported archives may use both NULL and the explicit unknown label.
     // Aggregate their canonical label together before collecting keyed counts.
-    let sql = "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events WHERE run_id = ? GROUP BY COALESCE(provider, 'unknown')";
+    let sql = "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events WHERE run_id = ? COLLATE BINARY GROUP BY COALESCE(provider, 'unknown')";
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
@@ -14215,7 +14219,7 @@ fn get_status_data(conn: &Connection) -> Result<StatusData, String> {
 
     // Get per-provider counts (connect events only)
     let provider_sql = "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events \
-                        WHERE run_id = ? AND event = 'connect' GROUP BY provider";
+                        WHERE run_id = ? COLLATE BINARY AND event = 'connect' GROUP BY provider";
     let mut stmt = conn
         .prepare(provider_sql)
         .map_err(|error| format!("Failed to prepare provider status: {}", error))?;
@@ -14240,7 +14244,7 @@ fn get_status_data(conn: &Connection) -> Result<StatusData, String> {
     if table_exists(conn, "sessions")? && column_exists(conn, "sessions", "session_name")? {
         data.session_name = conn
             .query_row(
-                "SELECT session_name FROM sessions WHERE run_id = ?",
+                "SELECT session_name FROM sessions WHERE run_id = ? COLLATE BINARY",
                 [&run_id],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -14272,7 +14276,7 @@ fn current_session_activity(
     if column_exists(conn, "sessions", "end_ts")? {
         let end: Option<Option<String>> = conn
             .query_row(
-                "SELECT end_ts FROM sessions WHERE run_id=?",
+                "SELECT end_ts FROM sessions WHERE run_id = ? COLLATE BINARY",
                 [run_id],
                 |row| row.get(0),
             )
@@ -14295,7 +14299,7 @@ fn current_session_activity(
             return Ok((0, "unverified"));
         }
     }
-    let activity = conn.query_row("SELECT host,observer_pid,observer_start_time,last_poll_ts,active_at_poll,poll_valid,interval_ms FROM sessions WHERE run_id=?", [run_id], |row| {
+    let activity = conn.query_row("SELECT host,observer_pid,observer_start_time,last_poll_ts,active_at_poll,poll_valid,interval_ms FROM sessions WHERE run_id = ? COLLATE BINARY", [run_id], |row| {
         Ok(SessionActivity { host: row.get(0)?, pid: row.get(1)?, start: row.get(2)?, poll: row.get(3)?, active: row.get(4)?, valid: row.get(5)?, interval_ms: row.get(6)? })
     }).optional().map_err(|error| format!("Failed to query current session proof: {}", error))?;
     let Some(activity) = activity else {
@@ -14584,7 +14588,7 @@ fn find_latest_session(conn: &Connection) -> Result<Option<String>, String> {
         // every dated session. A sole session needs no timestamp to rank it.
         let sql = format!(
             "SELECT run_id,{start} IS NULL FROM sessions \
-             ORDER BY ({start} IS NULL) DESC,rano_utc({start}) DESC,run_id DESC LIMIT 1"
+             ORDER BY ({start} IS NULL) DESC,rano_utc({start}) DESC,run_id COLLATE BINARY DESC LIMIT 1"
         );
         let latest = conn
             .query_row(&sql, [], |row| {
@@ -14611,7 +14615,7 @@ fn find_latest_session(conn: &Connection) -> Result<Option<String>, String> {
     if !table_exists(conn, "events")? {
         return Ok(None);
     }
-    conn.query_row("SELECT run_id FROM events WHERE run_id IS NOT NULL GROUP BY run_id ORDER BY MAX(rano_utc(ts)) DESC, run_id DESC LIMIT 1", [], |row| row.get(0))
+    conn.query_row("SELECT run_id FROM events WHERE run_id IS NOT NULL GROUP BY run_id COLLATE BINARY ORDER BY MAX(rano_utc(ts)) DESC, run_id COLLATE BINARY DESC LIMIT 1", [], |row| row.get(0))
         .optional().map_err(|error| format!("Failed to query latest legacy session: {}", error))
 }
 
@@ -15600,7 +15604,7 @@ struct HourlyActivity {
 
 fn append_report_filter(sql: &mut String, params: &mut Vec<String>, filter: &ReportFilter) {
     if let Some(run_id) = &filter.run_id {
-        sql.push_str(" AND run_id=?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     append_time_bounds(sql, params, filter, "rano_utc(ts)");
@@ -15775,10 +15779,10 @@ fn unclassified_close_predicate(ip: bool, port: bool, ownership: bool) -> String
 /// and SQLite builds it lazily, only if an unclassified, identified close occurs.
 fn episode_endpoint_predicate(endpoint: &str, unknown: &str, table: &str) -> String {
     format!(
-        "({endpoint}) AND CASE WHEN {unknown} AND {table}.run_id<>'' AND {table}.observation_id<>'' \
-         AND ({table}.run_id,{table}.observation_id) IN (\
+        "({endpoint}) AND CASE WHEN {unknown} AND {table}.run_id<>'' COLLATE BINARY AND {table}.observation_id<>'' COLLATE BINARY \
+         AND ({table}.run_id COLLATE BINARY,{table}.observation_id COLLATE BINARY) IN (\
              SELECT run_id,observation_id FROM events WHERE event IN ('connect','listen','bind') \
-             AND run_id<>'' AND observation_id<>'' GROUP BY run_id,observation_id \
+             AND run_id<>'' COLLATE BINARY AND observation_id<>'' COLLATE BINARY GROUP BY run_id COLLATE BINARY,observation_id COLLATE BINARY \
              HAVING COUNT(*) FILTER (WHERE event='connect')=0\
          ) THEN 0 ELSE 1 END"
     )
@@ -15884,7 +15888,7 @@ fn query_observed_peak(
     let mut sql = format!("SELECT rano_report_utc(ts),run_id,event FROM events WHERE {endpoint}");
     let mut params = Vec::new();
     if let Some(run_id) = &filter.run_id {
-        sql.push_str(" AND run_id=?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     // Include earlier observations to establish the window's opening ledger.
@@ -16179,7 +16183,7 @@ fn query_observation_outcome(
     let outcome = conn
         .query_row(
             "SELECT polls,incomplete_polls,observation_errors,failed,pcap_json,ptr_json \
-             FROM session_observation_outcomes WHERE run_id=?",
+             FROM session_observation_outcomes WHERE run_id = ? COLLATE BINARY",
             [run_id],
             |row| read_observation_outcome(row, 0),
         )
@@ -16230,7 +16234,7 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
         }
     }
     let sql = format!(
-        "SELECT run_id, {} FROM sessions WHERE run_id = ?",
+        "SELECT run_id, {} FROM sessions WHERE run_id = ? COLLATE BINARY",
         columns.join(",")
     );
     match conn.query_row(&sql, [run_id], |row| {
@@ -16261,7 +16265,7 @@ fn query_session(conn: &Connection, run_id: &str) -> Result<Option<SessionInfo>,
                 session.sqlite = conn
                     .query_row(
                         "SELECT observed,persisted,queue_lost,write_lost,metadata_lost,failed
-                         FROM session_sqlite_outcomes WHERE run_id=?",
+                         FROM session_sqlite_outcomes WHERE run_id = ? COLLATE BINARY",
                         [run_id],
                         |row| read_sqlite_outcome(row, 0),
                     )
@@ -16456,7 +16460,7 @@ fn append_retained_totals(
     if !has_connects && !has_closes {
         sql.push_str(
             ", retained AS (SELECT run_id,COUNT(*) AS n FROM events \
-            WHERE run_id IN (SELECT run_id FROM chosen) GROUP BY run_id)",
+            WHERE run_id COLLATE BINARY IN (SELECT run_id FROM chosen) GROUP BY run_id COLLATE BINARY)",
         );
         return Ok(",COALESCE(retained.n,0),NULL,NULL,NULL,NULL,0".to_string());
     }
@@ -16474,14 +16478,15 @@ fn append_retained_totals(
             // no index and duplicate matches cannot multiply event counts.
             sql.push_str(&format!(
                 ", needed AS (SELECT run_id,observation_id FROM events WHERE {unknown} \
-                 AND run_id IN (SELECT run_id FROM chosen) AND observation_id IS NOT NULL AND observation_id<>''), \
+                 AND run_id COLLATE BINARY IN (SELECT run_id FROM chosen) AND observation_id IS NOT NULL AND observation_id<>'' COLLATE BINARY), \
                  openings AS (SELECT run_id,observation_id,CASE \
                  WHEN COUNT(*)=COUNT(*) FILTER (WHERE {endpoint}) THEN 1 \
                  WHEN COUNT(*)=COUNT(*) FILTER (WHERE event IN ('listen','bind')) THEN 0 END AS was_endpoint \
-                 FROM events WHERE event IN ('connect','listen','bind') AND (run_id,observation_id) IN \
-                 (SELECT run_id,observation_id FROM needed) GROUP BY run_id,observation_id)"
+                 FROM events WHERE event IN ('connect','listen','bind') AND (run_id COLLATE BINARY,observation_id COLLATE BINARY) IN \
+                 (SELECT run_id,observation_id FROM needed) GROUP BY run_id COLLATE BINARY,observation_id COLLATE BINARY)"
             ));
-            opening_join = " LEFT JOIN openings USING(run_id,observation_id)";
+            opening_join = " LEFT JOIN openings ON events.run_id = openings.run_id COLLATE BINARY \
+                 AND events.observation_id = openings.observation_id COLLATE BINARY";
             opening_endpoint = "openings.was_endpoint";
         }
         format!("CASE WHEN {unknown} THEN {opening_endpoint} ELSE ({endpoint}) END")
@@ -16490,12 +16495,12 @@ fn append_retained_totals(
     };
     sql.push_str(&format!(
         ", evidence AS (SELECT events.run_id,event,{classification} AS is_endpoint \
-         FROM events{opening_join} WHERE events.run_id IN (SELECT run_id FROM chosen)), \
+         FROM events{opening_join} WHERE events.run_id COLLATE BINARY IN (SELECT run_id FROM chosen)), \
          retained AS (SELECT run_id,COUNT(*) AS n, \
          COUNT(*) FILTER (WHERE event='connect' AND is_endpoint) AS connects, \
          COUNT(*) FILTER (WHERE event='close' AND is_endpoint IS NOT 0) AS closes, \
          COUNT(*) FILTER (WHERE event='close' AND is_endpoint IS NULL) AS unknown_closes \
-         FROM evidence GROUP BY run_id)"
+         FROM evidence GROUP BY run_id COLLATE BINARY)"
     ));
     let mut retained_counts = String::from(",COALESCE(retained.n,0)");
     for (present, name) in [(has_connects, "connects"), (has_closes, "closes")] {
@@ -16531,7 +16536,7 @@ fn query_session_quality_with_alerts(
             append_report_filter(sql, params, filter);
             sql.push_str(") OR (alert=1");
             if let Some(run_id) = &filter.run_id {
-                sql.push_str(" AND run_id=?");
+                sql.push_str(" AND run_id = ? COLLATE BINARY");
                 params.push(run_id.clone());
             }
             append_time_bounds(sql, params, filter, ALERT_RECEIPT_TIME);
@@ -16541,8 +16546,9 @@ fn query_session_quality_with_alerts(
         }
     };
     let mut quality = ReportQuality::default();
-    let mut anonymous =
-        String::from("SELECT COUNT(*) FROM events WHERE (run_id IS NULL OR run_id='')");
+    let mut anonymous = String::from(
+        "SELECT COUNT(*) FROM events WHERE (run_id IS NULL OR run_id='' COLLATE BINARY)",
+    );
     let mut anonymous_params = Vec::new();
     select_events(&mut anonymous, &mut anonymous_params);
     quality.unidentified_events = conn
@@ -16558,18 +16564,18 @@ fn query_session_quality_with_alerts(
     let has_end = has_sessions && column_exists(conn, "sessions", "end_ts")?;
     let has_sqlite = has_end && table_exists(conn, "session_sqlite_outcomes")?;
     let has_observation = has_end && table_exists(conn, "session_observation_outcomes")?;
-    let mut selected = String::from("SELECT run_id FROM events WHERE 1=1");
+    let mut selected = String::from("SELECT run_id COLLATE BINARY AS run_id FROM events WHERE 1=1");
     let mut params = Vec::new();
     select_events(&mut selected, &mut params);
-    selected.push_str(" AND run_id IS NOT NULL AND run_id<>''");
+    selected.push_str(" AND run_id IS NOT NULL AND run_id<>'' COLLATE BINARY");
     if has_sessions {
         // Include sessions that lost every event, and legitimate empty sessions.
         // An unfinished session has no established end: conservatively retain
         // it when it could overlap, while reporting its accounting unavailable.
         selected
-            .push_str(" UNION SELECT run_id FROM sessions WHERE run_id IS NOT NULL AND run_id<>''");
+            .push_str(" UNION SELECT run_id COLLATE BINARY AS run_id FROM sessions WHERE run_id IS NOT NULL AND run_id<>'' COLLATE BINARY");
         if let Some(run_id) = &filter.run_id {
-            selected.push_str(" AND run_id=?");
+            selected.push_str(" AND run_id = ? COLLATE BINARY");
             params.push(run_id.clone());
         }
         if let Some(since) = &filter.since
@@ -16633,19 +16639,19 @@ fn query_session_quality_with_alerts(
         " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_counts} FROM chosen"
     ));
     if verify_retained_rows {
-        sql.push_str(" LEFT JOIN retained ON retained.run_id=chosen.run_id");
+        sql.push_str(" LEFT JOIN retained ON retained.run_id=chosen.run_id COLLATE BINARY");
     }
     if has_sessions {
-        sql.push_str(" LEFT JOIN sessions s ON s.run_id=chosen.run_id");
+        sql.push_str(" LEFT JOIN sessions s ON s.run_id=chosen.run_id COLLATE BINARY");
     }
     if has_sqlite {
         sql.push_str(
-            " LEFT JOIN session_sqlite_outcomes p ON p.run_id=chosen.run_id AND s.end_ts IS NOT NULL",
+            " LEFT JOIN session_sqlite_outcomes p ON p.run_id=chosen.run_id COLLATE BINARY AND s.end_ts IS NOT NULL",
         );
     }
     if has_observation {
         sql.push_str(
-            " LEFT JOIN session_observation_outcomes o ON o.run_id=chosen.run_id AND s.end_ts IS NOT NULL",
+            " LEFT JOIN session_observation_outcomes o ON o.run_id=chosen.run_id COLLATE BINARY AND s.end_ts IS NOT NULL",
         );
     }
     sql.push_str(" ORDER BY chosen.run_id");
@@ -16795,7 +16801,7 @@ fn build_summary_query(
     let mut params: Vec<String> = Vec::new();
 
     if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     if let Some(ref since) = filter.since {
@@ -16853,7 +16859,7 @@ fn build_providers_query(filter: &ReportFilter, endpoint: &str) -> (String, Vec<
     let mut params: Vec<String> = Vec::new();
 
     if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     if let Some(ref since) = filter.since {
@@ -16929,7 +16935,7 @@ fn build_ancestry_roots_query(
     let mut params: Vec<String> = Vec::new();
 
     if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     if let Some(ref since) = filter.since {
@@ -17004,7 +17010,7 @@ fn build_domains_query(
     let mut params: Vec<String> = Vec::new();
 
     if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     if let Some(ref since) = filter.since {
@@ -17064,7 +17070,7 @@ fn build_ips_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String
     let mut params: Vec<String> = Vec::new();
 
     if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ?");
+        sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
     if let Some(ref since) = filter.since {
@@ -17270,8 +17276,8 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
                    COUNT(e.id) AS events,
                    SUM(CASE WHEN ({endpoint}) AND e.event='connect' THEN 1 ELSE 0 END) AS connects,
                    SUM(CASE WHEN ({session_endpoint}) AND e.event='close' THEN 1 ELSE 0 END) AS closes
-            FROM sessions s LEFT JOIN events e ON e.run_id = s.run_id
-            GROUP BY s.run_id;
+            FROM sessions s LEFT JOIN events e ON e.run_id = s.run_id COLLATE BINARY
+            GROUP BY s.run_id COLLATE BINARY;
         RELEASE SAVEPOINT migrate_connection_views;
         ",
     ))?;
@@ -17363,7 +17369,7 @@ fn finalize_session(
     let end_ts = now_rfc3339();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3 WHERE run_id = ?4",
+        "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3 WHERE run_id = ?4 COLLATE BINARY",
         params![end_ts, count(connects)?, count(closes)?, run_id],
     )?;
     expect_single_row(changed)?;
@@ -23028,6 +23034,104 @@ mod tests {
             until: None,
         };
         assert_eq!(query_observed_peak(&conn, &all).unwrap(), (Some(1), None));
+    }
+
+    #[test]
+    fn archive_collation_cannot_expand_a_run_export_or_merge_session_quality() {
+        for (collation, other) in [("NOCASE", "RUN"), ("RTRIM", "run ")] {
+            let conn = Connection::open_in_memory().unwrap();
+            configure_query_connection(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT COLLATE {collation},event TEXT);
+                 CREATE TABLE sessions(run_id TEXT COLLATE {collation},start_ts TEXT,end_ts TEXT,session_name TEXT COLLATE {collation});
+                 INSERT INTO events VALUES(1,'2026-01-01','run','connect'),(2,'2026-01-02','{other}','close');
+                 INSERT INTO sessions VALUES ('run','2026-01-01','2026-01-02','run'),('{other}','2026-01-02','2026-01-03','{other}');"
+            )).unwrap();
+            let export = ExportFilter {
+                run_id: Some("run".into()),
+                since: None,
+                until: None,
+                providers: vec![],
+                domain_patterns: vec![],
+            };
+            let (sql, params) = build_export_query(&export, &["run_id".into()]);
+            let rows = conn
+                .prepare(&sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows, ["run"], "{collation} leaked another run's event");
+            let all = ReportFilter {
+                run_id: None,
+                since: None,
+                until: None,
+            };
+            let quality = query_session_quality(&conn, &all, true).unwrap();
+            assert_eq!((quality.sessions, quality.unknown_sessions), (2, 2));
+            assert_eq!(find_latest_session(&conn).unwrap().as_deref(), Some(other));
+            conn.execute(
+                "DELETE FROM sessions WHERE run_id=? COLLATE BINARY",
+                [other],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM events WHERE run_id=? COLLATE BINARY", [other])
+                .unwrap();
+            assert!(resolve_session_reference(&conn, other).is_err());
+        }
+    }
+
+    #[test]
+    fn strict_history_cannot_borrow_a_lookalike_sessions_receipts() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(ts TEXT,run_id TEXT COLLATE NOCASE,event TEXT,observation_id TEXT COLLATE NOCASE);
+             CREATE TABLE sessions(run_id TEXT COLLATE NOCASE,start_ts TEXT,end_ts TEXT,connects INTEGER,closes INTEGER);
+             CREATE TABLE session_sqlite_outcomes(run_id TEXT COLLATE NOCASE,observed INTEGER,persisted INTEGER,queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+             CREATE TABLE session_observation_outcomes(run_id TEXT COLLATE NOCASE,polls INTEGER,incomplete_polls INTEGER,observation_errors INTEGER,failed INTEGER,pcap_json TEXT,ptr_json TEXT);
+             INSERT INTO sessions VALUES('Run','2026-01-01','2026-01-02',1,1);
+             INSERT INTO events VALUES('2026-01-01','Run','connect','E'),('2026-01-01','Run','close','E'),
+                                      ('2026-01-01','Run','listen','e'),('2026-01-01','Run','close','e');
+             INSERT INTO session_sqlite_outcomes VALUES('run',4,4,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES('run',1,0,0,0,NULL,NULL);"
+        ).unwrap();
+        let filter = ReportFilter {
+            run_id: Some("Run".into()),
+            since: None,
+            until: None,
+        };
+        let quality = query_session_quality(&conn, &filter, true).unwrap();
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.unknown_sessions,
+                quality.sqlite_accounted,
+                quality.observation_accounted
+            ),
+            (1, 1, 0, 0)
+        );
+        assert!(quality.require_clean("report").is_err());
+        conn.execute_batch("UPDATE session_sqlite_outcomes SET run_id='Run'; UPDATE session_observation_outcomes SET run_id='Run';").unwrap();
+        query_session_quality(&conn, &filter, true)
+            .unwrap()
+            .require_clean("report")
+            .unwrap();
+        let endpoint = report_endpoint_predicate(&conn).unwrap();
+        let closes: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM events WHERE event='close' AND ({endpoint})"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            closes, 1,
+            "a listener's close inherited a lookalike connection's identity"
+        );
     }
 
     #[test]
