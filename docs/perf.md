@@ -113,6 +113,14 @@ IP/PID/domain statistics remain proportional to distinct observed values.
 Eviction or expiry of resolver scratch state does not erase a PTR hostname
 already observed on the same held socket while a refresh remains unresolved.
 
+Live top-N views and pretty summaries retain at most N ranking candidates while
+scanning those exact lifetime counts. Rankings use descending counts and ascending
+display labels for ties. The selection takes O(D log N) comparisons for D distinct
+values, followed by sorting the selected N entries. SQLite failure text retains
+at most 4,096 bytes, including an explicit omission marker when diagnostics exceed
+that budget. This bounds retained text from repeated, distinct trigger errors
+while numeric event and metadata loss counters continue to account for every loss.
+
 Every lookup has an Asupersync task handle and a completion slot. Nonblocking
 admission never redirects a saturated lookup onto the poll thread. A retired
 job without a result is reported as worker failure, rather than becoming a

@@ -16,7 +16,8 @@ use asupersync::runtime::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
@@ -2516,22 +2517,35 @@ impl SqliteCounters {
     }
 
     fn failure(&self, message: String, log_writer: Option<&Arc<LogWriter>>) {
+        const MAX_ERROR_BYTES: usize = 4096;
+        const OMITTED: &str = " [additional SQLite diagnostic text omitted]";
         let first = !self.failed.swap(true, Ordering::Relaxed);
-        {
+        let first_message = {
             let mut error = self
                 .error
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match error.as_mut() {
-                Some(previous) if !previous.contains(&message) => {
+            let previous = error.get_or_insert_with(String::new);
+            // Trigger errors can include values from every rejected event.
+            // Preserve initial diagnostics without retaining session-long
+            // churn; the independent numeric loss counters remain exact.
+            if !previous.ends_with(OMITTED) && !previous.contains(&message) {
+                if !previous.is_empty() {
                     previous.push_str("; ");
-                    previous.push_str(&message);
                 }
-                None => *error = Some(message.clone()),
-                _ => {}
+                if message.len() <= MAX_ERROR_BYTES.saturating_sub(previous.len()) {
+                    previous.push_str(&message);
+                } else {
+                    let keep = MAX_ERROR_BYTES - OMITTED.len();
+                    previous.truncate(previous.floor_char_boundary(keep));
+                    let remaining = keep.saturating_sub(previous.len());
+                    previous.push_str(&message[..message.floor_char_boundary(remaining)]);
+                    previous.push_str(OMITTED);
+                }
             }
-        }
-        if first {
+            first.then(|| previous.clone())
+        };
+        if let Some(message) = first_message {
             monitor_eprintln!("error: {}", display_text(&message));
             if let Some(writer) = log_writer {
                 writer.warning(&message);
@@ -7713,9 +7727,37 @@ fn format_json_summary(
 }
 
 fn top_n_string<K: ToString + Ord>(map: &BTreeMap<K, u64>, n: usize) -> Vec<(String, u64)> {
-    let mut items: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let limit = n.min(map.len());
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut items: Vec<_> = if limit == map.len() {
+        map.iter()
+            .map(|(key, count)| (key.to_string(), *count))
+            .collect()
+    } else {
+        // The heap root is the worst retained entry: the lowest count, then the
+        // lexically greatest display label. Keep only the requested top values
+        // while preserving the existing exact count/label ordering.
+        let mut top: BinaryHeap<(Reverse<u64>, String)> = BinaryHeap::with_capacity(limit);
+        for (key, count) in map {
+            if top.len() == limit && top.peek().is_some_and(|(Reverse(worst), _)| count < worst) {
+                continue;
+            }
+            let candidate = (Reverse(*count), key.to_string());
+            if top.len() < limit {
+                top.push(candidate);
+            } else if let Some(mut worst) = top.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
+            }
+        }
+        top.into_iter()
+            .map(|(Reverse(count), label)| (label, count))
+            .collect()
+    };
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    items.truncate(n);
     items
 }
 
@@ -30333,6 +30375,60 @@ mod tests {
     // ============================================================
     // Stats Panel Tests - Aggregation and Rendering
     // ============================================================
+
+    #[test]
+    fn top_n_retains_exact_rank_and_display_ties_at_every_limit() {
+        let map: BTreeMap<u32, u64> = (0..20_000)
+            .map(|key| (key, u64::from((key * 17) % 97)))
+            .chain([(20_000, u64::MAX), (20_001, u64::MAX)])
+            .collect();
+        let mut expected: Vec<_> = map
+            .iter()
+            .map(|(key, count)| (key.to_string(), *count))
+            .collect();
+        expected.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        for limit in [0, 1, 5, 21, map.len(), usize::MAX] {
+            assert_eq!(top_n_string(&map, limit), expected[..limit.min(map.len())]);
+        }
+        let ties = BTreeMap::from([(2_u32, 1), (10, 1), (1, 1), (20, 1)]);
+        assert_eq!(
+            top_n_string(&ties, 2),
+            [(String::from("1"), 1), (String::from("10"), 1)]
+        );
+    }
+
+    #[test]
+    fn sqlite_error_retention_bounds_distinct_and_oversized_utf8_diagnostics() {
+        let counters = SqliteCounters::default();
+        counters.failure("initial write failure".into(), None);
+        counters.failure("initial write failure".into(), None);
+        assert_eq!(
+            counters.outcome().error.as_deref(),
+            Some("initial write failure")
+        );
+        counters.observed.store(10_000, Ordering::Relaxed);
+        for index in 0..10_000 {
+            counters.write_lost.fetch_add(1, Ordering::Relaxed);
+            counters.failure(format!("rejected event {index}: 雪"), None);
+        }
+        let outcome = counters.outcome();
+        assert!(outcome.failed);
+        assert_eq!(outcome.write_lost, 10_000);
+        let error = outcome.error.unwrap();
+        assert!(error.starts_with("initial write failure; rejected event 0"));
+        assert!(error.len() <= 4096);
+        assert!(error.ends_with(" [additional SQLite diagnostic text omitted]"));
+        counters.failure("new failure after diagnostic limit".into(), None);
+        assert_eq!(counters.outcome().error.as_deref(), Some(error.as_str()));
+
+        // A single dynamic SQLite trigger error can itself exceed the budget.
+        let oversized = SqliteCounters::default();
+        oversized.failure(format!("first error: {}", "雪".repeat(10_000)), None);
+        let error = oversized.outcome().error.unwrap();
+        assert!(error.starts_with("first error: 雪"));
+        assert!(error.len() <= 4096);
+        assert!(error.ends_with(" [additional SQLite diagnostic text omitted]"));
+    }
 
     #[test]
     fn test_top_n_string_sorts_descending_by_count() {
