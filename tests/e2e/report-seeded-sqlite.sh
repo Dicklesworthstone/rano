@@ -637,6 +637,28 @@ run('schema-error-status',['status'],False,broken)
 run('schema-error-report',['report','--json'],False,broken)
 print('PASS UTC offsets/nanoseconds/order, missing/empty/named/ambiguous sessions, legacy fallback, Unicode, malformed/range/nonfinite/schema negatives',flush=True)
 
+alerts_db = root / 'report-alerts.sqlite'
+with sqlite3.connect(alerts_db) as conn:
+    conn.executescript(schema)
+    conn.execute('ALTER TABLE events ADD COLUMN alert_json TEXT')
+    for event, stored, emitted, kind in [
+        ('connect', '2026-01-01', '2026-01-02T01:00:00+01:00', 'domain_match'),
+        ('alert', '2026-01-02', '2026-01-02T12:00:00Z', 'max_connections'),
+        ('close', '2026-01-02', None, None),
+        ('connect', '2026-01-02', '2026-01-03', 'unknown_domain'),
+    ]:
+        receipt = json.dumps({'type':'alert','ts':emitted,'kind':kind,'severity':'warning'}) if kind else None
+        conn.execute('INSERT INTO events(ts,event,run_id,alert,alert_json) VALUES(?,?,?,?,?)',
+                     (stored,event,'alert-run',1,receipt))
+args = ['report','--run-id','alert-run','--since','2026-01-02','--until','2026-01-03']
+assert 'alerts' not in json.loads(run('alerts-default', [*args,'--json'], db=alerts_db).stdout)
+alerts = json.loads(run('alerts-window', [*args,'--alerts','--json'], db=alerts_db).stdout)['alerts']
+assert (alerts['total'], alerts['event_time_fallbacks']) == (3,1)
+assert [(g['kind'],g['severity'],g['count']) for g in alerts['groups']] == [
+    ('domain_match','warning',1), ('max_connections','warning',1), ('unclassified','unclassified',1)]
+pretty = run('alerts-pretty', [*args,'--alerts','--no-color'], db=alerts_db).stdout
+assert 'Stored alerts: 3' in pretty and 'domain_match [warning]: 1' in pretty
+
 insights=root/'insights.sqlite'
 timeline=[
  ('2026-01-01T00:59:59Z','connect','anthropic','a.test','1.1.1.1',999000),

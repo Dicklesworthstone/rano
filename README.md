@@ -548,6 +548,7 @@ rano report --since 2026-01-17 --until 2026-01-18
 # Output options
 rano report --latest --json                # JSON output
 rano report --latest --strict --json       # Verify the archive before reporting
+rano report --since 24h --alerts --json    # Count stored alert emissions by kind and severity
 rano report --latest --top 5               # Top 5 domains/IPs
 rano report --sqlite /path/to/rano.sqlite  # Custom database
 
@@ -564,6 +565,7 @@ rano report --latest --color always
 - **Top Domains**: most observed domain/provider groups, including unresolved `unknown` groups
 - **Top IPs**: most observed peer IPs with a stored representative domain when available
 - **Hourly Activity**: UTC hour bins with event counts per provider
+- **Stored alerts** (`--alerts`): counts by kind and severity. Time filters use the alert's emission timestamp, which can be later than the opening event when a hostname resolves. Older flags without a usable receipt use the event timestamp and report the number of fallbacks. An archive without alert flags reports alert history as unavailable.
 
 All report sections use one database read snapshot. JSON schema `meta.version = "2.0"` labels filtered metrics separately from full-session metadata. Durations include only nonnegative integer `duration_ms` values on close rows; absent samples produce `null`, while a measured zero remains zero. Domain/IP counts exclude unknown domains and absent peer addresses. Count ties sort by name, and an IP with several known domains uses the alphabetically first as its display representative.
 

@@ -1239,6 +1239,7 @@ struct ReportArgs {
     until: Option<String>,
     json: bool,
     strict: bool,
+    alerts: bool,
     top: usize,
     color: ColorMode,
 }
@@ -1253,6 +1254,7 @@ impl Default for ReportArgs {
             until: None,
             json: false,
             strict: false,
+            alerts: false,
             top: 10,
             color: ColorMode::Auto,
         }
@@ -5066,6 +5068,10 @@ fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
                 args.latest = true;
                 i += 1;
             }
+            "--alerts" => {
+                args.alerts = true;
+                i += 1;
+            }
             "--strict" => {
                 args.strict = true;
                 i += 1;
@@ -6144,6 +6150,7 @@ USAGE:\n  rano report [options]\n\n\
 OPTIONS:\n\
   --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
   --latest          Report on most recent session\n\
+  --alerts          Summarize stored emitted alerts by kind and severity\n\
   --run-id <id>     Report on a session by run ID or name\n\
   --since <ts>      Start of time range (RFC3339, date, or relative like 1h/24h/7d)\n\
   --until <ts>      End of time range (RFC3339, exclusive)\n\
@@ -14303,7 +14310,16 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
         until,
     };
 
-    let quality = query_session_quality(conn, &filter, args.strict)?;
+    let alerts = args
+        .alerts
+        .then(|| query_report_alerts(conn, &filter))
+        .transpose()?;
+    let quality = query_session_quality_with_alerts(
+        conn,
+        &filter,
+        args.strict,
+        alerts.as_ref().is_some_and(|summary| summary.has_receipts),
+    )?;
     if args.strict {
         quality.require_clean("report")?;
     }
@@ -14317,7 +14333,8 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
                 args.top,
                 has_sessions,
                 has_ancestry,
-                &quality
+                &quality,
+                alerts.as_ref()
             )?
         );
     } else {
@@ -14329,6 +14346,7 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
             has_ancestry,
             color_enabled,
             &quality,
+            alerts.as_ref(),
         )?;
     }
 
@@ -14681,6 +14699,7 @@ fn format_report_json(
     has_sessions: bool,
     has_ancestry: bool,
     quality: &ReportQuality,
+    alerts: Option<&ReportAlerts>,
 ) -> Result<String, String> {
     let mut out = String::from("{\n");
 
@@ -14776,6 +14795,10 @@ fn format_report_json(
     }
 
     out.push_str(&format!("  \"quality\": {},\n", quality.json()));
+
+    if let Some(alerts) = alerts {
+        out.push_str(&format!("  \"alerts\": {},\n", alerts.json()));
+    }
 
     // Summary statistics
     let summary = query_summary(conn, filter)?;
@@ -14929,6 +14952,7 @@ fn output_report_pretty(
     has_ancestry: bool,
     color: bool,
     quality: &ReportQuality,
+    alerts: Option<&ReportAlerts>,
 ) -> Result<(), String> {
     // Title
     println!(
@@ -15041,6 +15065,9 @@ fn output_report_pretty(
         }
     );
     print!("{}", quality.pretty());
+    if let Some(alerts) = alerts {
+        print!("{}", alerts.pretty());
+    }
 
     // Summary
     let summary = query_summary(conn, filter)?;
@@ -15461,14 +15488,129 @@ fn append_report_filter(sql: &mut String, params: &mut Vec<String>, filter: &Rep
         sql.push_str(" AND run_id=?");
         params.push(run_id.clone());
     }
+    append_time_bounds(sql, params, filter, "rano_utc(ts)");
+}
+
+fn append_time_bounds(
+    sql: &mut String,
+    params: &mut Vec<String>,
+    filter: &ReportFilter,
+    timestamp: &str,
+) {
     if let Some(since) = &filter.since {
-        sql.push_str(" AND rano_utc(ts)>=rano_utc(?)");
+        sql.push_str(&format!(" AND {timestamp}>=rano_utc(?)"));
         params.push(since.clone());
     }
     if let Some(until) = &filter.until {
-        sql.push_str(" AND rano_utc(ts)<rano_utc(?)");
+        sql.push_str(&format!(" AND {timestamp}<rano_utc(?)"));
         params.push(until.clone());
     }
+}
+
+// The first late domain alert may be attached to an earlier opening row.
+const ALERT_RECEIPT_TIME: &str = "CASE WHEN json_valid(alert_json) THEN CASE \
+    WHEN json_extract(alert_json,'$.type')='alert' AND json_type(alert_json,'$.ts')='text' \
+    THEN rano_report_utc(json_extract(alert_json,'$.ts')) END END";
+
+#[derive(Default)]
+struct ReportAlerts {
+    has_flags: bool,
+    has_receipts: bool,
+    total: i64,
+    event_time_fallbacks: i64,
+    groups: Vec<(String, String, i64)>,
+}
+
+impl ReportAlerts {
+    fn json(&self) -> String {
+        if !self.has_flags {
+            return r#"{"available":false,"total":null,"event_time_fallbacks":null,"groups":[]}"#
+                .to_string();
+        }
+        let groups = self
+            .groups
+            .iter()
+            .map(|(kind, severity, count)| {
+                format!(
+                    r#"{{"kind":"{}","severity":"{}","count":{count}}}"#,
+                    escape_json(kind),
+                    escape_json(severity)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"available":true,"total":{},"event_time_fallbacks":{},"groups":[{groups}]}}"#,
+            self.total, self.event_time_fallbacks
+        )
+    }
+
+    fn pretty(&self) -> String {
+        if !self.has_flags {
+            return "\nStored alerts unavailable (archive has no alert flags)\n".to_string();
+        }
+        let mut text = format!("\nStored alerts: {}\n", self.total);
+        for (kind, severity, count) in &self.groups {
+            text.push_str(&format!(
+                "  {} [{}]: {count}\n",
+                display_text(kind),
+                display_text(severity)
+            ));
+        }
+        if self.event_time_fallbacks > 0 {
+            text.push_str(&format!(
+                "  Using event time for {} alerts without an emission timestamp\n",
+                self.event_time_fallbacks
+            ));
+        }
+        text
+    }
+}
+
+fn query_report_alerts(conn: &Connection, filter: &ReportFilter) -> Result<ReportAlerts, String> {
+    if !column_exists(conn, "events", "alert")? {
+        return Ok(ReportAlerts::default());
+    }
+    let mut summary = ReportAlerts {
+        has_flags: true,
+        has_receipts: column_exists(conn, "events", "alert_json")?,
+        ..Default::default()
+    };
+    let payload = if summary.has_receipts {
+        "alert_json"
+    } else {
+        "NULL"
+    };
+    let mut sql = format!(
+        "WITH flagged AS (SELECT run_id,ts AS row_ts,{payload} AS alert_json FROM events WHERE alert=1),
+         details AS (SELECT run_id,row_ts,{ALERT_RECEIPT_TIME} AS emitted_at,
+           CASE WHEN json_valid(alert_json) THEN CASE WHEN json_extract(alert_json,'$.type')='alert'
+           THEN alert_json END END AS receipt FROM flagged),
+         timed AS (SELECT run_id,COALESCE(emitted_at,row_ts) AS ts,emitted_at,
+           CASE WHEN json_type(receipt,'$.kind')='text' THEN json_extract(receipt,'$.kind') ELSE 'unclassified' END AS kind,
+           CASE WHEN json_type(receipt,'$.severity')='text' THEN json_extract(receipt,'$.severity') ELSE 'unclassified' END AS severity
+           FROM details)
+         SELECT kind,severity,COUNT(*),COUNT(*) FILTER (WHERE emitted_at IS NULL) FROM timed WHERE 1=1"
+    );
+    let mut params = Vec::new();
+    append_report_filter(&mut sql, &mut params, filter);
+    sql.push_str(" GROUP BY kind,severity ORDER BY COUNT(*) DESC,kind,severity");
+    let read_error = |err| format!("Failed to read stored alert summary: {err}");
+    let mut stmt = conn.prepare(&sql).map_err(read_error)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params))
+        .map_err(read_error)?;
+    while let Some(row) = rows.next().map_err(read_error)? {
+        let count: i64 = row.get(2).map_err(read_error)?;
+        summary.total += count;
+        summary.event_time_fallbacks += row.get::<_, i64>(3).map_err(read_error)?;
+        summary.groups.push((
+            row.get(0).map_err(read_error)?,
+            row.get(1).map_err(read_error)?,
+            count,
+        ));
+    }
+    Ok(summary)
 }
 
 /// Identify observed peer-endpoint episodes, rather than every socket close.
@@ -16257,11 +16399,37 @@ fn query_session_quality(
     filter: &ReportFilter,
     verify_retained_rows: bool,
 ) -> Result<ReportQuality, String> {
+    query_session_quality_with_alerts(conn, filter, verify_retained_rows, false)
+}
+
+fn query_session_quality_with_alerts(
+    conn: &Connection,
+    filter: &ReportFilter,
+    verify_retained_rows: bool,
+    include_receipt_times: bool,
+) -> Result<ReportQuality, String> {
+    // A late hostname alert may reside on an earlier opening row. Its run
+    // (or anonymous row) must participate in the same strict quality check.
+    let select_events = |sql: &mut String, params: &mut Vec<String>| {
+        if include_receipt_times && (filter.since.is_some() || filter.until.is_some()) {
+            sql.push_str(" AND ((1=1");
+            append_report_filter(sql, params, filter);
+            sql.push_str(") OR (alert=1");
+            if let Some(run_id) = &filter.run_id {
+                sql.push_str(" AND run_id=?");
+                params.push(run_id.clone());
+            }
+            append_time_bounds(sql, params, filter, ALERT_RECEIPT_TIME);
+            sql.push_str("))");
+        } else {
+            append_report_filter(sql, params, filter);
+        }
+    };
     let mut quality = ReportQuality::default();
     let mut anonymous =
         String::from("SELECT COUNT(*) FROM events WHERE (run_id IS NULL OR run_id='')");
     let mut anonymous_params = Vec::new();
-    append_report_filter(&mut anonymous, &mut anonymous_params, filter);
+    select_events(&mut anonymous, &mut anonymous_params);
     quality.unidentified_events = conn
         .query_row(
             &anonymous,
@@ -16277,7 +16445,7 @@ fn query_session_quality(
     let has_observation = has_end && table_exists(conn, "session_observation_outcomes")?;
     let mut selected = String::from("SELECT run_id FROM events WHERE 1=1");
     let mut params = Vec::new();
-    append_report_filter(&mut selected, &mut params, filter);
+    select_events(&mut selected, &mut params);
     selected.push_str(" AND run_id IS NOT NULL AND run_id<>''");
     if has_sessions {
         // Include sessions that lost every event, and legitimate empty sessions.
@@ -17307,7 +17475,15 @@ mod tests {
         has_ancestry: bool,
     ) -> Result<String, String> {
         let quality = query_report_quality(conn, filter)?;
-        super::format_report_json(conn, filter, top, has_sessions, has_ancestry, &quality)
+        super::format_report_json(
+            conn,
+            filter,
+            top,
+            has_sessions,
+            has_ancestry,
+            &quality,
+            None,
+        )
     }
 
     fn finish_ptr_requests(resolver: &mut PtrResolver) {
@@ -32998,6 +33174,7 @@ mod tests {
             "--sqlite".to_string(),
             "/tmp/custom-report.sqlite".to_string(),
             "--latest".to_string(),
+            "--alerts".to_string(),
             "--since".to_string(),
             "2026-01-01".to_string(),
             "--until".to_string(),
@@ -33011,6 +33188,7 @@ mod tests {
 
         assert_eq!(args.sqlite_path, "/tmp/custom-report.sqlite");
         assert!(args.latest);
+        assert!(args.alerts);
         assert_eq!(args.since.as_deref(), Some("2026-01-01"));
         assert_eq!(args.until.as_deref(), Some("2026-01-02"));
         assert!(args.json);
@@ -33025,6 +33203,52 @@ mod tests {
         ])
         .expect_err("should reject mutually exclusive latest and run-id");
         assert!(err.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn report_alerts_filter_by_emission_and_include_legacy_flags_and_quality() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(run_id TEXT,ts TEXT,event TEXT,alert INTEGER,alert_json TEXT);
+             INSERT INTO events VALUES
+             ('late','2026-01-01','connect',1,'{\"type\":\"alert\",\"ts\":\"2026-01-02T01:00:00+01:00\",\"kind\":\"domain_match\",\"severity\":\"warn\"}'),
+             ('later','2026-01-02','connect',1,'{\"type\":\"alert\",\"ts\":\"2026-01-03T00:00:00Z\",\"kind\":\"domain_match\",\"severity\":\"warn\"}'),
+             ('legacy','2026-01-02','close',1,NULL),
+             (NULL,'2026-01-01','connect',1,'{\"type\":\"alert\",\"ts\":\"2026-01-02\",\"kind\":\"unknown_domain\",\"severity\":\"warn\"}'),
+             ('ignored','2026-01-02','connect',0,NULL);"
+        ).unwrap();
+        let mut filter = ReportFilter {
+            run_id: None,
+            since: Some("2026-01-02".into()),
+            until: Some("2026-01-03".into()),
+        };
+        let summary = query_report_alerts(&conn, &filter).unwrap();
+        assert_eq!((summary.total, summary.event_time_fallbacks), (3, 1));
+        assert_eq!(summary.groups[0], ("domain_match".into(), "warn".into(), 1));
+        assert!(summary.pretty().contains("unclassified [unclassified]: 1"));
+        let json_count: i64 = conn
+            .query_row("SELECT json_extract(?,'$.total')", [summary.json()], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(json_count, 3);
+        let quality =
+            query_session_quality_with_alerts(&conn, &filter, false, summary.has_receipts).unwrap();
+        assert_eq!((quality.sessions, quality.unidentified_events), (4, 1));
+        assert!(quality.require_clean("report").is_err());
+        filter.run_id = Some("later".into());
+        assert_eq!(query_report_alerts(&conn, &filter).unwrap().total, 0);
+        filter.run_id = Some("late".into());
+        assert_eq!(query_report_alerts(&conn, &filter).unwrap().total, 1);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN alert_json")
+            .unwrap();
+        filter.run_id = None;
+        let summary = query_report_alerts(&conn, &filter).unwrap();
+        assert_eq!((summary.total, summary.event_time_fallbacks), (2, 2));
+        conn.execute_batch("ALTER TABLE events DROP COLUMN alert")
+            .unwrap();
+        assert!(!query_report_alerts(&conn, &filter).unwrap().has_flags);
     }
 
     #[test]

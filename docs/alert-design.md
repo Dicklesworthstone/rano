@@ -465,8 +465,7 @@ glob = "0.3"         # For --alert-domain glob matching (OR use simple custom im
    - Defer to future enhancement
 
 2. **Should alerts appear in `rano report`?**
-   - Yes, but as a future enhancement
-   - Add `--alerts` flag to include alert summary in reports
+   - `rano report --alerts` shows counts of stored emissions by kind and severity. It uses the immutable receipt time for late alerts and labels legacy event-time fallbacks.
 
 ---
 

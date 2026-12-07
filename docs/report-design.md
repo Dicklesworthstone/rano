@@ -399,8 +399,19 @@ which may be negative in a close-only window. A held socket can remain in that
 history after the observer exits; `status` uses separately validated freshness
 and returns zero current activity for an ended session. No report infers
 network episodes missing from polling or supplies packet/TLS payload analysis.
-The initial alert design's proposed `report --alerts` remains a future
-enhancement, not an accepted report option.
+With `--alerts`, the report includes stored, emitted alerts grouped by kind
+and severity. Each flagged event contributes once, including alerts attached
+to opening and closing observations and separate threshold rows. Session and
+time filters apply to the alert's emission timestamp. The first domain match
+can arrive after the original opening event. Its run participates in the
+quality section even if the opening occurred outside the window.
+
+JSON `alerts` contains `available`, `total`, `event_time_fallbacks` and
+`groups` sorted by count descending, then kind and severity. A missing
+receipt field is shown as `unclassified`. An unusable emission timestamp
+falls back to the stored event time and increments `event_time_fallbacks`.
+An archive without the alert flag column reports `available: false` and
+null counts. Suppressed alerts have no stored emission to count.
 
 Session `diff` domain changes compare only attributed endpoint events. Missing,
 empty and `unknown` hostnames, local socket lifetimes and synthesized threshold
