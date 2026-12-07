@@ -2204,19 +2204,33 @@ fn contains_credential_json(text: &str) -> bool {
     false
 }
 
-fn curl_data_option(word: &str) -> Option<(&str, &str)> {
+fn curl_value_option(word: &str) -> Option<(&str, &str)> {
     if let Some(body) = word.strip_prefix("-d") {
         return Some(("-d", body));
+    }
+    if let Some(cookie) = word.strip_prefix("-b") {
+        return Some(("-b", cookie));
     }
     let option = word.split_once('=').map_or(word, |(name, _)| name);
     matches!(
         option,
-        "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--data-urlencode" | "--json"
+        "--cookie"
+            | "--data"
+            | "--data-ascii"
+            | "--data-binary"
+            | "--data-raw"
+            | "--data-urlencode"
+            | "--json"
     )
     .then(|| word.split_at(option.len() + usize::from(option.len() < word.len())))
 }
 
-fn sensitive_form_value(prefix: &str, value: &str) -> bool {
+fn sensitive_curl_value(prefix: &str, value: &str) -> bool {
+    // curl treats a cookie operand containing '=' as inline cookie data.
+    // Otherwise it names an input file (or is empty).
+    if matches!(prefix.trim_end_matches('='), "-b" | "--cookie") {
+        return value.contains('=');
+    }
     if contains_credential_json(value) {
         return true;
     }
@@ -2271,8 +2285,8 @@ fn literal_shell_operand(operand: &str, mut quote: Option<char>) -> String {
 }
 
 /// Free-text shell arguments and config values can include the whole invocation.
-/// Decode each data operand independently of unrelated quotes earlier in it.
-fn contains_credential_form(text: &str) -> bool {
+/// Decode cookie and data operands independently of unrelated quotes earlier in the command.
+fn contains_curl_credential(text: &str) -> bool {
     for (start, _) in text.match_indices('-') {
         let before = text[..start].trim_end_matches(['\'', '"']);
         if !before.is_empty() && !before.ends_with(char::is_whitespace) {
@@ -2284,7 +2298,7 @@ fn contains_credential_form(text: &str) -> bool {
             .next()
             .unwrap_or_default()
             .trim_end_matches(['\'', '"']);
-        let Some((prefix, attached)) = curl_data_option(word) else {
+        let Some((prefix, attached)) = curl_value_option(word) else {
             continue;
         };
         let separate = attached.is_empty() && !prefix.ends_with('=');
@@ -2302,14 +2316,14 @@ fn contains_credential_form(text: &str) -> bool {
             Some(quote @ ('\'' | '"')) => operand[1..].split(quote).next(),
             _ => operand.split(char::is_whitespace).next(),
         };
-        if raw_value.is_some_and(|value| sensitive_form_value(prefix, value)) {
+        if raw_value.is_some_and(|value| sensitive_curl_value(prefix, value)) {
             return true;
         }
         let quote = (!separate && before.len() < start)
             .then(|| text[..start].chars().next_back())
             .flatten();
         let value = literal_shell_operand(operand, quote);
-        if sensitive_form_value(prefix, &value) {
+        if sensitive_curl_value(prefix, &value) {
             return true;
         }
     }
@@ -2369,7 +2383,7 @@ fn contains_credential_marker(value: &str) -> bool {
         .any(|(option, value)| matches!(option, "-u" | "-U") && value.contains(':'));
     basic_auth_pair
         || contains_credential_json(value)
-        || contains_credential_form(value)
+        || contains_curl_credential(value)
         || value.split_whitespace().any(|word| {
             let (name, is_assignment) = word
                 .split_once('=')
@@ -2387,8 +2401,8 @@ fn contains_credential_marker(value: &str) -> bool {
 }
 
 fn mask_token(token: &str) -> String {
-    if let Some((prefix, value)) = curl_data_option(token)
-        && sensitive_form_value(prefix, value)
+    if let Some((prefix, value)) = curl_value_option(token)
+        && sensitive_curl_value(prefix, value)
     {
         return format!("{prefix}{REDACTED_PLACEHOLDER}");
     }
@@ -2459,14 +2473,14 @@ fn redact_argv<S: AsRef<str>>(argv: &[S], mode: RedactMode) -> String {
             && argv
                 .get(i + 1)
                 .is_some_and(|value| value.as_ref().contains(':'));
-        let form_pair = curl_data_option(token).is_some_and(|(prefix, attached)| {
+        let sensitive_curl_pair = curl_value_option(token).is_some_and(|(prefix, attached)| {
             attached.is_empty()
                 && !prefix.ends_with('=')
                 && argv
                     .get(i + 1)
-                    .is_some_and(|value| sensitive_form_value(prefix, value.as_ref()))
+                    .is_some_and(|value| sensitive_curl_value(prefix, value.as_ref()))
         });
-        if (is_secret_flag(token) || basic_auth_pair || form_pair) && i + 1 < argv.len() {
+        if (is_secret_flag(token) || basic_auth_pair || sensitive_curl_pair) && i + 1 < argv.len() {
             out.push(token.to_string());
             out.push(REDACTED_PLACEHOLDER.to_string());
             i += 2;
@@ -32735,6 +32749,38 @@ mod tests {
             mask_token("https://example.test/path/token=quiet"),
             "https://example.test/path/token=<redacted>"
         );
+    }
+
+    #[test]
+    fn curl_inline_cookies_are_masked_across_argument_boundaries() {
+        let cookies = "sid=quiet plum; theme=blue";
+        for (option, attached) in [("-b", "-b"), ("--cookie", "--cookie=")] {
+            let argv = ["curl", option, cookies];
+            assert_eq!(
+                redact_argv(&argv, RedactMode::Secrets),
+                format!("curl {option} <redacted>")
+            );
+            assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+            assert_eq!(
+                mask_token(&format!("{attached}{cookies}")),
+                format!("{attached}<redacted>")
+            );
+            for command in [
+                format!("curl {option} '{cookies}'"),
+                format!("curl {attached}\"{cookies}\""),
+            ] {
+                assert_eq!(mask_token(&command), REDACTED_PLACEHOLDER);
+                assert_eq!(redact_config_text(&command), REDACTED_PLACEHOLDER);
+            }
+        }
+        for argv in [
+            ["curl", "--cookie", "cookies.txt"],
+            ["curl", "-b", ""],
+            ["curl", "--cookie-jar", "output.txt"],
+            ["worker", "--label", "sid=quiet"],
+        ] {
+            assert_eq!(redact_argv(&argv, RedactMode::Secrets), argv.join(" "));
+        }
     }
 
     #[test]

@@ -959,6 +959,9 @@ For HTTP headers, `secrets` recognizes `Authorization`, `Proxy-Authorization`,
 `Cookie`, `Set-Cookie`, `X-API-Key`, and `API-Key` case-insensitively. It masks
 the complete field value in a header argument, including attached forms such as
 `-HAuthorization: …` and `--proxy-header=Proxy-Authorization: …`.
+Inline cookie values passed with curl’s `-b` or `--cookie` are masked in full,
+including multiple cookies in one argument. A cookie-file operand such as
+`--cookie cookies.txt` remains visible.
 
 OAuth credential options such as `--client-secret`, `--refresh-token` and
 `--oauth2-bearer` also mask the complete value in both separate and

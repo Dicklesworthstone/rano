@@ -44,7 +44,8 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'light oak', 'mellow pine', 'soft elm',
         'quiet-azalea', 'mild-wisteria', 'soft-linden', 'pale-juniper', 'calm-cypress',
         'muted-holly', 'quiet-aspen', 'plain-sage', 'mild-thyme', 'calm-mint',
-        'faint-acacia', 'hushed-myrtle', 'still-spruce', 'quiet-sequoia', 'soft-cedar']
+        'faint-acacia', 'hushed-myrtle', 'still-spruce', 'quiet-sequoia', 'soft-cedar',
+        'quiet-plum', 'soft-coral', 'pale-fern']
 benign_json = json.dumps({'model': 'demo', 'max_tokens': 100, 'messages': [{'content': 'ordinary input'}]})
 holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
@@ -72,6 +73,8 @@ holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[
                r'curl --json "{\"client_secret\":\"' + fake[33] + r'\"}"',
                "printf '%s' '\"'; curl --json '" + json.dumps({'password': fake[34]}) + "'",
                '--json', benign_json,
+               '-b', f'sid={fake[35]}; theme=dark', f'--cookie=sid={fake[36]}',
+               f"curl -b 'sid={fake[37]}; theme=blue'", '--cookie', 'cookies.txt',
                '--data-raw=page=one&view=full',
                '--url=https://example.test/path@version',
                '--url=https://example.test/?page=one&view=full#chapter',
@@ -157,6 +160,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
                 assert not any(secret in value for secret in fake), 'credential leaked (value withheld)'
                 assert all(tail not in value for tail in ('mango', 'cherry', 'melon')), 'composite credential tail leaked'
                 assert 'MULTIWORD' not in value and 'CREDENTIAL' not in value, 'partial-value leak'
+            assert all('--cookie cookies.txt' in value for value in durable), 'cookie file argument changed'
             assert all('--model two words' in value for value in durable), 'benign argument changed'
             assert all('--header=Accept: text/plain' in value for value in durable), 'benign header changed'
             assert all('--data-raw=page=one&view=full' in value for value in durable), 'benign form changed'
