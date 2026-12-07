@@ -1524,6 +1524,39 @@ impl TcpAckRange {
     fn contains(self, acknowledgement: u32) -> bool {
         acknowledgement.wrapping_sub(self.first) <= self.contiguous
     }
+
+    fn contains_range(self, other: Self) -> bool {
+        let offset = other.first.wrapping_sub(self.first);
+        offset <= self.contiguous && other.contiguous <= self.contiguous - offset
+    }
+
+    fn include_ack(&mut self, acknowledgement: u32) -> bool {
+        let forward = acknowledgement.wrapping_sub(self.first);
+        if forward <= self.contiguous {
+            return true;
+        }
+        if forward <= i32::MAX as u32 {
+            self.contiguous = forward;
+            return true;
+        }
+        let backward = self.first.wrapping_sub(acknowledgement);
+        let Some(span) = backward.checked_add(self.contiguous) else {
+            return false;
+        };
+        if span > i32::MAX as u32 {
+            return false;
+        }
+        self.first = acknowledgement;
+        self.contiguous = span;
+        true
+    }
+
+    fn observe_contiguous(&mut self, sequence: u32, sequence_len: u32) {
+        let offset = sequence.wrapping_sub(self.first);
+        if offset <= self.contiguous {
+            self.contiguous = self.contiguous.max(offset.saturating_add(sequence_len));
+        }
+    }
 }
 
 #[cfg(feature = "pcap")]
@@ -1533,7 +1566,10 @@ struct TcpStream {
     syn_acknowledgement: Option<u32>,
     syn_payload_len: u32,
     peer_syn_sequence: Option<u32>,
-    request_ack_range: Option<TcpAckRange>,
+    peer_ack_range: Option<TcpAckRange>,
+    // ACKs attached to retained TLS bytes also need validation if the peer's
+    // first SYN/ACK is delivered after those bytes.
+    observed_peer_acks: Option<TcpAckRange>,
     next_sequence: u32,
     contiguous_bytes: u32,
     buffer: Vec<u8>,
@@ -1562,7 +1598,8 @@ impl TcpStream {
             syn_acknowledgement,
             syn_payload_len,
             peer_syn_sequence: None,
-            request_ack_range: None,
+            peer_ack_range: None,
+            observed_peer_acks: None,
             next_sequence: syn_sequence.wrapping_add(1),
             contiguous_bytes: 0,
             buffer: Vec::new(),
@@ -2050,6 +2087,14 @@ impl TcpReassembly {
                     || peer
                         .peer_syn_sequence
                         .is_some_and(|previous| previous != packet.tcp_sequence)
+                    || (matches!(peer.kind, TcpStreamKind::Tls)
+                        && peer.observed_peer_acks.is_some_and(|observed| {
+                            let range = peer.peer_ack_range.unwrap_or(TcpAckRange {
+                                first: packet.tcp_sequence.wrapping_add(1),
+                                contiguous: packet.payload.len() as u32,
+                            });
+                            !range.contains_range(observed)
+                        }))
             });
             if incompatible {
                 // A changed SYN/ACK epoch can reveal a missed replacement SYN.
@@ -2057,6 +2102,17 @@ impl TcpReassembly {
                 self.discard(&reverse, counters);
             } else if let Some(peer) = self.flows.get_mut(&reverse) {
                 peer.peer_syn_sequence = Some(packet.tcp_sequence);
+                if matches!(peer.kind, TcpStreamKind::Tls) {
+                    peer.peer_ack_range
+                        .get_or_insert(TcpAckRange {
+                            first: packet.tcp_sequence.wrapping_add(1),
+                            contiguous: 0,
+                        })
+                        .observe_contiguous(
+                            packet.tcp_sequence.wrapping_add(1),
+                            packet.payload.len() as u32,
+                        );
+                }
                 if peer.syn_acknowledgement.is_none() {
                     handshake_request_range = Some(peer.ack_range());
                 }
@@ -2067,6 +2123,26 @@ impl TcpReassembly {
         } else if packet.dst_port == TLS_SNI_PORT {
             TcpStreamKind::Tls
         } else {
+            // TLS response payload is opaque here, but its observed contiguous
+            // sequence space bounds the ACKs a ClientHello may legitimately
+            // carry. Gaps and an ACK beyond captured client bytes cannot enlarge
+            // that evidence. No response payload buffers are retained.
+            if !syn
+                && packet.tcp_flags & 0x10 != 0
+                && let Some(peer) = self.flows.get_mut(&reverse)
+                && matches!(peer.kind, TcpStreamKind::Tls)
+                && peer.state == TcpStreamState::Reading
+                && peer.ack_range().contains(packet.tcp_acknowledgement)
+                && captured_at
+                    .duration_since(peer.last_captured_at)
+                    .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
+                && let Some(range) = peer.peer_ack_range.as_mut()
+            {
+                range.observe_contiguous(
+                    packet.tcp_sequence,
+                    (packet.payload.len() as u32).saturating_add(u32::from(fin)),
+                );
+            }
             return;
         };
         let mut stream = self.remove(&flow);
@@ -2124,20 +2200,34 @@ impl TcpReassembly {
         };
         stream.last_seen = now;
         if handshake_request_range.is_some() {
-            stream.request_ack_range = handshake_request_range;
+            stream.peer_ack_range = handshake_request_range;
         }
         // On a replacement DNS connection, a contiguous server sequence
         // alone can belong to more than one generation. When we observed
         // both sides of this handshake, ACKs in a response must be supported
         // by the client SYN and observed contiguous request bytes. A missing
         // request can therefore leave the response unresolved.
-        let unverified_ack = !syn
-            && !packet.payload.is_empty()
-            && !stream.reorder_allowed
+        let tls_payload = matches!(stream.kind, TcpStreamKind::Tls)
             && stream.state == TcpStreamState::Reading
-            && stream.request_ack_range.is_some_and(|range| {
-                packet.tcp_flags & 0x10 == 0 || !range.contains(packet.tcp_acknowledgement)
-            });
+            && !syn
+            && !packet.payload.is_empty();
+        let invalid_tls_ack = tls_payload
+            && (packet.tcp_flags & 0x10 == 0
+                || !stream
+                    .observed_peer_acks
+                    .get_or_insert(TcpAckRange {
+                        first: packet.tcp_acknowledgement,
+                        contiguous: 0,
+                    })
+                    .include_ack(packet.tcp_acknowledgement));
+        let unverified_ack = invalid_tls_ack
+            || (!syn
+                && !packet.payload.is_empty()
+                && (!stream.reorder_allowed || tls_payload)
+                && stream.state == TcpStreamState::Reading
+                && stream.peer_ack_range.is_some_and(|range| {
+                    packet.tcp_flags & 0x10 == 0 || !range.contains(packet.tcp_acknowledgement)
+                }));
         let accepted = if unverified_ack {
             stream.block();
             false
@@ -2179,7 +2269,7 @@ impl TcpReassembly {
             && let Some(server_isn) = stream.peer_syn_sequence
             && let Some(server) = self.flows.get_mut(&reverse)
             && server.syn_sequence == server_isn
-            && server.request_ack_range.is_some()
+            && server.peer_ack_range.is_some()
         {
             let mut range = stream.ack_range();
             let fin_sequence = packet
@@ -2189,7 +2279,7 @@ impl TcpReassembly {
             if fin && fin_sequence == stream.next_sequence {
                 range.contiguous = range.contiguous.saturating_add(1);
             }
-            server.request_ack_range = Some(range);
+            server.peer_ack_range = Some(range);
         }
         if !fin {
             self.allocated_bytes += stream.allocated_bytes();
@@ -7422,6 +7512,180 @@ mod tests {
                     capture.counters.snapshot().rejected_frames,
                     u64::from(!valid_ack)
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_replacement_rejects_contiguous_old_tail_with_previous_peer_ack() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let old = build_tls_client_hello("old-epoch.test");
+        let fresh = build_tls_client_hello("new-epoch.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for new_server in [4000u32, 6000, u32::MAX - 3] {
+            for nonconsecutive in [false, true] {
+                for stale_ack in [false, true] {
+                    let mut capture = TcpTestCapture::new();
+                    capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                    capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+                    capture.feed(client, (1001, 5001, 0x18), &old[..20], captured, now);
+                    capture.feed(client, (1021, 5001, 0x04), &[], captured, now);
+                    if nonconsecutive {
+                        capture.feed(client, (2000, 0, 0x02), &[], captured, now);
+                        capture.feed(server, (8000, 2001, 0x12), &[], captured, now);
+                        capture.feed(client, (2001, 8001, 0x04), &[], captured, now);
+                    }
+                    let acknowledgement = new_server.wrapping_add(1);
+                    capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                    capture.feed(server, (new_server, 1001, 0x12), &[], captured, now);
+                    capture.feed(
+                        client,
+                        (1001, acknowledgement, 0x18),
+                        &fresh[..20],
+                        captured,
+                        now,
+                    );
+                    let tail = if stale_ack { &old[20..] } else { &fresh[20..] };
+                    let acknowledgement = if stale_ack { 5001 } else { acknowledgement };
+                    let messages =
+                        capture.feed(client, (1021, acknowledgement, 0x18), tail, captured, now);
+                    assert_eq!(messages.len(), usize::from(!stale_ack));
+                    if !stale_ack {
+                        assert!(matches!(messages.as_slice(),
+                            [PcapMsg::SniMapping { hostname, .. }] if hostname == "new-epoch.test"));
+                    }
+                    assert_eq!(capture.streams.allocated_bytes, 0);
+                    assert_eq!(
+                        capture.counters.snapshot().rejected_frames,
+                        1 + u64::from(stale_ack)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_peer_syn_ack_validates_already_buffered_and_queued_acknowledgements() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let hello = build_tls_client_hello("late-handshake.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for sequence in [1000u32, u32::MAX - 9] {
+            for tail_first in [false, true] {
+                for valid_ack in [false, true] {
+                    let mut capture = TcpTestCapture::new();
+                    capture.feed(client, (sequence, 0, 0x02), &[], captured, now);
+                    let acknowledgement = if valid_ack { 5001 } else { 4001 };
+                    let (offset, first, second) = if tail_first {
+                        (20, &hello[20..], &hello[..20])
+                    } else {
+                        (0, &hello[..20], &hello[20..])
+                    };
+                    capture.feed(
+                        client,
+                        (sequence.wrapping_add(1 + offset), acknowledgement, 0x18),
+                        first,
+                        captured,
+                        now,
+                    );
+                    capture.feed(
+                        server,
+                        (5000, sequence.wrapping_add(1), 0x12),
+                        &[],
+                        captured,
+                        now,
+                    );
+                    let offset = if tail_first { 0 } else { 20 };
+                    let messages = capture.feed(
+                        client,
+                        (sequence.wrapping_add(1 + offset), 5001, 0x18),
+                        second,
+                        captured,
+                        now,
+                    );
+                    assert_eq!(messages.len(), usize::from(valid_ack));
+                    assert_eq!(capture.streams.allocated_bytes, 0);
+                    assert_eq!(capture.counters.snapshot().mappings, u64::from(valid_ack));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tls_peer_ack_bounds_follow_only_observed_contiguous_response_sequence_space() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let hello = build_tls_client_hello("peer-bounds.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for server_syn in [5000u32, u32::MAX - 3] {
+            for (case, limit) in [
+                ("ordered", 7u32),
+                ("overlap", 9),
+                ("fin", 8),
+                ("syn-data", 7),
+                ("gap", 0),
+                ("unseen-request", 0),
+                ("no-ack", 0),
+            ] {
+                for acknowledged in [0, limit / 2, limit, limit + 1] {
+                    let mut capture = TcpTestCapture::new();
+                    // Exercise the same guard with exhausted tuple history.
+                    capture.streams.max_history = 0;
+                    capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                    let syn_data = if case == "syn-data" {
+                        &[0u8; 7][..]
+                    } else {
+                        &[]
+                    };
+                    capture.feed(server, (server_syn, 1001, 0x12), syn_data, captured, now);
+                    let start = server_syn.wrapping_add(1);
+                    capture.feed(client, (1001, start, 0x18), &hello[..20], captured, now);
+                    let bytes_before_response = capture.streams.allocated_bytes;
+                    if case != "syn-data" {
+                        let sequence = start.wrapping_add(u32::from(case == "gap"));
+                        let ack = if case == "unseen-request" { 1022 } else { 1021 };
+                        let flags = if case == "no-ack" { 0x08 } else { 0x18 };
+                        capture.feed(server, (sequence, ack, flags), &[0; 7], captured, now);
+                    }
+                    if case == "overlap" {
+                        capture.feed(
+                            server,
+                            (start.wrapping_add(3), 1021, 0x18),
+                            &[0; 6],
+                            captured,
+                            now,
+                        );
+                    }
+                    if case == "fin" {
+                        capture.feed(
+                            server,
+                            (start.wrapping_add(7), 1021, 0x11),
+                            &[],
+                            captured,
+                            now,
+                        );
+                    }
+                    // Retransmitting SYN/ACK must preserve later peer evidence.
+                    capture.feed(server, (server_syn, 1001, 0x12), syn_data, captured, now);
+                    assert_eq!(capture.streams.allocated_bytes, bytes_before_response);
+                    assert_eq!(capture.streams.flows.len(), 1);
+                    let messages = capture.feed(
+                        client,
+                        (1021, start.wrapping_add(acknowledged), 0x18),
+                        &hello[20..],
+                        captured,
+                        now,
+                    );
+                    assert_eq!(messages.len(), usize::from(acknowledged <= limit), "{case}");
+                    assert_eq!(capture.streams.allocated_bytes, 0);
+                }
             }
         }
     }
