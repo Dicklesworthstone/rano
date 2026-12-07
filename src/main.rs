@@ -11012,6 +11012,8 @@ mod darwin_backend {
     const KP_COMM: usize = 243;
     const KP_COMM_LEN: usize = 17;
     const KP_PPID: usize = 296 + 264;
+    /// proc_bsdinfo.pbi_flags from xnu's sys/proc_info.h.
+    const PROC_FLAG_LP64: u32 = 0x10;
     /// `extern_proc.p_stat` from xnu's `sys/proc.h`: awaiting parent collection.
     const SZOMB: u8 = 5;
 
@@ -11238,6 +11240,45 @@ mod darwin_backend {
         ArgumentReader::new().read(pid)
     }
 
+    /// The argument block is aligned for the target's data model, which need
+    /// not match this observer on macOS versions that run 32-bit processes.
+    /// This direct libproc query also supplies the generation to check around
+    /// KERN_PROCARGS2 without walking the whole process table again.
+    fn argument_layout(pid: u32) -> Option<(ProcessIdentity, usize)> {
+        // SAFETY: proc_bsdinfo contains integer fields and fixed byte arrays,
+        // all of which admit an all-zero representation.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdinfo>();
+        let os_pid = os_pid(pid)?;
+        // SAFETY: info owns size writable bytes for this exact libproc flavor.
+        let received = libproc_call(|| unsafe {
+            libc::proc_pidinfo(
+                os_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                size as c_int,
+            )
+        })
+        .ok()?;
+        if received != size || info.pbi_pid != pid || info.pbi_start_tvusec >= 1_000_000 {
+            return None;
+        }
+        let identity = ProcessIdentity {
+            pid,
+            start_time: info
+                .pbi_start_tvsec
+                .checked_mul(1_000_000)?
+                .checked_add(info.pbi_start_tvusec)?,
+        };
+        let pointer_size = if info.pbi_flags & PROC_FLAG_LP64 != 0 {
+            8
+        } else {
+            4
+        };
+        Some((identity, pointer_size))
+    }
+
     /// Reads `KERN_PROCARGS2` with one sysctl per process into a reused buffer of
     /// `kern.argmax` bytes, the exec limit: it holds any argument area, and the
     /// kernel rejects larger buffers with EINVAL.
@@ -11271,6 +11312,7 @@ mod darwin_backend {
         }
 
         fn read(&mut self, pid: u32) -> Option<Vec<String>> {
+            let before = argument_layout(pid)?;
             let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, os_pid(pid)?];
             let mut size = self.buffer.len();
             // SAFETY: `buffer` provides `size` writable bytes, and sysctl stores the
@@ -11285,24 +11327,43 @@ mod darwin_backend {
                     0,
                 )
             };
-            if status != 0 {
+            if status != 0 || argument_layout(pid)? != before {
                 return None;
             }
-            parse_procargs2(self.buffer.get(..size)?)
+            parse_procargs2(self.buffer.get(..size)?, before.1)
         }
     }
 
     /// `KERN_PROCARGS2`: native-endian `argc`, the executable path, NUL padding, then
     /// `argc` NUL-terminated arguments followed by the environment.
-    fn parse_procargs2(data: &[u8]) -> Option<Vec<String>> {
+    /// XNU's exec_extract_strings aligns the saved executable path to the
+    /// target's pointer size before argv. sysctl_procargsx strips its 16-byte
+    /// "executable_path=" prefix, which preserves both supported alignments.
+    /// Only those alignment bytes are padding: leading empty arguments must
+    /// count toward argc, or environment strings can be mistaken for argv.
+    fn parse_procargs2(data: &[u8], pointer_size: usize) -> Option<Vec<String>> {
+        if !matches!(pointer_size, 4 | 8) {
+            return None;
+        }
         let argc = usize::try_from(ne_i32(data, 0)?).ok()?;
         if argc == 0 {
             return Some(Vec::new());
         }
         let strings = data.get(4..)?;
         let path_end = strings.iter().position(|byte| *byte == 0)?;
-        let args_start = path_end + strings[path_end..].iter().position(|byte| *byte != 0)?;
-        let args = &strings[args_start..];
+        if path_end == 0 {
+            return None;
+        }
+        let path_size = path_end.checked_add(1)?;
+        let args_start = path_size.checked_next_multiple_of(pointer_size)?;
+        if strings
+            .get(path_size..args_start)?
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        let args = strings.get(args_start..)?;
         let mut end = 0;
         for _ in 0..argc {
             end += args.get(end..)?.iter().position(|byte| *byte == 0)? + 1;
@@ -11851,20 +11912,118 @@ mod darwin_backend {
                 raw.extend_from_slice(strings);
                 raw
             };
-            let full = record(
-                3,
-                b"/usr/bin/claude\0\0\0\0\0claude\0\0--model opus\0HOME=/x\0",
-            );
+            let full = record(3, b"/usr/bin/claude\0claude\0\0--model opus\0HOME=/x\0");
             assert_eq!(
-                parse_procargs2(&full).unwrap(),
+                parse_procargs2(&full, 8).unwrap(),
                 ["claude", "", "--model opus"]
             );
-            assert!(parse_procargs2(&record(0, b"")).unwrap().is_empty());
+            assert!(parse_procargs2(&record(0, b""), 8).unwrap().is_empty());
             assert!(
-                parse_procargs2(&record(3, b"/usr/bin/claude\0\0claude\0\0--model o")).is_none()
+                parse_procargs2(&record(3, b"/usr/bin/claude\0claude\0\0--model o"), 8).is_none()
             );
-            assert!(parse_procargs2(&record(-1, b"/bin/x\0\0x\0")).is_none());
-            assert!(parse_procargs2(b"\x01\0").is_none());
+            assert!(parse_procargs2(&record(-1, b"/bin/x\0\0x\0"), 8).is_none());
+            assert!(parse_procargs2(b"\x01\0", 8).is_none());
+        }
+
+        fn procargs2_fixture(
+            pointer_size: usize,
+            path: &str,
+            argv: &[&str],
+            environment: &[&str],
+        ) -> Vec<u8> {
+            let mut strings = path.as_bytes().to_vec();
+            strings.push(0);
+            // Match XNU's exec_extract_strings: zero-fill only to its target
+            // pointer boundary, then append every argument, including empties.
+            while strings.len() % pointer_size != 0 {
+                strings.push(0);
+            }
+            for value in argv.iter().chain(environment) {
+                strings.extend_from_slice(value.as_bytes());
+                strings.push(0);
+            }
+            let mut record = i32::try_from(argv.len()).unwrap().to_ne_bytes().to_vec();
+            record.extend_from_slice(&strings);
+            record
+        }
+
+        #[test]
+        fn procargs2_keeps_leading_empty_arguments_out_of_the_environment() {
+            for pointer_size in [4, 8] {
+                for path_len in 1..=24 {
+                    let path = "x".repeat(path_len);
+                    for leading_empty in 0..=9 {
+                        let mut expected = vec![""; leading_empty];
+                        expected.extend(["helper", "--password", "FAKE WORDS"]);
+                        let record = procargs2_fixture(
+                            pointer_size,
+                            &path,
+                            &expected,
+                            &["ANTHROPIC_API_KEY=FAKE_ENV_ONLY", "HOME=/claude/unused"],
+                        );
+                        assert_eq!(
+                            parse_procargs2(&record, pointer_size).unwrap(),
+                            expected,
+                            "pointer_size={pointer_size}, path_len={path_len}, leading_empty={leading_empty}"
+                        );
+                    }
+                    for count in 1..=9 {
+                        let expected = vec![""; count];
+                        for environment in [&[][..], &["PROVIDER=claude", "TOKEN=FAKE"][..]] {
+                            let record =
+                                procargs2_fixture(pointer_size, &path, &expected, environment);
+                            assert_eq!(
+                                parse_procargs2(&record, pointer_size).unwrap(),
+                                expected,
+                                "all-empty argv: pointer_size={pointer_size}, path_len={path_len}, count={count}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn procargs2_rejects_malformed_padding_width_and_truncated_arguments() {
+            for pointer_size in [4, 8] {
+                for path_len in 1..=16 {
+                    let path = "x".repeat(path_len);
+                    let mut record =
+                        procargs2_fixture(pointer_size, &path, &["", "helper", "tail"], &[]);
+                    for length in 0..record.len() {
+                        assert!(
+                            parse_procargs2(&record[..length], pointer_size).is_none(),
+                            "accepted truncated record: pointer_size={pointer_size}, path_len={path_len}, length={length}"
+                        );
+                    }
+                    if (path_len + 1) % pointer_size != 0 {
+                        record[4 + path_len + 1] = b'!';
+                        assert!(parse_procargs2(&record, pointer_size).is_none());
+                    }
+                }
+            }
+            let record = procargs2_fixture(8, "helper", &["helper"], &[]);
+            for pointer_size in [0, 1, 2, 3, 16, usize::MAX] {
+                assert!(parse_procargs2(&record, pointer_size).is_none());
+            }
+            assert!(parse_procargs2(&procargs2_fixture(8, "", &["helper"], &[]), 8).is_none());
+        }
+
+        #[test]
+        fn native_procargs2_keeps_an_empty_argv0_and_does_not_read_environment() {
+            use std::os::unix::process::CommandExt;
+
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg0("")
+                .arg("30")
+                .env_clear()
+                .env("RANO_FAKE_ENV", "claude-only-in-environment")
+                .spawn()
+                .unwrap();
+            let arguments = read_argv(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(arguments.unwrap(), ["", "30"]);
         }
     }
 }
