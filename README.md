@@ -384,7 +384,9 @@ in that group to SNI evidence.
 
 Late associations emit `domain_update` records to live output and file logs, linked
 by the observation ID inside decoded `ownership_json`. SQLite corrects that
-original connect row rather than inserting another connection. Exports and reports see the corrected
+original connect row rather than inserting another connection. The correction changes
+its hostname evidence and preserves the socket holders and kernel state sampled at
+opening. Later alert and close rows carry their own sampled ownership. Exports and reports see the corrected
 provenance with unchanged connect/close/provider counts; metadata-write failure is
 reported separately and makes the run unsuccessful.
 

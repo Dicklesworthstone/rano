@@ -2584,7 +2584,7 @@ struct SqliteDomainUpdate {
     observation_id: String,
     domain: Option<String>,
     domain_source: Option<String>,
-    ownership_json: String,
+    domain_evidence_json: String,
     alert_json: Option<String>,
 }
 
@@ -7076,7 +7076,7 @@ fn domain_update_with_alert(
         observation_id: info.observation_id.clone(),
         domain: info.domain.clone(),
         domain_source: info.domain_source.clone(),
-        ownership_json: info.ownership_json.clone(),
+        domain_evidence_json: format_domain_evidence_json(&info.domain_evidence),
         alert_json: None,
     };
     let additional = receipt.and_then(|receipt| {
@@ -8599,17 +8599,22 @@ fn write_domain_transaction(
     let tx = conn.transaction()?;
     {
         let mut statement = tx.prepare_cached(
-            "UPDATE events SET domain=?1,domain_source=?2,ownership_json=?3,
+            "UPDATE events SET domain=?1,domain_source=?2,
+             ownership_json=json_set(COALESCE(ownership_json,'{}'),'$.domain_evidence',json(?3)),
              alert=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE alert END,
              alert_json=COALESCE(alert_json,?4)
-             WHERE run_id=?5 AND observation_id=?6 AND event='connect'",
+             WHERE run_id=?5 AND observation_id=?6 AND event='connect'
+             AND (ownership_json IS NULL OR CASE WHEN json_valid(ownership_json)
+                  THEN json_type(ownership_json)='object' ELSE 0 END)
+             AND (SELECT COUNT(*) FROM events WHERE run_id=?5 AND observation_id=?6
+                  AND event='connect')=1",
         )?;
         for update in updates {
             counters.prepare_write(&tx)?;
             expect_single_row(statement.execute(params![
                 update.domain.as_deref().unwrap_or("unknown"),
                 update.domain_source,
-                update.ownership_json,
+                update.domain_evidence_json,
                 update.alert_json,
                 update.run_id,
                 update.observation_id,
@@ -19075,6 +19080,11 @@ mod tests {
         writer.enqueue(opening.clone());
         stats.sqlite_outcome.observed += 1;
 
+        // After the opening, a worker releases its descriptor and TCP changes
+        // state. Only the hostname evidence is retrospective.
+        info.socket_owners.retain(|owner| owner.pid != 4321);
+        info.socket_state = "08".to_string();
+
         let mut resolver = PtrResolver::with_lookup(|_| Some("late.watched.test".to_string()));
         assert!(resolver.resolve(opening.key.remote_ip).is_none());
         assert!(!reconcile_closed_ptr(
@@ -19177,12 +19187,14 @@ mod tests {
             "the unknown-domain receipt is immutable"
         );
         let corrected: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE domain='late.watched.test' AND domain_source='ptr' AND json_extract(ownership_json,'$.domain_evidence.scope')='reverse-ip' AND json_extract(ownership_json,'$.domain_evidence.capture_kind')='none' AND json_extract(ownership_json,'$.domain_evidence.dns_incomplete')=1 AND json_extract(ownership_json,'$.domain_evidence.sni_ambiguous')=1 AND json_extract(ownership_json,'$.domain_evidence.dns_candidate_count')=2 AND json_extract(ownership_json,'$.owners[1].pid')=4321 AND json_extract(ownership_json,'$.kernel_state')='01'",
+            "SELECT COUNT(*) FROM events WHERE domain='late.watched.test' AND domain_source='ptr' AND json_extract(ownership_json,'$.domain_evidence.scope')='reverse-ip' AND json_extract(ownership_json,'$.domain_evidence.capture_kind')='none' AND json_extract(ownership_json,'$.domain_evidence.dns_incomplete')=1 AND json_extract(ownership_json,'$.domain_evidence.sni_ambiguous')=1 AND json_extract(ownership_json,'$.domain_evidence.dns_candidate_count')=2
+             AND CASE WHEN event='connect' THEN json_extract(ownership_json,'$.owners[1].pid')=4321 AND json_extract(ownership_json,'$.kernel_state')='01'
+                 ELSE json_extract(ownership_json,'$.owners[1].pid') IS NULL AND json_extract(ownership_json,'$.kernel_state')='08' END",
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(
             corrected, 3,
-            "opening, alert and close must share the completed evidence"
+            "each record must retain its sampled owners and state alongside the completed evidence"
         );
         let late_kind: String = conn
             .query_row(
@@ -24158,7 +24170,7 @@ mod tests {
                 observation_id: "socket-old".to_string(),
                 domain: Some("late.test".to_string()),
                 domain_source: Some("sni".to_string()),
-                ownership_json: "{\"proof\":\"late\"}".to_string(),
+                domain_evidence_json: "{\"proof\":\"late\"}".to_string(),
                 alert_json: Some("{\"kind\":\"domain_match\"}".to_string()),
             },
             &counters,
@@ -24207,7 +24219,7 @@ mod tests {
             observation_id: id.to_string(),
             domain: Some(format!("{id}.test")),
             domain_source: Some("dns".to_string()),
-            ownership_json: "{}".to_string(),
+            domain_evidence_json: "{}".to_string(),
             alert_json: None,
         };
         let ids = (0..48)
@@ -24268,7 +24280,7 @@ mod tests {
                     observation_id: observation_id.to_string(),
                     domain: Some("late.test".to_string()),
                     domain_source: Some("sni".to_string()),
-                    ownership_json: "{}".to_string(),
+                    domain_evidence_json: "{}".to_string(),
                     alert_json: None,
                 },
                 &counters,
@@ -25804,7 +25816,7 @@ mod tests {
                 observation_id: "retained".to_string(),
                 domain: Some("late.test".to_string()),
                 domain_source: Some("sni".to_string()),
-                ownership_json: "{}".to_string(),
+                domain_evidence_json: "{}".to_string(),
                 alert_json: None,
             });
         }
@@ -25873,7 +25885,7 @@ mod tests {
             observation_id: "queued-0".to_string(),
             domain: Some("after-lock.test".to_string()),
             domain_source: Some("sni".to_string()),
-            ownership_json: "{}".to_string(),
+            domain_evidence_json: "{}".to_string(),
             alert_json: None,
         });
         let release = std::thread::spawn(move || {
