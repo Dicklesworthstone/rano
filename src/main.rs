@@ -339,6 +339,7 @@ macro_rules! monitor_eprintln {
     };
 }
 
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SQLITE_QUEUE_CAPACITY: usize = 10_000;
 const SQLITE_BATCH_SIZE: usize = 200;
 const SQLITE_FLUSH_INTERVAL_MS: u64 = 1000;
@@ -17090,11 +17091,37 @@ fn build_ips_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String
     (sql, params)
 }
 
+/// A rollback-journal connection can reject a journal-mode lock upgrade immediately,
+/// bypassing SQLite's busy handler to avoid a deadlock with another writer.
+fn enable_sqlite_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::ZERO)?;
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(10);
+    loop {
+        let error = match conn.execute_batch("PRAGMA journal_mode=WAL") {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero()
+            || !matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            )
+        {
+            return Err(error);
+        }
+        std::thread::sleep(pause.min(remaining));
+        pause = (pause * 2).min(Duration::from_millis(100));
+    }
+}
+
 fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
+    // WAL negotiation must happen outside the transaction. Restore the normal
+    // connection busy handler before schema migration or any subsequent write.
+    enable_sqlite_wal(conn, SQLITE_BUSY_TIMEOUT)?;
     configure_query_connection(conn)?;
-    // Journal mode cannot be changed inside the schema transaction. Configure
-    // the busy policy before requesting this database-wide setting.
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    conn.execute_batch("PRAGMA synchronous=NORMAL")?;
 
     // Serialize schema inspection with every schema change. Otherwise two
     // monitors can both discover a missing legacy column and race to add it,
@@ -17272,7 +17299,7 @@ fn open_history(path: &Path) -> Result<Connection, String> {
 /// Allow concurrent readers (report/export/diff/status) to wait briefly instead of
 /// failing with SQLITE_BUSY while the monitor's writer thread holds the database.
 fn configure_query_connection(conn: &Connection) -> rusqlite::Result<()> {
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.create_scalar_function(
         "rano_utc",
         1,
@@ -27087,6 +27114,73 @@ mod tests {
         }
         init_sqlite(&mut conn).expect("retry after fault removal must upgrade the whole schema");
         assert_migrated_database_accepts_session(&mut conn, "after-failed-upgrade");
+    }
+
+    #[test]
+    fn init_sqlite_waits_for_rollback_writer_before_wal_migration() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollback.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        seed_legacy_migration_fixture(&writer);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let starter = std::thread::spawn(move || {
+            let mut conn = Connection::open(path).unwrap();
+            conn.authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Pragma {
+                        pragma_name: "journal_mode",
+                        ..
+                    }
+                ) {
+                    let _ = attempt_tx.send(());
+                }
+                Authorization::Allow
+            }));
+            init_sqlite(&mut conn)
+        });
+        // Hold the reservation through the first refusal. A one-shot startup
+        // disconnects this channel before the second request.
+        attempt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let retry = attempt_rx.recv_timeout(Duration::from_secs(5));
+        writer.execute_batch("COMMIT").unwrap();
+        let initialized = starter.join().unwrap();
+        retry.expect("monitor abandoned the archive after a transient WAL negotiation failure");
+        initialized.unwrap();
+        let mode: String = writer
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert!(column_exists(&writer, "events", "observation_id").unwrap());
+        let retained: i64 = writer
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(retained, 1);
+    }
+
+    #[test]
+    fn wal_negotiation_expires_with_the_lock_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("locked.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE existing(x); BEGIN IMMEDIATE")
+            .unwrap();
+        let contender = Connection::open(path).unwrap();
+        let started = Instant::now();
+        let budget = Duration::from_millis(50);
+        let error = enable_sqlite_wal(&contender, budget).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(started.elapsed() >= budget);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        writer.execute_batch("ROLLBACK").unwrap();
+        enable_sqlite_wal(&contender, budget).unwrap();
     }
 
     #[test]

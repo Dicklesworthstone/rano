@@ -1761,7 +1761,7 @@ rano --pid <pid>
 
 ### "SQLite file is locked"
 
-Read-side commands (`status`, `report`, `export`) use a five-second SQLite busy timeout. The monitor initializes with that timeout, then limits event writes to three attempts with a 250ms busy timeout and 25ms/50ms backoff. Permanent errors are not retried; exhausted transactions count the whole rolled-back batch as write loss, preserve the error, and make the final status nonzero. If another process holds a long write lock, use a separate database file or coordinate access:
+Read-side commands (`status`, `report`, `export`) use a five-second SQLite busy timeout. When a new or older database first enters WAL mode, the monitor retries transient lock conflicts for up to five seconds. It then uses the normal busy timeout for schema migration and limits event writes to three attempts with a 250ms busy timeout and 25ms/50ms backoff. Permanent errors are not retried; exhausted transactions count the whole rolled-back batch as write loss, preserve the error, and make the final status nonzero. If another process holds a long write lock, use a separate database file or coordinate access:
 
 ```bash
 rano --sqlite /tmp/rano-$(date +%s).sqlite
