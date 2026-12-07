@@ -2228,7 +2228,19 @@ impl TcpReassembly {
                 && stream.peer_ack_range.is_some_and(|range| {
                     packet.tcp_flags & 0x10 == 0 || !range.contains(packet.tcp_acknowledgement)
                 }));
-        let accepted = if unverified_ack {
+        // FIN occupies the sequence number immediately after this segment's
+        // payload. Check that boundary before accept() drains queued ranges:
+        // a tail at or beyond FIN cannot complete this direction's frame.
+        let fin_sequence = packet
+            .tcp_sequence
+            .wrapping_add(u32::from(syn))
+            .wrapping_add(packet.payload.len() as u32);
+        let invalid_fin = fin
+            && stream.pending.iter().any(|segment| {
+                let before_fin = fin_sequence.wrapping_sub(segment.sequence);
+                before_fin > i32::MAX as u32 || before_fin < segment.payload.len() as u32
+            });
+        let accepted = if unverified_ack || invalid_fin {
             stream.block();
             false
         } else if captured_at
@@ -2272,10 +2284,6 @@ impl TcpReassembly {
             && server.peer_ack_range.is_some()
         {
             let mut range = stream.ack_range();
-            let fin_sequence = packet
-                .tcp_sequence
-                .wrapping_add(u32::from(syn))
-                .wrapping_add(packet.payload.len() as u32);
             if fin && fin_sequence == stream.next_sequence {
                 range.contiguous = range.contiguous.saturating_add(1);
             }
@@ -8389,6 +8397,266 @@ mod tests {
                 .feed(server, (5001, 2001, 0x18), &dns, captured, now)
                 .is_empty()
         );
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_reassembly_fin_sequence_bounds_queued_tls_and_dns() {
+        let tls = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let dns = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let hello = build_tls_client_hello("fin-boundary.test");
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "fin-boundary.test",
+            1,
+            &[("fin-boundary.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for (flow, payload) in [(tls, &hello), (dns, &response)] {
+            for syn_sequence in [1000u32, u32::MAX - 10] {
+                let first = syn_sequence.wrapping_add(1);
+                for buffered in [0usize, 10] {
+                    for fin_offset in [0usize, 20, 21, payload.len() - 1, payload.len()] {
+                        let mut capture = TcpTestCapture::new();
+                        capture.feed(flow, (syn_sequence, 0, 0x02), &[], captured, now);
+                        capture.feed(flow, (first, 0, 0x18), &payload[..buffered], captured, now);
+                        assert!(
+                            capture
+                                .feed(
+                                    flow,
+                                    (first.wrapping_add(20), 0, 0x18),
+                                    &payload[20..],
+                                    captured,
+                                    now,
+                                )
+                                .is_empty()
+                        );
+                        // The FIN may precede, split or exactly follow the
+                        // queued tail. Only the last case describes one frame
+                        // whose complete byte range belongs to this stream.
+                        let start = buffered.min(fin_offset);
+                        let closing_header = (first.wrapping_add(start as u32), 0, 0x11);
+                        let messages = capture.feed(
+                            flow,
+                            closing_header,
+                            &payload[start..fin_offset],
+                            captured,
+                            now,
+                        );
+                        let complete = fin_offset == payload.len();
+                        assert_eq!(
+                            messages.len(),
+                            usize::from(complete),
+                            "flow={flow:?}, SYN={syn_sequence}, buffered={buffered}, FIN={fin_offset}"
+                        );
+                        assert!(!capture.streams.flows.contains_key(&flow));
+                        assert_eq!(capture.streams.allocated_bytes, 0);
+                        assert_eq!(
+                            capture.counters.snapshot().rejected_frames,
+                            u64::from(!complete)
+                        );
+                        capture.streams.finish(&capture.counters);
+                        assert_eq!(
+                            capture.counters.snapshot().rejected_frames,
+                            u64::from(!complete)
+                        );
+                        // Retransmitted FIN payload cannot resurrect the
+                        // retired stream or the complete-packet fallback.
+                        assert!(
+                            capture
+                                .feed(
+                                    flow,
+                                    closing_header,
+                                    &payload[start..fin_offset],
+                                    captured,
+                                    now,
+                                )
+                                .is_empty()
+                        );
+                        assert!(
+                            capture
+                                .feed(flow, (first, 0, 0x18), payload, captured, now)
+                                .is_empty()
+                        );
+                        // Explicit fresh-epoch evidence still recovers the
+                        // tuple after a contradictory close.
+                        let replacement = syn_sequence.wrapping_add(10_000);
+                        capture.feed(flow, (replacement, 0, 0x02), &[], captured, now);
+                        assert_eq!(
+                            capture
+                                .feed(
+                                    flow,
+                                    (replacement.wrapping_add(1), 0, 0x11),
+                                    payload,
+                                    captured,
+                                    now,
+                                )
+                                .len(),
+                            1
+                        );
+                    }
+                }
+                for closing_start in [payload.len() - 1, payload.len()] {
+                    let mut capture = TcpTestCapture::new();
+                    capture.feed(flow, (syn_sequence, 0, 0x02), &[], captured, now);
+                    capture.feed(
+                        flow,
+                        (first.wrapping_add(20), 0, 0x18),
+                        &payload[20..closing_start],
+                        captured,
+                        now,
+                    );
+                    let mut messages =
+                        capture.feed(flow, (first, 0, 0x18), &payload[..20], captured, now);
+                    // Queued bytes can complete before an empty FIN, or leave
+                    // one final payload byte on the FIN segment itself.
+                    let closing_header = (first.wrapping_add(closing_start as u32), 0, 0x11);
+                    messages.extend(capture.feed(
+                        flow,
+                        closing_header,
+                        &payload[closing_start..],
+                        captured,
+                        now,
+                    ));
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+                    assert!(!capture.streams.flows.contains_key(&flow));
+                    assert_eq!(capture.streams.allocated_bytes, 0);
+                    assert!(
+                        capture
+                            .feed(
+                                flow,
+                                closing_header,
+                                &payload[closing_start..],
+                                captured,
+                                now,
+                            )
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn native_capture_fin_sequence_cannot_publish_post_close_bytes() {
+        use std::io::Write as _;
+
+        let tls = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let dns = reverse_test_flow(flow("203.0.113.53".parse().unwrap(), 53, 53000));
+        let hello = build_tls_client_hello("native-fin.test");
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "native-fin.test",
+            1,
+            &[("native-fin.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let packet =
+            |flow: FlowKey, sequence: u32, acknowledgement: u32, flags: u8, payload: &[u8]| {
+                let mut bytes = build_test_tcp_packet_ipv4();
+                let (IpAddr::V4(src), IpAddr::V4(dst)) = (flow.local_ip, flow.remote_ip) else {
+                    panic!("this fixture uses IPv4")
+                };
+                bytes[26..30].copy_from_slice(&src.octets());
+                bytes[30..34].copy_from_slice(&dst.octets());
+                bytes[34..36].copy_from_slice(&flow.local_port.to_be_bytes());
+                bytes[36..38].copy_from_slice(&flow.remote_port.to_be_bytes());
+                bytes[38..42].copy_from_slice(&sequence.to_be_bytes());
+                bytes[42..46].copy_from_slice(&acknowledgement.to_be_bytes());
+                bytes[47] = flags;
+                bytes.extend_from_slice(payload);
+                let total = u16::try_from(bytes.len() - 14).unwrap();
+                bytes[16..18].copy_from_slice(&total.to_be_bytes());
+                bytes
+            };
+        for (name, flow, payload) in [("tls", tls, &hello), ("dns", dns, &response)] {
+            for syn_sequence in [1000u32, u32::MAX - 10] {
+                for complete in [false, true] {
+                    let first = syn_sequence.wrapping_add(1);
+                    let reverse = reverse_test_flow(flow);
+                    let handshake = if name == "tls" {
+                        [
+                            packet(flow, syn_sequence, 0, 0x02, &[]),
+                            packet(reverse, 5000, first, 0x12, &[]),
+                        ]
+                    } else {
+                        [
+                            packet(reverse, 5000, 0, 0x02, &[]),
+                            packet(flow, syn_sequence, 5001, 0x12, &[]),
+                        ]
+                    };
+                    let fin_offset = if complete { payload.len() } else { 20 };
+                    let frames = [
+                        handshake[0].clone(),
+                        handshake[1].clone(),
+                        packet(flow, first, 5001, 0x18, &payload[..10]),
+                        packet(flow, first.wrapping_add(20), 5001, 0x18, &payload[20..]),
+                        packet(
+                            flow,
+                            first.wrapping_add(10),
+                            5001,
+                            0x11,
+                            &payload[10..fin_offset],
+                        ),
+                    ];
+                    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    let path = std::env::temp_dir().join(format!(
+                        "rano-tcp-fin-{}-{name}-{syn_sequence}-{complete}-{}.pcap",
+                        std::process::id(),
+                        timestamp.as_nanos(),
+                    ));
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .unwrap();
+                    file.write_all(&0xa1b2c3d4u32.to_le_bytes()).unwrap();
+                    file.write_all(&2u16.to_le_bytes()).unwrap();
+                    file.write_all(&4u16.to_le_bytes()).unwrap();
+                    for word in [0u32, 0, 65_535, 1] {
+                        file.write_all(&word.to_le_bytes()).unwrap();
+                    }
+                    for (index, frame) in frames.iter().enumerate() {
+                        for word in [
+                            timestamp.as_secs() as u32,
+                            index as u32,
+                            frame.len() as u32,
+                            frame.len() as u32,
+                        ] {
+                            file.write_all(&word.to_le_bytes()).unwrap();
+                        }
+                        file.write_all(frame).unwrap();
+                    }
+                    drop(file);
+                    let mut capture = pcap::Capture::from_file(&path).unwrap();
+                    let link = validate_datalink(capture.get_datalink()).unwrap();
+                    capture.filter(link.filter(), true).unwrap();
+                    let (sender, receiver) = mpsc::sync_channel(8);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let counters = Arc::new(CaptureCounters {
+                        offline: true,
+                        ..CaptureCounters::default()
+                    });
+                    spawn_capture(capture, link, sender, stop, counters.clone())
+                        .join()
+                        .unwrap();
+                    let messages: Vec<_> = receiver.try_iter().collect();
+                    let health = counters.snapshot();
+                    assert_eq!(
+                        messages.len(),
+                        usize::from(complete),
+                        "{name}, SYN={syn_sequence}, complete={complete}: {health:?}"
+                    );
+                    assert_eq!(health.state, "complete");
+                    assert_eq!(health.packets, frames.len() as u64);
+                    assert_eq!(health.rejected_frames, u64::from(!complete));
+                    assert_eq!(health.mappings, u64::from(complete));
+                    assert_eq!(health.delivered, u64::from(complete));
+                    assert_eq!(health.mapping_lost, 0);
+                    assert!(health.error.is_none());
+                }
+            }
+        }
     }
 
     #[cfg(feature = "pcap")]
