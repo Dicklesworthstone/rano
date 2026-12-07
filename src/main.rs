@@ -24221,7 +24221,7 @@ mod tests {
             }),
             log_writer: None,
         };
-        let observed = UNIX_EPOCH + Duration::from_secs(1);
+        let observed = UNIX_EPOCH + Duration::new(1, 123_456_789);
         writer.publish_poll("test", 2, true, observed, "off");
         writer.publish_poll("test", 3, true, observed, "off");
         let outcome = counters.outcome();
@@ -24238,7 +24238,7 @@ mod tests {
         let message = receiver.try_recv().unwrap();
         assert!(matches!(&message, SqliteMsg::Poll(_)));
         if let SqliteMsg::Poll(poll) = message {
-            assert_eq!(poll.ts, "1970-01-01T00:00:01Z");
+            assert_eq!(poll.ts, "1970-01-01T00:00:01.123456789Z");
             assert_eq!(poll.active, 2);
             assert!(poll.valid);
         }
@@ -24336,23 +24336,32 @@ mod tests {
         openings.extend([
             make_event("ambiguous"),
             make_event("ambiguous"),
+            make_event("invalid"),
             make_event("last"),
         ]);
         write_sqlite_batch(&mut conn, &openings).unwrap();
+        // A malformed ownership record still counts when deciding whether a
+        // correction identifies exactly one opening. Never pick the valid twin.
+        conn.execute_batch(
+            "UPDATE events SET ownership_json='broken' WHERE observation_id='invalid'
+                OR id=(SELECT MIN(id) FROM events WHERE observation_id='ambiguous')",
+        )
+        .unwrap();
 
         let commits = Arc::new(AtomicU64::new(0));
         let recorded = Arc::clone(&commits);
         conn.commit_hook(Some(move || {
             recorded.fetch_add(1, Ordering::Relaxed);
             false
-        }));
+        }))
+        .unwrap();
         let counters = SqliteCounters::default();
         let updates = ids.iter().map(|id| make_update(id)).collect::<Vec<_>>();
         flush_domain_updates(&mut conn, &updates, &counters, None);
         assert_eq!(commits.load(Ordering::Relaxed), 1);
         assert!(!counters.outcome().failed);
 
-        let updates = ["missing", "ambiguous", "last"].map(make_update);
+        let updates = ["missing", "ambiguous", "invalid", "last"].map(make_update);
         flush_domain_updates(&mut conn, &updates, &counters, None);
         let corrected: i64 = conn
             .query_row(
@@ -24367,7 +24376,7 @@ mod tests {
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(ambiguous, 2);
-        assert_eq!(counters.outcome().metadata_lost, 2);
+        assert_eq!(counters.outcome().metadata_lost, 3);
         assert_eq!(counters.outcome().write_lost, 0);
     }
 
@@ -27102,8 +27111,9 @@ mod tests {
         seed_legacy_migration_fixture(&writer);
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let (attempt_tx, attempt_rx) = mpsc::channel();
+        let archive = path.clone();
         let starter = std::thread::spawn(move || {
-            let mut conn = Connection::open(path).unwrap();
+            let mut conn = Connection::open(archive).unwrap();
             conn.authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(
                     context.action,
@@ -27115,7 +27125,8 @@ mod tests {
                     let _ = attempt_tx.send(());
                 }
                 Authorization::Allow
-            }));
+            }))
+            .unwrap();
             init_sqlite(&mut conn)
         });
         // Hold the reservation through the first refusal. A one-shot startup
@@ -27126,12 +27137,14 @@ mod tests {
         let initialized = starter.join().unwrap();
         retry.expect("monitor abandoned the archive after a transient WAL negotiation failure");
         initialized.unwrap();
-        let mode: String = writer
+        drop(writer);
+        let reopened = Connection::open(path).unwrap();
+        let mode: String = reopened
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
-        assert!(column_exists(&writer, "events", "observation_id").unwrap());
-        let retained: i64 = writer
+        assert!(column_exists(&reopened, "events", "observation_id").unwrap());
+        let retained: i64 = reopened
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(retained, 1);
