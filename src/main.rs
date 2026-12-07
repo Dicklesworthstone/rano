@@ -7282,14 +7282,14 @@ fn emit_event(
     };
     let dom = domain.unwrap_or("unknown");
 
-    if json_mode {
-        let line = format_json_event(
+    let render_json = |command: &str| {
+        format_json_event(
             ts,
             run_id,
             event,
             pid,
             comm,
-            cmdline,
+            command,
             provider.label(),
             proto,
             &local,
@@ -7300,67 +7300,43 @@ fn emit_event(
             ancestry,
             duration_ms,
             ownership_json,
-        );
-        monitor_println!("{}", line);
-    }
+        )
+    };
+    let render_pretty = |output_style| {
+        format_pretty_event(
+            ts,
+            event,
+            pid,
+            comm,
+            proto,
+            &local,
+            &remote,
+            dom,
+            provider,
+            ancestry,
+            duration_ms,
+            output_style,
+        )
+    };
 
-    let line_plain = format_pretty_event(
-        ts,
-        event,
-        pid,
-        comm,
-        proto,
-        &local,
-        &remote,
-        dom,
-        provider,
-        ancestry,
-        duration_ms,
-        None,
-    );
-
-    let line_colored = format_pretty_event(
-        ts,
-        event,
-        pid,
-        comm,
-        proto,
-        &local,
-        &remote,
-        dom,
-        provider,
-        ancestry,
-        duration_ms,
-        Some(style),
-    );
-
-    if !json_mode {
-        monitor_println!("{}", line_colored);
-    }
+    let stdout = if json_mode {
+        render_json(cmdline)
+    } else {
+        render_pretty(Some(style))
+    };
+    monitor_println!("{}", stdout);
 
     if let Some(writer) = log_writer {
-        let output = match log_format {
-            LogFormat::Json => format_json_event(
-                ts,
-                run_id,
-                event,
-                pid,
-                comm,
-                cmdline_for_log,
-                provider.label(),
-                proto,
-                &local,
-                &remote,
-                dom,
-                domain_source,
-                domain_mode,
-                ancestry,
-                duration_ms,
-                ownership_json,
-            ),
-            _ => strip_ansi(&line_plain),
-        };
-        writer.write_line(&output);
+        match log_format {
+            LogFormat::Json if json_mode && cmdline_for_log == cmdline => {
+                writer.write_line(&stdout)
+            }
+            LogFormat::Json => writer.write_line(&render_json(cmdline_for_log)),
+            _ if json_mode => writer.write_line(&render_pretty(None)),
+            // Pretty fields are already escaped, so only our own styling can contain ANSI.
+            _ if style.color => writer.write_line(&strip_ansi(&stdout)),
+            _ => writer.write_line(&stdout),
+        }
     }
 }
 fn format_pretty_event(
