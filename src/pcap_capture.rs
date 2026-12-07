@@ -1567,6 +1567,10 @@ struct TcpStream {
     syn_payload_len: u32,
     peer_syn_sequence: Option<u32>,
     peer_ack_range: Option<TcpAckRange>,
+    // Only for a replacement DNS response observed without its client SYN.
+    // Before FIN the full sequence space is available. FIN caps the number
+    // of request data bytes after the SYN/ACK's acknowledged position.
+    request_data_limit: Option<u32>,
     // ACKs attached to retained TLS bytes also need validation if the peer's
     // first SYN/ACK is delivered after those bytes.
     observed_peer_acks: Option<TcpAckRange>,
@@ -1599,6 +1603,7 @@ impl TcpStream {
             syn_payload_len,
             peer_syn_sequence: None,
             peer_ack_range: None,
+            request_data_limit: None,
             observed_peer_acks: None,
             next_sequence: syn_sequence.wrapping_add(1),
             contiguous_bytes: 0,
@@ -1621,6 +1626,37 @@ impl TcpStream {
         TcpAckRange {
             first: self.syn_sequence.wrapping_add(1),
             contiguous: self.contiguous_bytes,
+        }
+    }
+
+    fn observe_unpaired_dns_request(
+        &mut self,
+        packet: TransportPacket<'_>,
+        captured_at: SystemTime,
+    ) {
+        if self.state != TcpStreamState::Reading
+            || packet.tcp_flags & 0x10 == 0
+            || !self.ack_range().contains(packet.tcp_acknowledgement)
+            || !captured_at
+                .duration_since(self.last_captured_at)
+                .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
+        {
+            return;
+        }
+        let (Some(range), Some(limit)) = (&mut self.peer_ack_range, &mut self.request_data_limit)
+        else {
+            return;
+        };
+        let len = packet.payload.len() as u32;
+        if packet.tcp_flags & 0x01 != 0 {
+            let fin = packet.tcp_sequence.wrapping_add(len);
+            *limit = (*limit).min(fin.wrapping_sub(range.first));
+        }
+        range.observe_contiguous(packet.tcp_sequence, len);
+        // FIN itself consumes one sequence number, but cannot fill a gap.
+        // Once the gap is filled, later data cannot move the bound past FIN.
+        if range.contiguous >= *limit {
+            range.contiguous = limit.saturating_add(1);
         }
     }
 
@@ -2182,9 +2218,29 @@ impl TcpReassembly {
             // replacement epoch. This includes nonconsecutive ISN reuse and
             // streams whose old payload state was evicted, expired or retired.
             replacement.reorder_allowed = allow_reordering;
+            // A replacement DNS SYN/ACK anchors the client's sequence even
+            // when its SYN was missed. Only contiguous observed request bytes
+            // can justify a response ACK beyond that point.
+            if !allow_reordering
+                && packet.src_port == DNS_PORT
+                && handshake_request_range.is_none()
+                && let Some(first) = syn_acknowledgement
+            {
+                replacement.peer_ack_range = Some(TcpAckRange {
+                    first,
+                    contiguous: 0,
+                });
+                replacement.request_data_limit = Some(u32::MAX);
+            }
             stream = Some(replacement);
         }
         let Some(mut stream) = stream else {
+            if !syn
+                && packet.dst_port == DNS_PORT
+                && let Some(server) = self.flows.get_mut(&reverse)
+            {
+                server.observe_unpaired_dns_request(packet, captured_at);
+            }
             // Complete-packet fallback is only for genuinely unseen tuples.
             // Missing payload state may instead mean a known stream was closed,
             // rejected, completed, expired, evicted or invalidated by its peer.
@@ -2203,10 +2259,9 @@ impl TcpReassembly {
             stream.peer_ack_range = handshake_request_range;
         }
         // On a replacement DNS connection, a contiguous server sequence
-        // alone can belong to more than one generation. When we observed
-        // both sides of this handshake, ACKs in a response must be supported
-        // by the client SYN and observed contiguous request bytes. A missing
-        // request can therefore leave the response unresolved.
+        // alone can belong to more than one generation. Require response ACKs
+        // to agree with the handshake and observed contiguous request bytes,
+        // including when only the server's SYN/ACK was captured.
         let tls_payload = matches!(stream.kind, TcpStreamKind::Tls)
             && stream.state == TcpStreamState::Reading
             && !syn
@@ -7450,6 +7505,126 @@ mod tests {
         assert!(peer.accept(2, &[3, 4], captured, 32, |_, _| {}));
         assert_eq!(peer.contiguous_bytes, u32::MAX);
         assert!(peer.ack_range().contains(syn));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn replacement_dns_without_client_syn_bounds_response_acks() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "response.test",
+            1,
+            &[("response.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for first in [501u32, u32::MAX - 2] {
+            for (request_offset, request_ack, request_flags, acknowledged, valid) in [
+                (0, 5001, 0x18, 0, true),
+                (0, 5001, 0x18, 4, true),
+                (0, 5001, 0x18, 5, false),
+                (0, 5001, 0x18, 1001u32.wrapping_sub(first), false),
+                (0, 5001, 0x18, u32::MAX, false),
+                (1, 5001, 0x18, 4, false),
+                (0, 5002, 0x18, 4, false),
+                (0, 5001, 0x08, 4, false),
+                (0, 5001, 0x08, 0, true),
+                (0, 5001, 0x19, 5, true),
+                (0, 5001, 0x19, 6, false),
+            ] {
+                let mut capture = TcpTestCapture::new();
+                // The older response used the same server sequence space.
+                capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+                capture.feed(server, (5000, first, 0x12), &[], captured, now);
+                capture.feed(
+                    client,
+                    (
+                        first.wrapping_add(request_offset),
+                        request_ack,
+                        request_flags,
+                    ),
+                    &[0, 2, 1, 2],
+                    captured,
+                    now,
+                );
+                if request_flags & 1 != 0 {
+                    // Bytes following a peer FIN cannot enlarge its ACK range.
+                    capture.feed(
+                        client,
+                        (first.wrapping_add(5), 5001, 0x18),
+                        &[1],
+                        captured,
+                        now,
+                    );
+                }
+                // A SYN/ACK retransmission must preserve observed request progress.
+                capture.feed(server, (5000, first, 0x12), &[], captured, now);
+                capture.feed(server, (5001, first, 0x18), &response[..9], captured, now);
+                let prior_rejections = capture.counters.snapshot().rejected_frames;
+                let messages = capture.feed(
+                    server,
+                    (5010, first.wrapping_add(acknowledged), 0x18),
+                    &response[9..],
+                    captured,
+                    now,
+                );
+                assert_eq!(messages.len(), usize::from(valid));
+                if valid {
+                    assert!(
+                        matches!(&messages[0], PcapMsg::DnsMapping { hostname, .. } if hostname == "response.test")
+                    );
+                }
+                assert_eq!(
+                    capture.counters.snapshot().rejected_frames - prior_rejections,
+                    u64::from(!valid)
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_fin_ahead_of_request_preserves_the_preceding_bytes() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "fin.test",
+            1,
+            &[("fin.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let first = u32::MAX - 2;
+        for (request_len, offset, valid) in
+            [(0, 5, false), (4, 4, true), (4, 5, true), (8, 6, false)]
+        {
+            let mut capture = TcpTestCapture::new();
+            capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+            capture.feed(server, (5000, first, 0x12), &[], captured, now);
+            capture.feed(
+                client,
+                (first.wrapping_add(4), 5001, 0x11),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed(
+                client,
+                (first, 5001, 0x18),
+                &[0; 8][..request_len],
+                captured,
+                now,
+            );
+            let messages = capture.feed(
+                server,
+                (5001, first.wrapping_add(offset), 0x18),
+                &response,
+                captured,
+                now,
+            );
+            assert_eq!(messages.len(), usize::from(valid));
+        }
     }
 
     #[cfg(feature = "pcap")]

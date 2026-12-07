@@ -73,10 +73,12 @@ possible candidates incomplete through its TTL.
 > rejected streams add no finalization rejection. This counter records discarded
 > protocol evidence; it does not establish network packet-loss counts.
 
-While both directions of a reused DNS-over-TCP connection retain a matching
-handshake, response payload must acknowledge a position observed on the client side.
-This includes SYN payload and requests spanning the TCP sequence-number wrap.
-A capture missing those request bytes can leave the response unresolved.
+On a reused DNS-over-TCP connection, response payload must acknowledge an
+observed client sequence position. A matching handshake accounts for SYN
+payload. If only the server's SYN/ACK was captured, its ACK establishes the
+initial client position. Contiguous request bytes acknowledging observed
+server data can extend that range, including across sequence-number wrap.
+Missing request bytes can leave the response unresolved.
 Connections whose earlier and current sequence and acknowledgement ranges
 overlap can still be ambiguous.
 

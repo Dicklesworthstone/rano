@@ -258,6 +258,26 @@ try:
     recovered = capture('dns-paired-fresh-handshake', missing_query + paired_exchange(12000, 16000))
     observe('dns-paired-fresh-handshake', recovered, name, 'dns', 1, rejected=1,
             first_byte_frame=len(missing_query) + 3)
+    # Omit the next client SYN. The resolver reuses its sequence space, but
+    # the new SYN/ACK and contiguous request still bound its response ACKs.
+    old_name = 'retire.fixture.test'
+    old_response = dns_reply(old_name, ready['remote'][0])
+    old_query = query.replace(dns_question(name), dns_question(old_name))
+    assert old_query != query and len(old_query) == len(query) and len(old_response) == len(response)
+    old_ack = 2001 + len(old_query)
+    retired = [*closed[:2], tcp_frame(client, 2001, old_query, ack=4001),
+               tcp_frame(dns_flow, 4001, old_response[:9], ack=old_ack),
+               tcp_frame(client, old_ack, flags=0x14, ack=4010)]
+    unpaired = retired + paired_exchange(500, 4000)[1:]
+    observe('dns-unpaired-syn', capture('dns-unpaired-syn', unpaired), name, 'dns', 1,
+            rejected=2, first_byte_frame=7)  # retired prefix and unanchored request
+    stale_tail = tcp_frame(dns_flow, 4010, old_response[9:], ack=old_ack)
+    stale_fixture = capture('dns-unpaired-stale-tail', unpaired[:-1] + [stale_tail])
+    observe('dns-unpaired-stale-tail', stale_fixture, 'unknown', None, 0, rejected=3)
+    unpaired_baseline = os.environ.get('RANO_PCAP_UNPAIRED_ACK_BASELINE')
+    if unpaired_baseline:
+        observe('baseline-dns-unpaired-stale-tail', stale_fixture, old_name, 'dns', 1,
+                str(Path(unpaired_baseline).resolve()), rejected=2, first_byte_frame=7)
     paired_baseline = os.environ.get('RANO_PCAP_PAIRED_ACK_BASELINE')
     if paired_baseline:
         observe('baseline-dns-paired-request-gap', missing_fixture, name, 'dns', 1,
