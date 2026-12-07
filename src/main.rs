@@ -10318,17 +10318,18 @@ fn reconcile_partial_udp_peers(
     partial: &HashSet<u32>,
     observed: impl Fn(&ConnKey) -> bool,
 ) {
+    // A co-owner observes the same kernel socket. Its new peer also
+    // supersedes a peer retained for a primary with inaccessible descriptors.
     let refreshed: HashSet<_> = retained
         .iter()
-        .filter(|key| {
-            key.proto == Proto::Udp && partial.contains(&key.process.pid) && observed(key)
-        })
-        .map(|key| (key.process, key.inode))
+        .filter(|key| key.proto == Proto::Udp && observed(key))
+        .map(|key| key.inode)
         .collect();
     if !refreshed.is_empty() {
         retained.retain(|key| {
             key.proto != Proto::Udp
-                || !refreshed.contains(&(key.process, key.inode))
+                || !partial.contains(&key.process.pid)
+                || !refreshed.contains(&key.inode)
                 || observed(key)
         });
     }
@@ -30197,7 +30198,12 @@ mod tests {
         binding.remote_port = 0;
         binding.remote_ip = "0.0.0.0".parse().unwrap();
 
-        for current in [replacement, binding] {
+        let mut shared_replacement = replacement.clone();
+        shared_replacement.process = unrelated.process;
+        let mut shared_binding = binding.clone();
+        shared_binding.process = unrelated.process;
+
+        for current in [replacement, binding, shared_replacement, shared_binding] {
             let expected = HashSet::from([current.clone(), hidden.clone(), unrelated.clone()]);
             let mut retained = expected.clone();
             retained.insert(old.clone());
