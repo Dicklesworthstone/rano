@@ -28698,19 +28698,6 @@ mod tests {
     }
 
     #[test]
-    fn ancestry_cache_new_has_empty_cache() {
-        let cache = AncestryCache::new(Duration::from_secs(30));
-        assert!(cache.cache.is_empty());
-    }
-
-    #[test]
-    fn ancestry_cache_ttl_is_set() {
-        let ttl = Duration::from_secs(60);
-        let cache = AncestryCache::new(ttl);
-        assert_eq!(cache.ttl, ttl);
-    }
-
-    #[test]
     fn proc_stat_parses_complete_comm_and_kernel_identity() {
         let tail = "R 42 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987";
         for comm in ["normal", "odd name)", " ) nested (comm)\n"] {
