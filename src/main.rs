@@ -16090,8 +16090,8 @@ fn query_session_quality(
     let has_sessions = table_exists(conn, "sessions")?;
     let has_start = has_sessions && column_exists(conn, "sessions", "start_ts")?;
     let has_end = has_sessions && column_exists(conn, "sessions", "end_ts")?;
-    let has_sqlite = table_exists(conn, "session_sqlite_outcomes")?;
-    let has_observation = table_exists(conn, "session_observation_outcomes")?;
+    let has_sqlite = has_end && table_exists(conn, "session_sqlite_outcomes")?;
+    let has_observation = has_end && table_exists(conn, "session_observation_outcomes")?;
     let mut selected = String::from("SELECT run_id FROM events WHERE 1=1");
     let mut params = Vec::new();
     append_report_filter(&mut selected, &mut params, filter);
@@ -16173,10 +16173,14 @@ fn query_session_quality(
         sql.push_str(" LEFT JOIN sessions s ON s.run_id=chosen.run_id");
     }
     if has_sqlite {
-        sql.push_str(" LEFT JOIN session_sqlite_outcomes p ON p.run_id=chosen.run_id");
+        sql.push_str(
+            " LEFT JOIN session_sqlite_outcomes p ON p.run_id=chosen.run_id AND s.end_ts IS NOT NULL",
+        );
     }
     if has_observation {
-        sql.push_str(" LEFT JOIN session_observation_outcomes o ON o.run_id=chosen.run_id");
+        sql.push_str(
+            " LEFT JOIN session_observation_outcomes o ON o.run_id=chosen.run_id AND s.end_ts IS NOT NULL",
+        );
     }
     sql.push_str(" ORDER BY chosen.run_id");
     let mut statement = conn
@@ -16185,6 +16189,7 @@ fn query_session_quality(
     let mut rows = statement
         .query(rusqlite::params_from_iter(&params))
         .map_err(|error| format!("Failed to query report quality: {error}"))?;
+    let mut previous_run = None;
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("Failed to read report quality: {error}"))?
@@ -16192,6 +16197,14 @@ fn query_session_quality(
         let run_id: String = row
             .get(0)
             .map_err(|error| format!("Failed to read report quality run identity: {error}"))?;
+        // Native catalogs enforce one row per run in each joined table.
+        // Imported catalogs may lack those constraints. Never sum a receipt twice.
+        if previous_run.as_deref() == Some(run_id.as_str()) {
+            return Err(format!(
+                "Ambiguous quality accounting for session '{run_id}': duplicate session metadata or receipts"
+            ));
+        }
+        previous_run = Some(run_id.clone());
         let row_error =
             |error| format!("Invalid quality accounting for session '{run_id}': {error}");
         let metadata: Option<String> = row.get(1).map_err(row_error)?;
@@ -23912,6 +23925,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(counts, (0, 1, 1, 2, 1, 2));
+    }
+
+    #[test]
+    fn quality_rejects_duplicate_metadata_or_receipts_in_imported_catalogs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(run_id TEXT,event TEXT);
+             CREATE TABLE sessions(run_id TEXT,end_ts TEXT);
+             CREATE TABLE session_sqlite_outcomes(run_id TEXT,observed INTEGER,persisted INTEGER,queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+             CREATE TABLE session_observation_outcomes(run_id TEXT,polls INTEGER,incomplete_polls INTEGER,observation_errors INTEGER,failed INTEGER,pcap_json TEXT,ptr_json TEXT);
+             INSERT INTO events VALUES ('imported','connect');
+             INSERT INTO sessions VALUES ('imported','2026-01-02');
+             INSERT INTO session_sqlite_outcomes VALUES ('imported',1,1,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES ('imported',3,0,0,0,NULL,NULL);",
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        for table in [
+            "sessions",
+            "session_sqlite_outcomes",
+            "session_observation_outcomes",
+        ] {
+            conn.execute_batch("SAVEPOINT duplicate").unwrap();
+            conn.execute(&format!("INSERT INTO {table} SELECT * FROM {table}"), [])
+                .unwrap();
+            for strict in [false, true] {
+                let error = query_session_quality(&conn, &filter, strict).unwrap_err();
+                assert!(
+                    error.contains("Ambiguous quality accounting for session 'imported'"),
+                    "{table}: {error}"
+                );
+            }
+            conn.execute_batch("ROLLBACK TO duplicate; RELEASE duplicate")
+                .unwrap();
+        }
+        let quality = query_session_quality(&conn, &filter, true).unwrap();
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.sqlite.persisted,
+                quality.observation.polls
+            ),
+            (1, 1, 3)
+        );
+        conn.execute_batch(
+            "UPDATE sessions SET end_ts=NULL;
+             INSERT INTO session_sqlite_outcomes SELECT * FROM session_sqlite_outcomes;
+             INSERT INTO session_observation_outcomes SELECT * FROM session_observation_outcomes;",
+        )
+        .unwrap();
+        let quality = query_session_quality(&conn, &filter, true).unwrap();
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.unfinished_sessions,
+                quality.sqlite_accounted,
+                quality.observation_accounted
+            ),
+            (1, 1, 0, 0)
+        );
     }
 
     #[test]
