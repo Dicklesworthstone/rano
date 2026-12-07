@@ -43,7 +43,9 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'quiet cedar', 'small maple', 'gentle-birch', 'plain willow',
         'light oak', 'mellow pine', 'soft elm',
         'quiet-azalea', 'mild-wisteria', 'soft-linden', 'pale-juniper', 'calm-cypress',
-        'muted-holly', 'quiet-aspen', 'plain-sage', 'mild-thyme', 'calm-mint']
+        'muted-holly', 'quiet-aspen', 'plain-sage', 'mild-thyme', 'calm-mint',
+        'faint-acacia', 'hushed-myrtle', 'still-spruce', 'quiet-sequoia', 'soft-cedar']
+benign_json = json.dumps({'model': 'demo', 'max_tokens': 100, 'messages': [{'content': 'ordinary input'}]})
 holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
                '-H', f'Authorization: Bearer {fake[5]}', '--header', f'Cookie: sid={fake[6]}',
@@ -64,6 +66,12 @@ holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[
                '--data-raw', f'grant_type=authorization_code&code={fake[27]}',
                f'-dpage=one&%63ode={fake[28]}',
                f"curl --data 'comment=two words&code={fake[29]}'",
+               '--json', json.dumps({'client_secret': fake[30]}),
+               '--data-raw', json.dumps({'items': [{'password': fake[31]}]}),
+               '--json=' + r'{"\u0061pi_key":"' + fake[32] + '"}',
+               r'curl --json "{\"client_secret\":\"' + fake[33] + r'\"}"',
+               "printf '%s' '\"'; curl --json '" + json.dumps({'password': fake[34]}) + "'",
+               '--json', benign_json,
                '--data-raw=page=one&view=full',
                '--url=https://example.test/path@version',
                '--url=https://example.test/?page=one&view=full#chapter',
@@ -152,6 +160,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert all('--model two words' in value for value in durable), 'benign argument changed'
             assert all('--header=Accept: text/plain' in value for value in durable), 'benign header changed'
             assert all('--data-raw=page=one&view=full' in value for value in durable), 'benign form changed'
+            assert all(benign_json in value for value in durable), 'benign JSON body changed'
             assert all('--url=https://example.test/path@version' in value for value in durable), 'benign URL changed'
             assert all('--url=https://example.test/?page=one&view=full#chapter' in value for value in durable), 'benign query changed'
             assert all('--url=https://example.test/?q=why?code=example' in value for value in durable), 'query value treated as a new field'
@@ -164,6 +173,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert any(fake[0] in row.get('cmdline', '') for row in live), 'live display policy changed'
             assert any(fake[20] in row.get('cmdline', '') for row in live), 'live URL display policy changed'
             assert any(fake[27] in row.get('cmdline', '') for row in live), 'live form display policy changed'
+            assert any(fake[30] in row.get('cmdline', '') for row in live), 'live JSON display policy changed'
         else:
             assert not any(row.get('event') for row in live), 'audit summary-only policy changed'
         print(f'  PASS {mode}: connects/closes, attribution, SQLite, file, CSV, JSONL, session metadata')

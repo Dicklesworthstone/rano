@@ -952,7 +952,7 @@ Masking preserves `/proc` argument boundaries, including empty arguments and val
 | Mode | Behavior |
 |------|----------|
 | `off` *(default)* | Store cmdlines verbatim |
-| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, named credential flags, HTTP authentication options and headers, URLs containing userinfo or named credential parameters, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
+| `secrets` | Mask `KEY=value` assignments whose key mentions key/token/secret/password/credential, named credential flags, HTTP authentication options and headers, URLs and JSON bodies containing named credentials, known token prefixes (`sk-`, `ghp_`, `xox`, `AKIA`), JWT-shaped blobs, and high-entropy arguments |
 | `all` | Replace the whole cmdline with `<redacted:N args>` |
 
 For HTTP headers, `secrets` recognizes `Authorization`, `Proxy-Authorization`,
@@ -994,6 +994,17 @@ For example, `--data-raw 'grant_type=authorization_code&code=…'` is stored as
 `--data-raw <redacted>`. URL and form field names include OAuth `code_verifier`,
 `device_code`, `assertion` and `client_assertion`. With `--data-urlencode name=value`,
 curl encodes one field, so masking checks that field's name.
+
+Literal JSON arguments, including request bodies passed with `--json` or
+`--data-raw`, are masked in full when an object contains a recognized credential
+field such as `client_secret`, `api_key`, `password`, `token` or `Authorization`.
+Nested objects and arrays are scanned, and JSON escapes in field names are
+decoded. A quoted example inside a string value does not become a field name.
+Literal shell operands with single or double quoting are decoded without
+executing the command or expanding variables. Numeric token settings such as
+`max_tokens` do not identify credential fields.
+The same detection protects session metadata and configuration inspection;
+other arguments continue through the ordinary redaction heuristics.
 
 ```bash
 # Audit preset enables this by default; equivalently:

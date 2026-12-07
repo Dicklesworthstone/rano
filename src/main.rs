@@ -2082,6 +2082,128 @@ fn has_credential_parameter(parameters: &str) -> bool {
     })
 }
 
+/// Decode only JSON field names. A credential field masks its whole argv
+/// element, so values never need decoding or a second structured copy.
+fn decode_json_field_name(raw: &str) -> Option<String> {
+    fn unicode_escape(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+        (0..4).try_fold(0, |value, _| {
+            Some((value << 4) | chars.next()?.to_digit(16)?)
+        })
+    }
+    let mut name = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(character) = chars.next() {
+        let decoded = if character == '\\' {
+            match chars.next()? {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => '\u{0008}',
+                'f' => '\u{000c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    let first = unicode_escape(&mut chars)?;
+                    let codepoint = if (0xd800..=0xdbff).contains(&first) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let second = unicode_escape(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&second) {
+                            return None;
+                        }
+                        0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                    } else {
+                        first
+                    };
+                    char::from_u32(codepoint)?
+                }
+                _ => return None,
+            }
+        } else {
+            if character < '\u{0020}' {
+                return None;
+            }
+            character
+        };
+        name.push(decoded);
+    }
+    Some(name)
+}
+
+fn is_credential_json_field(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    // JSON API bodies commonly contain max_tokens, token_count and token_type.
+    // A singular token suffix or credential/key field identifies the value;
+    // those ordinary numeric and descriptive token fields do not.
+    lower.ends_with("token")
+        || lower.ends_with("apikey")
+        || lower.ends_with("privatekey")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("credential")
+        || lower.split(['_', '-', '.']).any(|part| part == "key")
+        || matches!(
+            lower.as_str(),
+            "auth"
+                | "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "code_verifier"
+                | "device_code"
+                | "client_assertion"
+                | "assertion"
+                | "signature"
+                | "sig"
+        )
+}
+
+/// Scan complete quoted strings before recognizing object property names.
+/// Quoted examples inside values are not credentials. Nested objects, attached
+/// options and JSON embedded in shell-command arguments use the same scan.
+/// Once a credential key is recognized, even a malformed value stays private.
+fn contains_credential_json(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'{') {
+        return false;
+    }
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'"' {
+            cursor += 1;
+            continue;
+        }
+        cursor += 1;
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b'"' {
+            if bytes[cursor] == b'\\' {
+                cursor += 1;
+            }
+            cursor += 1;
+        }
+        let Some(raw) = text.get(start..cursor) else {
+            return false;
+        };
+        if cursor == bytes.len() {
+            return false;
+        }
+        cursor += 1;
+        if !text[cursor..].trim_start().starts_with(':') {
+            continue;
+        }
+        let Some(name) = decode_json_field_name(raw) else {
+            continue;
+        };
+        if is_credential_json_field(&name) {
+            return true;
+        }
+    }
+    false
+}
+
 fn curl_data_option(word: &str) -> Option<(&str, &str)> {
     if let Some(body) = word.strip_prefix("-d") {
         return Some(("-d", body));
@@ -2089,12 +2211,15 @@ fn curl_data_option(word: &str) -> Option<(&str, &str)> {
     let option = word.split_once('=').map_or(word, |(name, _)| name);
     matches!(
         option,
-        "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--data-urlencode"
+        "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--data-urlencode" | "--json"
     )
     .then(|| word.split_at(option.len() + usize::from(option.len() < word.len())))
 }
 
 fn sensitive_form_value(prefix: &str, value: &str) -> bool {
+    if contains_credential_json(value) {
+        return true;
+    }
     if prefix.trim_end_matches('=') == "--data-urlencode" {
         // curl encodes a single field value here, including literal ampersands.
         return value
@@ -2104,8 +2229,49 @@ fn sensitive_form_value(prefix: &str, value: &str) -> bool {
     has_credential_parameter(value)
 }
 
+/// Remove quoting from one literal shell operand without evaluating variables,
+/// substitutions or commands. Within double quotes the shell only consumes
+/// backslashes before $, backtick, double quote, backslash or a newline; JSON
+/// escapes such as \u0061 must survive for field-name decoding.
+fn literal_shell_operand(operand: &str, mut quote: Option<char>) -> String {
+    let mut value = String::new();
+    let mut chars = operand.chars().peekable();
+    while let Some(character) = chars.next() {
+        if quote == Some('\'') {
+            if character == '\'' {
+                quote = None;
+            } else {
+                value.push(character);
+            }
+        } else if character == '\\' {
+            match chars.peek().copied() {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some(next) if quote.is_none() || matches!(next, '$' | '\x60' | '"' | '\\') => {
+                    value.push(chars.next().expect("peeked character exists"));
+                }
+                _ => value.push(character),
+            }
+        } else if quote == Some('"') {
+            if character == '"' {
+                quote = None;
+            } else {
+                value.push(character);
+            }
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if character.is_whitespace() || matches!(character, ';' | '&' | '|' | '<' | '>') {
+            break;
+        } else {
+            value.push(character);
+        }
+    }
+    value
+}
+
 /// Free-text shell arguments and config values can include the whole invocation.
-/// Examine the operand after a data option, keeping quoted spaces in the body.
+/// Decode each data operand independently of unrelated quotes earlier in it.
 fn contains_credential_form(text: &str) -> bool {
     for (start, _) in text.match_indices('-') {
         let before = text[..start].trim_end_matches(['\'', '"']);
@@ -2113,20 +2279,37 @@ fn contains_credential_form(text: &str) -> bool {
             continue;
         }
         let rest = &text[start..];
-        let word = rest.split_whitespace().next().unwrap_or_default();
+        let word = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['\'', '"']);
         let Some((prefix, attached)) = curl_data_option(word) else {
             continue;
         };
-        let operand = if attached.is_empty() && !prefix.ends_with('=') {
-            rest[prefix.len()..].trim_start()
+        let separate = attached.is_empty() && !prefix.ends_with('=');
+        let operand = if separate {
+            rest[prefix.len()..]
+                .trim_start_matches(['\'', '"'])
+                .trim_start()
         } else {
             &rest[prefix.len()..]
         };
-        let value = match operand.chars().next() {
+        // Keep the conservative form scan for free text and argv fragments:
+        // an unquoted ampersand may be part of an actual form body. Decoding
+        // shell literals supplements this rule instead of weakening it.
+        let raw_value = match operand.chars().next() {
             Some(quote @ ('\'' | '"')) => operand[1..].split(quote).next(),
             _ => operand.split(char::is_whitespace).next(),
         };
-        if value.is_some_and(|value| sensitive_form_value(prefix, value)) {
+        if raw_value.is_some_and(|value| sensitive_form_value(prefix, value)) {
+            return true;
+        }
+        let quote = (!separate && before.len() < start)
+            .then(|| text[..start].chars().next_back())
+            .flatten();
+        let value = literal_shell_operand(operand, quote);
+        if sensitive_form_value(prefix, &value) {
             return true;
         }
     }
@@ -2185,6 +2368,7 @@ fn contains_credential_marker(value: &str) -> bool {
         .zip(value.split_whitespace().skip(1))
         .any(|(option, value)| matches!(option, "-u" | "-U") && value.contains(':'));
     basic_auth_pair
+        || contains_credential_json(value)
         || contains_credential_form(value)
         || value.split_whitespace().any(|word| {
             let (name, is_assignment) = word
@@ -2207,6 +2391,9 @@ fn mask_token(token: &str) -> String {
         && sensitive_form_value(prefix, value)
     {
         return format!("{prefix}{REDACTED_PLACEHOLDER}");
+    }
+    if contains_credential_json(token) {
+        return REDACTED_PLACEHOLDER.to_string();
     }
     if let Some(prefix) = credential_url_prefix(token) {
         return format!("{prefix}{REDACTED_PLACEHOLDER}");
@@ -32259,6 +32446,111 @@ mod tests {
     }
 
     #[test]
+    fn json_credentials_are_masked_without_flattening_values_or_arguments() {
+        for payload in [
+            r#"{"client_secret":"json-private-value"}"#,
+            r#"{"items":[{"password":"json-private-value"}]}"#,
+            r#"{"\u0061pi\u005fkey":"json-private-value"}"#,
+            r#"{"API_KEY_\ud83d\udd11":"json-private-value"}"#,
+            r#"{"Authorization":"json-private-value"}"#,
+            r#"{"cookie":"json-private-value"}"#,
+            r#"{"privateKey":"json-private-value"}"#,
+            r#"{"code_verifier":"json-private-value"}"#,
+            r#"{"password":"json-private-value"#,
+        ] {
+            for option in ["--json", "--data", "--data-raw", "--data-binary", "-d"] {
+                let argv = ["curl", option, payload, "--model", "demo"];
+                let masked = redact_argv(&argv, RedactMode::Secrets);
+                assert!(!masked.contains("json-private-value"));
+                assert!(masked.ends_with("--model demo"));
+                assert!(masked.contains(REDACTED_PLACEHOLDER));
+                assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+                assert_eq!(redact_argv(&argv, RedactMode::All), "<redacted:5 args>");
+                let attached = format!("{option}={payload}");
+                assert!(!mask_token(&attached).contains("json-private-value"));
+            }
+            assert_eq!(redact_config_text(payload), REDACTED_PLACEHOLDER);
+            let command = format!("curl --json '{payload}'");
+            assert_eq!(mask_token(&command), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_config_text(&command), REDACTED_PLACEHOLDER);
+        }
+        for benign in [
+            r#"{"model":"demo","messages":[{"content":"ordinary input"}]}"#,
+            r#"{"max_tokens":100,"token_count":25,"token_type":"word","model":"demo"}"#,
+            r#"{"message":"example \"password\": \"sample\", with {braces}"}"#,
+            r#"{"code":"print(\"hello\")","description":"use a token"}"#,
+            r#"{"path":"C:\\projects\\demo","unicode":"雪"}"#,
+            r#"{"unfinished":"text with an escaped quote \" and a final slash \"#,
+        ] {
+            assert_eq!(mask_token(benign), benign);
+            assert_eq!(redact_config_text(benign), benign);
+            assert_eq!(
+                redact_argv(&["curl", "--json", benign], RedactMode::Secrets),
+                format!("curl --json {benign}")
+            );
+        }
+    }
+
+    #[test]
+    fn shell_quoted_json_credentials_are_decoded_without_evaluating_the_command() {
+        for command in [
+            r#"curl --json "{\"client_secret\":\"quiet cedar\"}""#,
+            r#"curl --data "{\"password\":\"quiet cedar\"}""#,
+            r#"curl --json="{\"password\":\"quiet cedar\"}""#,
+            r#"curl "--json={\"password\":\"quiet cedar\"}""#,
+            r#"curl '--json' "{\"password\":\"quiet cedar\"}""#,
+            r#"curl --data "{\"api\u005fkey\":\"quiet cedar\"}""#,
+            r#"printf '%s' '"'; curl --json '{"password":"quiet cedar"}'"#,
+            r#"printf '%s' '"'; curl --json='{"password":"quiet cedar"}'"#,
+            r#"curl --json '{"pass'"word"'":"quiet cedar"}'"#,
+        ] {
+            assert_eq!(mask_token(command), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_config_text(command), REDACTED_PLACEHOLDER);
+            assert_eq!(
+                redact_argv(&["sh", "-c", command], RedactMode::Secrets),
+                "sh -c <redacted>"
+            );
+            assert_eq!(redact_argv(&[command], RedactMode::Off), command);
+        }
+        for command in [
+            r#"curl --json "{\"max_tokens\":100,\"model\":\"demo\"}""#,
+            r#"curl --json '{"message":"example \"password\": \"sample\""}'"#,
+            r#"curl --json "{\"message\":\"example \\\"password\\\": \\\"sample\\\"\"}""#,
+        ] {
+            assert_eq!(mask_token(command), command);
+            assert_eq!(redact_config_text(command), command);
+        }
+        assert_eq!(
+            literal_shell_operand(r#""{\"password\":\"$VALUE \u0061\"}" --verbose"#, None),
+            r#"{"password":"$VALUE \u0061"}"#
+        );
+    }
+
+    #[test]
+    fn json_credential_field_names_decode_escapes_and_surrogate_pairs() {
+        assert_eq!(
+            decode_json_field_name(r#"api\u005fkey_\ud83d\udd11"#).as_deref(),
+            Some("api_key_🔑")
+        );
+        assert_eq!(
+            decode_json_field_name(r#"a\"b\\c\/d\b\f\n\r\t"#).as_deref(),
+            Some("a\"b\\c/d\u{0008}\u{000c}\n\r\t")
+        );
+        for malformed in [
+            r#"password\"#,
+            r#"password\x"#,
+            r#"password\u12"#,
+            r#"password\uoops"#,
+            r#"password\ud800"#,
+            r#"password\ud800\u0000"#,
+            r#"password\udc00"#,
+            "password\n",
+        ] {
+            assert!(decode_json_field_name(malformed).is_none());
+        }
+    }
+
+    #[test]
     fn oauth_credentials_are_masked_with_separate_and_attached_option_values() {
         for flag in [
             "--client-secret",
@@ -32495,8 +32787,11 @@ mod tests {
             "curl --data 'note=two words&code=quiet-acorn'",
             "curl --data-raw='page=two words&code=quiet-acorn'",
             "curl '-dpage=one&code=quiet-acorn'",
+            "curl '--data=page=one&code=quiet-acorn'",
+            "curl --data page=one&code=quiet-acorn",
         ] {
             assert_eq!(mask_token(command), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_config_text(command), REDACTED_PLACEHOLDER);
         }
         for argv in [
             ["curl", "--data-raw", "q=code=example&page=one"],
