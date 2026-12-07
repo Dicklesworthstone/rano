@@ -3559,6 +3559,7 @@ fn main() {
         seen_keys.extend(preserve_incomplete_table_keys(
             active.keys(),
             &incomplete_tables,
+            &inode_owners,
             &snapshot,
             &monitored_roots,
             &pid_meta,
@@ -9037,13 +9038,14 @@ fn attribution_is_current(
 }
 
 /// Retain unavailable-table episodes only under the same positively observed
-/// process and selected attribution. Confirmed exits, exclusions, root changes
-/// and provider changes retire the old episode even without an endpoint table.
-/// Uncertain process metadata has its own preservation path; it must not turn a
-/// known replacement into the prior process or create a new socket observation.
+/// owner and selected attribution. A complete descriptor scan can establish
+/// that the process relinquished an inode without knowing its endpoint state.
+/// Incomplete descriptor or process metadata already preserves uncertain keys
+/// through preserve_unobservable_keys.
 fn preserve_incomplete_table_keys<'a>(
     keys: impl Iterator<Item = &'a ConnKey>,
     incomplete_tables: &HashSet<(Proto, bool)>,
+    owners: &HashMap<u64, Vec<ProcessIdentity>>,
     snapshot: &ProcessSnapshot,
     monitored: &HashMap<u32, ProcessIdentity>,
     metadata: &HashMap<u32, PidMeta>,
@@ -9053,6 +9055,9 @@ fn preserve_incomplete_table_keys<'a>(
     }
     keys.filter(|key| {
         incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
+            && owners
+                .get(&key.inode)
+                .is_some_and(|holders| holders.binary_search(&key.process).is_ok())
             && attribution_is_current(key, snapshot, monitored, metadata)
     })
     .cloned()
@@ -20115,6 +20120,7 @@ mod tests {
         base.process = snapshot.stat[&30].identity;
         base.root = snapshot.stat[&20].identity;
         base.provider_origin = Some(snapshot.stat[&10].identity);
+        let owners = HashMap::from([(base.inode, vec![base.process])]);
         let tables = [
             (Proto::Tcp, false),
             (Proto::Tcp, true),
@@ -20138,6 +20144,7 @@ mod tests {
                 preserve_incomplete_table_keys(
                     keys.iter(),
                     &HashSet::from([*table]),
+                    &owners,
                     &snapshot,
                     &selected,
                     &metadata,
@@ -20149,18 +20156,39 @@ mod tests {
             preserve_incomplete_table_keys(
                 keys.iter(),
                 &HashSet::from(tables),
+                &owners,
                 &snapshot,
                 &selected,
                 &metadata,
             ),
             keys.iter().cloned().collect(),
         );
+        // The process can close or pass its last fd while the endpoint table
+        // remains unreadable. Neither a missing inode nor its presence in a
+        // different process establishes continued ownership by this one.
+        for changed in [
+            HashMap::new(),
+            HashMap::from([(base.inode, vec![snapshot.stat[&20].identity])]),
+        ] {
+            assert!(
+                preserve_incomplete_table_keys(
+                    keys.iter(),
+                    &HashSet::from(tables),
+                    &changed,
+                    &snapshot,
+                    &selected,
+                    &metadata,
+                )
+                .is_empty()
+            );
+        }
         // Recovery removes the preservation constraint so descriptor/table
         // evidence can finally establish the actual closures.
         assert!(
             preserve_incomplete_table_keys(
                 keys.iter(),
                 &HashSet::new(),
+                &owners,
                 &snapshot,
                 &selected,
                 &metadata,
@@ -20185,6 +20213,7 @@ mod tests {
             start_time: 100,
         });
         let failed = HashSet::from([(Proto::Tcp, false)]);
+        let owners = HashMap::from([(key.inode, vec![key.process])]);
         for change in [
             "none",
             "exit",
@@ -20245,6 +20274,7 @@ mod tests {
                 preserve_incomplete_table_keys(
                     [key.clone()].iter(),
                     &failed,
+                    &owners,
                     &snapshot,
                     &selected,
                     &metadata,
@@ -20294,6 +20324,7 @@ mod tests {
         preserved.extend(preserve_incomplete_table_keys(
             keys.iter(),
             &HashSet::from([(Proto::Tcp, false)]),
+            &HashMap::new(),
             &snapshot,
             &selected,
             &metadata,

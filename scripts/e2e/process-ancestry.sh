@@ -541,10 +541,12 @@ if 'shared-stat' in sys.argv[-3]:
         os.close(writer);os.read(reader,1);client.close();peer.close();os._exit(0)
     os.close(reader)
 print(json.dumps({'pid':os.getpid()}),flush=True)
-sys.stdin.readline();client.close();peer.close()
+sys.stdin.readline()
 if sys.argv[-3]=='tcp-table':
     udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);udp.connect(('127.0.0.1',9))
     print('udp ready',flush=True);sys.stdin.readline();udp.close()
+    print('udp closed',flush=True);sys.stdin.readline()
+client.close();peer.close()
 if child is not None:os.write(writer,b'x');os.close(writer);os.waitpid(child,0)
 print('closed',flush=True);sys.stdin.readline()
 '''
@@ -631,7 +633,7 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             return events()
         if kind=='tcp-table':
             wait_until(lambda: poll()[1:]==(2,0),'failed TCP table was reported healthy')
-            holder.stdin.write('replace with udp\n');holder.stdin.flush()
+            holder.stdin.write('open udp\n');holder.stdin.flush()
             assert select.select([holder.stdout],[],[],10)[0] and holder.stdout.readline().strip()=='udp ready'
             def protocol_events():
                 with sqlite3.connect(database,timeout=1) as connection:
@@ -643,6 +645,9 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             holder.stdin.write('close udp\n');holder.stdin.flush()
             wait_until(lambda: protocol_events()==tcp+udp and poll()[1:]==(2,0),
                        'observer missed a UDP close or manufactured TCP closures')
+            holder.stdin.write('close tcp\n');holder.stdin.flush()
+            wait_until(lambda: protocol_events()==tcp+udp+[('close','tcp')]*2 and poll()[1:]==(0,0),
+                       'complete descriptor scan failed to retire released TCP endpoints during table failure')
             active.rename(case/'fault-disabled')
             wait_until(lambda: protocol_events()==tcp+udp+[('close','tcp')]*2 and poll()[1:]==(0,1),
                        'recovery did not reconcile the earlier TCP socket episodes')
@@ -658,7 +663,7 @@ def exercise(executable,kind,validate=True,warning_baseline=False):
             assert closes[1:]==[('tcp',None,None)]*2, closes
             assert [row['proto'] for row in objects if row.get('type')=='retry_warning']==['udp'], objects
             assert any('cannot observe /proc/net/tcp:' in line for line in (case/'stderr').read_text().splitlines())
-            print('  PASS TCP table recovery: independent UDP open/close, deferred TCP closes, validated peak, durable loss receipt',flush=True)
+            print('  PASS TCP table recovery: held TCP continuity, independent UDP, released fd retirement, validated peak and durable loss receipt',flush=True)
             return
         if kind=='enumeration':
             wait_until(lambda: monitor.poll() is not None,'global process enumeration failure silently continued')
@@ -886,10 +891,11 @@ scope_baseline=os.environ.get('RANO_TABLE_SCOPE_BASELINE')
 for kind in ('exit','excluded'):
     if scope_baseline:table_scope_case(scope_baseline,kind,repaired=False)
     table_scope_case(binary,kind)
+exercise(binary,'tcp-table')
 if os.environ.get('RANO_TABLE_SCOPE_ONLY')=='1':raise SystemExit(0)
 
 
-for kind in ('stat','cmdline','enumeration','shared-stat','tcp-table'):exercise(binary,kind)
+for kind in ('stat','cmdline','enumeration','shared-stat'):exercise(binary,kind)
 baseline=os.environ.get('RANO_SNAPSHOT_BASELINE')
 if baseline:
     rows=exercise(str(pathlib.Path(baseline).resolve()),'stat',False)
