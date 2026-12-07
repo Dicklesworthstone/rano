@@ -343,7 +343,6 @@ const SQLITE_QUEUE_CAPACITY: usize = 10_000;
 const SQLITE_BATCH_SIZE: usize = 200;
 const SQLITE_FLUSH_INTERVAL_MS: u64 = 1000;
 const SQLITE_DROP_WARN_INTERVAL_SECS: u64 = 10;
-const ANCESTRY_CACHE_TTL_SECS: u64 = 30;
 const PTR_CACHE_MAX: usize = 1024;
 const PTR_QUEUE_CAPACITY: usize = 64;
 const PTR_WORKERS: usize = 2;
@@ -1440,8 +1439,8 @@ struct ConnInfo {
     provider: Provider,
     domain: Option<String>,
     domain_source: Option<String>,
-    ancestry: Option<Vec<String>>,
-    ancestry_path: Option<String>,
+    ancestry: Option<Arc<[String]>>,
+    ancestry_path: Option<Arc<str>>,
     opened_at: SystemTime,
     opened_monotonic: Instant,
     last_seen: SystemTime,
@@ -2557,7 +2556,7 @@ struct SqliteEvent {
     provider: Provider,
     domain: Option<String>,
     domain_source: Option<String>,
-    ancestry_path: Option<String>,
+    ancestry_path: Option<Arc<str>>,
     duration_ms: Option<u64>,
     alert: bool,
     alert_json: Option<String>,
@@ -3219,61 +3218,37 @@ impl ProcessSnapshot {
     }
 }
 
-struct AncestryEntry {
-    chain: Vec<(u32, String)>,
-    identities: Vec<ProcessIdentity>,
-    stored_at: Instant,
+struct RenderedAncestry {
+    labels: Arc<[String]>,
+    path: Arc<str>,
 }
 
-struct AncestryCache {
-    cache: HashMap<u32, AncestryEntry>,
-    ttl: Duration,
+/// All reads use this poll's immutable topology. A process with multiple
+/// sockets shares both renderings, including with SQLite rows still in flight.
+struct PollAncestry<'a> {
+    snapshot: &'a ProcessSnapshot,
+    rendered: HashMap<u32, RenderedAncestry>,
 }
 
-impl AncestryCache {
-    fn new(ttl: Duration) -> Self {
+impl<'a> PollAncestry<'a> {
+    fn new(snapshot: &'a ProcessSnapshot) -> Self {
         Self {
-            cache: HashMap::new(),
-            ttl,
+            snapshot,
+            rendered: HashMap::new(),
         }
     }
 
-    fn get_or_compute(&mut self, pid: u32, snapshot: &ProcessSnapshot) -> Vec<(u32, String)> {
-        let now = Instant::now();
-        let identities = ancestry_identities(pid, snapshot);
-        let chain: Vec<_> = identities
-            .iter()
-            .filter_map(|id| {
-                snapshot
-                    .stat
-                    .get(&id.pid)
-                    .map(|stat| (id.pid, stat.comm.clone()))
-            })
-            .collect();
-        if let Some(entry) = self.cache.get(&pid) {
-            let expired = now.duration_since(entry.stored_at) >= self.ttl;
-            if !expired && entry.identities == identities && entry.chain == chain {
-                return entry.chain.clone();
+    fn get(&mut self, pid: u32) -> &RenderedAncestry {
+        self.rendered.entry(pid).or_insert_with(|| {
+            let chain: Vec<_> = ancestry_identities(pid, self.snapshot)
+                .into_iter()
+                .map(|id| (id.pid, self.snapshot.stat[&id.pid].comm.clone()))
+                .collect();
+            RenderedAncestry {
+                labels: format_ancestry_list(&chain).into(),
+                path: ancestry_chain_to_path(&chain).into(),
             }
-        }
-        self.cache.insert(
-            pid,
-            AncestryEntry {
-                chain: chain.clone(),
-                identities,
-                stored_at: now,
-            },
-        );
-        chain
-    }
-
-    fn retain_live(&mut self, snapshot: &ProcessSnapshot) {
-        let now = Instant::now();
-        self.cache.retain(|pid, entry| {
-            now.duration_since(entry.stored_at) < self.ttl
-                && snapshot.stat.get(pid).map(|stat| stat.identity)
-                    == entry.identities.last().copied()
-        });
+        })
     }
 }
 
@@ -3613,7 +3588,6 @@ fn main() {
                 .unwrap_or(pcap_capture::DEFAULT_CACHE_MAX_ENTRIES),
         )
     });
-    let mut ancestry_cache = AncestryCache::new(Duration::from_secs(ANCESTRY_CACHE_TTL_SECS));
 
     let mut active: HashMap<ConnKey, ConnInfo> = HashMap::new();
     let mut command_lines = CommandLinePool::default();
@@ -3759,7 +3733,7 @@ fn main() {
         let capture_floor = previous_poll_started;
         previous_poll_started = poll_started;
         let snapshot = collect_process_snapshot_for_scope(&provider_matcher, &args);
-        ancestry_cache.retain_live(&snapshot);
+        let mut ancestry_cache = PollAncestry::new(&snapshot);
         let excluded = excluded_processes(&args.exclude_patterns, &snapshot);
         let roots = find_root_pids(&args.patterns, &excluded, &args.pids, &snapshot);
         let monitored_roots = monitored_roots(&roots, args.no_descendants, &snapshot, &excluded);
@@ -3984,6 +3958,9 @@ fn main() {
             // An exec can retain the socket, PID, start time and provider. Use
             // the argv from this verified sample for later events in the episode.
             let cmdline = command_lines.observed(identity, meta, args.redact_cmdline);
+            let ancestry = args.show_ancestry.then(|| ancestry_cache.get(pid));
+            let ancestry_path = ancestry.map(|rendered| Arc::clone(&rendered.path));
+            let ancestry = ancestry.map(|rendered| Arc::clone(&rendered.labels));
 
             if !active.contains_key(&key) {
                 let observation_id = format!(
@@ -3991,16 +3968,6 @@ fn main() {
                     run_ctx.run_id,
                     stats.connects + stats.listens + stats.binds
                 );
-                let (ancestry, ancestry_path) = if args.show_ancestry {
-                    let chain = ancestry_cache.get_or_compute(pid, &snapshot);
-                    (
-                        Some(format_ancestry_list(&chain)),
-                        Some(ancestry_chain_to_path(&chain)),
-                    )
-                } else {
-                    (None, None)
-                };
-
                 let ownership_json = format_socket_ownership_json(
                     entry.inode,
                     identity,
@@ -4141,11 +4108,8 @@ fn main() {
                 info.socket_state.clone_from(&entry.state);
                 let association_changed =
                     apply_domain_evidence(&key, info, domain_evidence, &mut stats);
-                if args.show_ancestry {
-                    let chain = ancestry_cache.get_or_compute(pid, &snapshot);
-                    info.ancestry = Some(format_ancestry_list(&chain));
-                    info.ancestry_path = Some(ancestry_chain_to_path(&chain));
-                }
+                info.ancestry = ancestry;
+                info.ancestry_path = ancestry_path;
                 if association_changed {
                     publish_domain_correction(
                         &args,
@@ -24103,7 +24067,7 @@ mod tests {
             provider,
             domain: Some("test.example.com".to_string()),
             domain_source: None,
-            ancestry_path: Some("init:1,testproc:1234".to_string()),
+            ancestry_path: Some("init:1,testproc:1234".into()),
             duration_ms: if event == "close" { Some(1000) } else { None },
             alert: false,
             alert_json: None,
@@ -27062,7 +27026,7 @@ mod tests {
         );
         flagged.alert_json = Some(receipt.clone());
         flagged.retry_count = Some(3);
-        flagged.ancestry_path = Some("init:1,claude:42".to_string());
+        flagged.ancestry_path = Some("init:1,claude:42".into());
 
         let mut plain = create_test_event("2026-01-20T12:00:01Z", "connect", Provider::Google);
         plain.ancestry_path = None; // --show-ancestry disabled => NULL, not ''
@@ -29000,33 +28964,31 @@ mod tests {
     }
 
     #[test]
-    fn ancestry_cache_invalidates_identical_comm_pid_reuse_and_reparenting() {
+    fn ancestry_renderings_are_shared_per_owner_and_ancestors_refresh_next_poll() {
         let original = topology_fixture(&[
             (1, 0, 1, "init"),
             (2, 1, 2, "old-parent"),
             (3, 2, 3, "same-name"),
         ]);
-        let mut cache = AncestryCache::new(Duration::from_secs(30));
-        assert_eq!(
-            cache.get_or_compute(3, &original),
-            [
-                (1, "init".to_string()),
-                (2, "old-parent".to_string()),
-                (3, "same-name".to_string())
-            ]
-        );
-        let reused = topology_fixture(&[
-            (1, 0, 1, "init"),
-            (4, 1, 4, "new-parent"),
-            (3, 4, 30, "same-name"),
-        ]);
-        let chain = cache.get_or_compute(3, &reused);
-        assert_eq!(chain[1], (4, "new-parent".to_string()));
-        assert_eq!(cache.cache[&3].identities.last().unwrap().start_time, 30);
-        let reparented = topology_fixture(&[(1, 0, 1, "init"), (3, 1, 30, "same-name")]);
-        assert_eq!(cache.get_or_compute(3, &reparented).len(), 2);
-        cache.retain_live(&ProcessSnapshot::default());
-        assert!(cache.cache.is_empty());
+        let mut poll = PollAncestry::new(&original);
+        let first = poll.get(3);
+        assert_eq!(&*first.labels, ["init(1)", "old-parent(2)", "same-name(3)"]);
+        let labels = Arc::clone(&first.labels);
+        let queued_path = Arc::clone(&first.path);
+        for _ in 0..4096 {
+            let socket = poll.get(3);
+            assert!(Arc::ptr_eq(&labels, &socket.labels));
+            assert!(Arc::ptr_eq(&queued_path, &socket.path));
+        }
+        assert_eq!(poll.rendered.len(), 1);
+        let adopted = topology_fixture(&[(1, 0, 1, "init"), (3, 1, 3, "same-name")]);
+        let mut poll = PollAncestry::new(&adopted);
+        assert_eq!(&*poll.get(3).path, "init:1,same-name:3");
+        let reused = topology_fixture(&[(1, 0, 1, "init"), (3, 1, 30, "new:name")]);
+        let mut poll = PollAncestry::new(&reused);
+        assert_eq!(&*poll.get(3).path, "init:1,new%3aname:3");
+        // Historical rows retain the observations that were current when enqueued.
+        assert_eq!(&*queued_path, "init:1,old-parent:2,same-name:3");
     }
 
     #[test]
@@ -29129,7 +29091,7 @@ mod tests {
         assert_eq!(path, "root%252c%2cpart%3arole%0a雪:1,child:2");
         let mut conn = setup_test_db();
         let mut event = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
-        event.ancestry_path = Some(path);
+        event.ancestry_path = Some(path.into());
         write_sqlite_batch(&mut conn, &[event]).unwrap();
         let roots = query_ancestry_roots(
             &conn,

@@ -1212,7 +1212,7 @@ rano export --format jsonl | jq 'select((.ancestry_path // "") | contains("tmux"
 
 ### Performance
 
-Each poll uses a process snapshot with kernel start times. Ancestry is cached for at most 30 seconds and reused only while every process identity and comm in the chain is unchanged; PID reuse and reparenting invalidate it. Ancestry capture is active when `--show-ancestry` is passed; without it the stored `ancestry_path` is null. Display truncates chains deeper than five levels to `... → grandparent → leaf`, while JSON and SQLite retain the full chain. Reserved path characters (`%`, comma, colon and line breaks) in comm names use percent escapes so process names remain unambiguous.
+Each poll uses a process snapshot with kernel start times. Sockets owned by the same process share that poll’s ancestry. The next poll resolves ancestry from a new snapshot, so PID reuse, reparenting and renamed ancestors are reflected in subsequent observations. Ancestry capture is active when `--show-ancestry` is passed; without it the stored `ancestry_path` is null. Display truncates chains deeper than five levels to `... → grandparent → leaf`, while JSON and SQLite retain the full chain. Reserved path characters (`%`, comma, colon and line breaks) in comm names use percent escapes so process names remain unambiguous.
 
 Linux parent links must also respect process birth order: a visible parent that
 started after its child is an inconsistent snapshot, often caused by PID reuse.

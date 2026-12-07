@@ -113,6 +113,8 @@ IP/PID/domain statistics remain proportional to distinct observed values.
 Eviction or expiry of resolver scratch state does not erase a PTR hostname
 already observed on the same held socket while a refresh remains unresolved.
 
+With `--show-ancestry`, the observer walks and formats each observed owner’s chain once per poll. Its active sockets share the rendered chain and path, and queued SQLite events share the path from the poll that produced them. This bounds repeated ancestry storage for sockets of the same process while preserving earlier paths for queued rows and temporarily unobservable owners.
+
 Live top-N views and pretty summaries retain at most N ranking candidates while
 scanning those exact lifetime counts. Rankings use descending counts and ascending
 display labels for ties. The selection takes O(D log N) comparisons for D distinct
