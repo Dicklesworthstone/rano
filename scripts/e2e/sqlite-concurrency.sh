@@ -261,5 +261,72 @@ if baseline:run_case(baseline,'baseline',False)
 run_case(candidate,'candidate',True)
 PY
 
+e2e_section "Final receipts survive a transient shutdown lock"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "Finalization retry regression failed"
+import json,pathlib,signal,sqlite3,subprocess,sys,tempfile,time
+binary=sys.argv[1]
+root=pathlib.Path(tempfile.mkdtemp(prefix='finalization-retry-',dir=sys.argv[2]))
+database=root/'events.sqlite'
+stdout=(root/'stdout.jsonl').open('w')
+stderr=(root/'stderr.log').open('w')
+monitor=None
+blocker=None
+try:
+    monitor=subprocess.Popen([binary,'--no-config','--pattern','__rano_absent_finalization_target__',
+        '--domain-mode','ptr','--no-dns','--interval-ms','60000','--stats-interval-ms','0',
+        '--summary-only','--json','--sqlite',str(database)],stdout=stdout,stderr=stderr)
+    deadline=time.monotonic()+10
+    while True:
+        assert monitor.poll() is None,'monitor exited before the ready poll'
+        try:
+            with sqlite3.connect(database,timeout=.05) as conn:
+                ready=conn.execute('SELECT run_id FROM sessions WHERE last_poll_ts IS NOT NULL').fetchall()
+            if ready:
+                assert len(ready)==1
+                break
+        except sqlite3.OperationalError:
+            pass
+        assert time.monotonic()<deadline,'initial poll was not published'
+        time.sleep(.01)
+    blocker=sqlite3.connect(database,timeout=1)
+    blocker.execute('BEGIN IMMEDIATE')
+    monitor.send_signal(signal.SIGTERM)
+    # Polling sleeps observe shutdown within 50ms. Hold the lock past the
+    # first 250ms finalization attempt, then release it during the retry.
+    try:
+        monitor.wait(timeout=.4)
+        abandoned=True
+    except subprocess.TimeoutExpired:
+        abandoned=False
+    blocker.rollback()
+    blocker.close()
+    blocker=None
+    status=monitor.wait(timeout=3)
+    stdout.flush()
+    assert not abandoned,'writer abandoned the final receipts after one busy timeout'
+    assert status==0,(root/'stderr.log').read_text()
+    report=subprocess.run([binary,'report','--sqlite',str(database),'--latest','--strict','--json'],
+        text=True,capture_output=True,timeout=5)
+    (root/'report.json').write_text(report.stdout)
+    (root/'report.stderr').write_text(report.stderr)
+    assert report.returncode==0,report.stderr
+    result=json.loads(report.stdout)
+    assert result['session']['end_ts']
+    assert result['session']['sqlite']['persisted']==result['summary']['total_events']==0
+    assert result['quality']['state']=='no_recorded_failures'
+    assert result['quality']['observation']['accounted_sessions']==1
+    print('PASS finalization retries, atomic receipts, finalized empty session, strict report',flush=True)
+finally:
+    if blocker is not None:
+        blocker.rollback()
+        blocker.close()
+    if monitor is not None and monitor.poll() is None:
+        monitor.send_signal(signal.SIGTERM)
+        try:monitor.wait(timeout=5)
+        except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=2)
+    stdout.close()
+    stderr.close()
+PY
+
 e2e_section "Summary"
 e2e_info "All SQLite concurrency tests passed"

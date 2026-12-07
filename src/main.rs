@@ -8309,30 +8309,64 @@ fn sqlite_writer_loop(
     flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
 
     if let Some((run_id, connects, closes, observation)) = shutdown {
-        // Even after the retry budget expires, attempt finalization without
-        // another busy wait. A released lock can still permit an honest end
-        // marker; an unavailable sink remains an explicit terminal failure.
-        if let Some(remaining) = counters.shutdown_remaining() {
-            if let Err(err) = conn.busy_timeout(remaining.min(Duration::from_millis(250))) {
-                counters.failure(
-                    format!("sqlite finalization retry policy failed: {}", err),
-                    log_writer.as_ref(),
-                );
-            }
-        }
-        if let Err(err) = finalize_session(
+        if let Err(err) = finalize_session_with_retry(
             &mut conn,
             &run_id,
             connects,
             closes,
-            &counters.outcome(),
             &observation,
+            &counters,
         ) {
             counters.failure(
                 format!("sqlite finalize failed: {}", err),
                 log_writer.as_ref(),
             );
         }
+    }
+}
+
+fn finalize_session_with_retry(
+    conn: &mut Connection,
+    run_id: &str,
+    connects: u64,
+    closes: u64,
+    observation: &ObservationOutcome,
+    counters: &SqliteCounters,
+) -> rusqlite::Result<()> {
+    let mut attempt = 0;
+    loop {
+        // All attempts share the original shutdown deadline. Even after that
+        // budget expires, one nonblocking transaction can retain the receipts
+        // if earlier contention has cleared while the backlog was draining.
+        let remaining = counters
+            .shutdown_remaining()
+            .unwrap_or(Duration::from_millis(250));
+        conn.busy_timeout(remaining.min(Duration::from_millis(250)))?;
+        let error = match finalize_session(
+            conn,
+            run_id,
+            connects,
+            closes,
+            &counters.outcome(),
+            observation,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let retryable = matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        );
+        if !retryable
+            || attempt == 2
+            || counters
+                .shutdown_remaining()
+                .is_some_and(|time| time.is_zero())
+        {
+            return Err(error);
+        }
+        attempt += 1;
+        counters.retry_pause(Duration::from_millis(25 * attempt));
     }
 }
 
@@ -24743,6 +24777,129 @@ mod tests {
         flush_sqlite_batch(&mut conn, &batch, &recovered, None);
         assert_eq!(recovered.outcome().persisted, 1);
         assert!(!recovered.outcome().failed);
+    }
+
+    #[test]
+    fn sqlite_shutdown_retries_finalization_after_an_ordinary_writer_lock() {
+        let (_file, path) = NamedTempFile::new().unwrap().keep().unwrap();
+        let args = MonitorArgs {
+            sqlite_path: path.to_string_lossy().into_owned(),
+            db_batch_size: 1,
+            ..MonitorArgs::default()
+        };
+        let ctx = RunContext::new(&args, "off", None);
+        let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+        let mut event = create_test_event(&ctx.start_ts, "connect", Provider::Anthropic);
+        event.run_id = ctx.run_id.clone();
+        writer.enqueue(event);
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while writer.counters.persisted.load(Ordering::Relaxed) != 1 {
+            assert!(Instant::now() < ready_deadline, "opening did not persist");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let run_id = ctx.run_id.clone();
+        let finalize = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let outcome = writer.shutdown(
+                run_id,
+                1,
+                0,
+                ObservationOutcome {
+                    polls: 1,
+                    ..ObservationOutcome::default()
+                },
+            );
+            finished_tx.send(outcome).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The first busy timeout is 250ms. A single-attempt finalizer exits
+        // here and permanently leaves a fully persisted session unfinished.
+        let early = finished_rx.recv_timeout(Duration::from_millis(350)).ok();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        let abandoned = early.is_some();
+        let outcome =
+            early.unwrap_or_else(|| finished_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        finalize.join().unwrap();
+        assert!(!abandoned, "finalization abandoned a transient writer lock");
+        assert!(!outcome.failed, "{outcome:?}");
+        assert_eq!(
+            (outcome.observed, outcome.persisted, outcome.write_lost),
+            (1, 1, 0)
+        );
+        let history = open_history(&path).unwrap();
+        let session = query_session(&history, &ctx.run_id).unwrap().unwrap();
+        assert!(session.end_ts.is_some());
+        assert!(session.sqlite.is_some() && session.observation.is_some());
+        let filter = ReportFilter {
+            run_id: Some(ctx.run_id),
+            since: None,
+            until: None,
+        };
+        query_session_quality(&history, &filter, true)
+            .unwrap()
+            .require_clean("report")
+            .unwrap();
+    }
+
+    #[test]
+    fn sqlite_finalization_stops_on_permanent_errors_and_allows_a_nonblocking_last_attempt() {
+        let mut conn = setup_test_db();
+        let ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let calls = attempts.clone();
+        conn.create_scalar_function(
+            "finalization_attempt",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(1)
+            },
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_finalization BEFORE UPDATE ON sessions BEGIN
+             SELECT finalization_attempt(); SELECT RAISE(ABORT,'permanent finalization failure'); END;",
+        )
+        .unwrap();
+        let counters = SqliteCounters::default();
+        counters.begin_shutdown(Duration::from_secs(5));
+        let error = finalize_session_with_retry(
+            &mut conn,
+            &ctx.run_id,
+            0,
+            0,
+            &ObservationOutcome::default(),
+            &counters,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("permanent finalization failure"));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert!(session.end_ts.is_none());
+        assert!(session.sqlite.is_none() && session.observation.is_none());
+
+        conn.execute_batch("DROP TRIGGER abort_finalization")
+            .unwrap();
+        let expired = SqliteCounters::default();
+        expired.begin_shutdown(Duration::ZERO);
+        finalize_session_with_retry(
+            &mut conn,
+            &ctx.run_id,
+            0,
+            0,
+            &ObservationOutcome::default(),
+            &expired,
+        )
+        .unwrap();
+        let session = query_session(&conn, &ctx.run_id).unwrap().unwrap();
+        assert!(session.end_ts.is_some());
+        assert!(session.sqlite.is_some() && session.observation.is_some());
     }
 
     #[test]
