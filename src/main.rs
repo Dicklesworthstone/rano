@@ -15138,12 +15138,20 @@ fn query_observed_peak(
         params.push(run_id.clone());
     }
     // Include earlier observations to establish the window's opening ledger.
+    // Discard future rows before sorting, retaining unorderable rows so the
+    // report can still mark their chronology unavailable.
+    if let Some(until) = until {
+        sql.push_str(" AND (rano_report_utc(ts) IS NULL OR rano_report_utc(ts)<?)");
+        params.push(until);
+    }
     let sequence = if column_exists(conn, "events", "id")? {
         "id"
     } else {
         "rowid"
     };
-    sql.push_str(&format!(" ORDER BY rano_report_utc(ts) ASC,{sequence} ASC"));
+    sql.push_str(&format!(
+        " ORDER BY run_id COLLATE BINARY,rano_report_utc(ts) ASC,{sequence} ASC"
+    ));
     let refs: Vec<&dyn rusqlite::ToSql> = params
         .iter()
         .map(|value| value as &dyn rusqlite::ToSql)
@@ -15161,7 +15169,8 @@ fn query_observed_peak(
     let mut rows = statement
         .query(refs.as_slice())
         .map_err(|error| format!("Failed to query observed peak: {error}"))?;
-    let mut balances: HashMap<String, i64> = HashMap::new();
+    let mut previous_run = None;
+    let mut balance = 0_i64;
     let mut peak: Option<i64> = None;
     while let Some(row) = rows
         .next()
@@ -15173,9 +15182,6 @@ fn query_observed_peak(
         else {
             return Ok((None, Some("invalid_event_timestamps")));
         };
-        if until.as_ref().is_some_and(|until| ts >= *until) {
-            break;
-        }
         let Some(run) = row
             .get::<_, Option<String>>(1)
             .map_err(|error| format!("Failed to read peak run: {error}"))?
@@ -15185,19 +15191,27 @@ fn query_observed_peak(
         if run.is_empty() {
             return Ok((None, Some("run_identity_unavailable")));
         }
+        if previous_run.as_ref() != Some(&run) {
+            previous_run = Some(run);
+            balance = 0;
+        }
         let event: String = row
             .get(2)
             .map_err(|error| format!("Failed to read peak event: {error}"))?;
-        let balance = balances.entry(run).or_default();
-        let before = *balance;
-        *balance = balance
-            .checked_add(if event == "connect" { 1 } else { -1 })
-            .ok_or_else(|| "Observed episode balance overflow".to_string())?;
-        if *balance < 0 {
-            return Ok((None, Some("unmatched_close_in_history")));
+        let before = balance;
+        // A negative balance means this run is missing an opening. Later
+        // connects cannot repair that uncertainty, and other runs never
+        // inherit it. A run contributes only on rows inside the window.
+        if balance >= 0 {
+            balance = balance
+                .checked_add(if event == "connect" { 1 } else { -1 })
+                .ok_or_else(|| "Observed episode balance overflow".to_string())?;
         }
         if since.as_ref().is_none_or(|since| ts >= *since) {
-            let value = before.max(*balance);
+            if balance < 0 {
+                return Ok((None, Some("unmatched_close_in_history")));
+            }
+            let value = before.max(balance);
             peak = Some(peak.unwrap_or(0).max(value));
         }
     }
@@ -21990,6 +22004,48 @@ mod tests {
             query_observed_peak(&conn, &empty).unwrap(),
             (None, Some("no_selected_endpoint_events"))
         );
+
+        // Only "first" contributes to this window. Its two opening events
+        // precede the window, and the orphan close belongs to a different run.
+        let mut close = create_test_event("2026-01-02T00:00:00Z", "close", Provider::Anthropic);
+        close.run_id = "first".to_string();
+        write_sqlite_batch(&mut conn, &[close]).unwrap();
+        let window = ReportFilter {
+            run_id: None,
+            since: Some("2026-01-02".to_string()),
+            until: Some("2026-01-03".to_string()),
+        };
+        assert_eq!(
+            query_observed_peak(&conn, &window).unwrap(),
+            (Some(2), None)
+        );
+        // If the deficient session itself contributes, an intervening connect
+        // cannot establish what its starting balance should have been.
+        let mut later = create_test_event("2026-01-02T00:00:01Z", "connect", Provider::OpenAI);
+        later.run_id = "orphan".to_string();
+        write_sqlite_batch(&mut conn, &[later]).unwrap();
+        assert_eq!(
+            query_observed_peak(&conn, &window).unwrap(),
+            (None, Some("unmatched_close_in_history"))
+        );
+    }
+
+    #[test]
+    fn aggregate_peak_keeps_distinct_run_ids_in_case_insensitive_archives() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT COLLATE NOCASE,event TEXT);
+             INSERT INTO events VALUES (1,'2026-01-01','A','connect'),
+             (2,'2026-01-02','a','connect'),(3,'2026-01-03','A','close');",
+        )
+        .unwrap();
+        let all = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        assert_eq!(query_observed_peak(&conn, &all).unwrap(), (Some(1), None));
     }
 
     #[test]
