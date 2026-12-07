@@ -982,6 +982,13 @@ not decoded or treated as extra parameters. For example,
 `--url=https://example.test/?page=one&access_token=…` becomes
 `--url=<redacted>`. URLs containing only ordinary parameters remain unchanged.
 
+In `secrets` mode, a credential field also masks the entire inline form body for
+curl's `-d`, `--data`, `--data-ascii`, `--data-binary` and `--data-raw` options.
+For example, `--data-raw 'grant_type=authorization_code&code=…'` is stored as
+`--data-raw <redacted>`. URL and form field names include OAuth `code_verifier`,
+`device_code`, `assertion` and `client_assertion`. With `--data-urlencode name=value`,
+curl encodes one field, so masking checks that field's name.
+
 ```bash
 # Audit preset enables this by default; equivalently:
 rano --preset audit

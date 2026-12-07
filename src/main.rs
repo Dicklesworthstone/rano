@@ -2061,11 +2061,75 @@ fn is_credential_url_parameter(name: &str) -> bool {
             "auth"
                 | "authorization"
                 | "code"
+                | "code_verifier"
+                | "device_code"
+                | "client_assertion"
+                | "assertion"
                 | "signature"
                 | "sig"
                 | "x-amz-signature"
                 | "x-goog-signature"
         )
+}
+
+/// URL queries and inline forms both split fields before decoding names.
+fn has_credential_parameter(parameters: &str) -> bool {
+    parameters.split(['&', ';']).any(|parameter| {
+        parameter
+            .split_once('=')
+            .is_some_and(|(name, _)| is_credential_url_parameter(name))
+    })
+}
+
+fn curl_data_option(word: &str) -> Option<(&str, &str)> {
+    if let Some(body) = word.strip_prefix("-d") {
+        return Some(("-d", body));
+    }
+    let option = word.split_once('=').map_or(word, |(name, _)| name);
+    matches!(
+        option,
+        "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--data-urlencode"
+    )
+    .then(|| word.split_at(option.len() + usize::from(option.len() < word.len())))
+}
+
+fn sensitive_form_value(prefix: &str, value: &str) -> bool {
+    if prefix.trim_end_matches('=') == "--data-urlencode" {
+        // curl encodes a single field value here, including literal ampersands.
+        return value
+            .split_once('=')
+            .is_some_and(|(name, _)| is_credential_url_parameter(name));
+    }
+    has_credential_parameter(value)
+}
+
+/// Free-text shell arguments and config values can include the whole invocation.
+/// Examine the operand after a data option, keeping quoted spaces in the body.
+fn contains_credential_form(text: &str) -> bool {
+    for (start, _) in text.match_indices('-') {
+        let before = text[..start].trim_end_matches(['\'', '"']);
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = &text[start..];
+        let word = rest.split_whitespace().next().unwrap_or_default();
+        let Some((prefix, attached)) = curl_data_option(word) else {
+            continue;
+        };
+        let operand = if attached.is_empty() && !prefix.ends_with('=') {
+            rest[prefix.len()..].trim_start()
+        } else {
+            &rest[prefix.len()..]
+        };
+        let value = match operand.chars().next() {
+            Some(quote @ ('\'' | '"')) => operand[1..].split(quote).next(),
+            _ => operand.split(char::is_whitespace).next(),
+        };
+        if value.is_some_and(|value| sensitive_form_value(prefix, value)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Recognize URI userinfo or named query/fragment credentials, including option
@@ -2093,19 +2157,12 @@ fn credential_url_prefix(token: &str) -> Option<&str> {
     }
     let uri = &token[scheme_end + 3..];
     let authority = uri.split(['/', '?', '#']).next()?;
-    let has_credential = |parameters: &str| {
-        parameters.split(['&', ';']).any(|parameter| {
-            parameter
-                .split_once('=')
-                .is_some_and(|(name, _)| is_credential_url_parameter(name))
-        })
-    };
     let (before_fragment, fragment) = uri
         .split_once('#')
         .map_or((uri, None), |(before, fragment)| (before, Some(fragment)));
     let credential_parameter = before_fragment
         .split_once('?')
-        .is_some_and(|(_, query)| has_credential(query))
+        .is_some_and(|(_, query)| has_credential_parameter(query))
         || fragment.is_some_and(|fragment| {
             // Fragments can carry OAuth fields directly, or a route followed
             // by its own query. A later '?' within a value remains value data.
@@ -2113,7 +2170,7 @@ fn credential_url_prefix(token: &str) -> Option<&str> {
                 .split_once('?')
                 .filter(|(route, _)| !route.contains('='))
                 .map_or(fragment, |(_, parameters)| parameters);
-            has_credential(parameters)
+            has_credential_parameter(parameters)
         });
     (authority.contains('@') || credential_parameter).then_some(&token[..scheme_start])
 }
@@ -2127,6 +2184,7 @@ fn contains_credential_marker(value: &str) -> bool {
         .zip(value.split_whitespace().skip(1))
         .any(|(option, value)| matches!(option, "-u" | "-U") && value.contains(':'));
     basic_auth_pair
+        || contains_credential_form(value)
         || value.split_whitespace().any(|word| {
             let (name, is_assignment) = word
                 .split_once('=')
@@ -2144,6 +2202,11 @@ fn contains_credential_marker(value: &str) -> bool {
 }
 
 fn mask_token(token: &str) -> String {
+    if let Some((prefix, value)) = curl_data_option(token)
+        && sensitive_form_value(prefix, value)
+    {
+        return format!("{prefix}{REDACTED_PLACEHOLDER}");
+    }
     if let Some(prefix) = credential_url_prefix(token) {
         return format!("{prefix}{REDACTED_PLACEHOLDER}");
     }
@@ -2208,7 +2271,14 @@ fn redact_argv<S: AsRef<str>>(argv: &[S], mode: RedactMode) -> String {
             && argv
                 .get(i + 1)
                 .is_some_and(|value| value.as_ref().contains(':'));
-        if (is_secret_flag(token) || basic_auth_pair) && i + 1 < argv.len() {
+        let form_pair = curl_data_option(token).is_some_and(|(prefix, attached)| {
+            attached.is_empty()
+                && !prefix.ends_with('=')
+                && argv
+                    .get(i + 1)
+                    .is_some_and(|value| sensitive_form_value(prefix, value.as_ref()))
+        });
+        if (is_secret_flag(token) || basic_auth_pair || form_pair) && i + 1 < argv.len() {
             out.push(token.to_string());
             out.push(REDACTED_PLACEHOLDER.to_string());
             i += 2;
@@ -31794,6 +31864,69 @@ mod tests {
             mask_token("https://example.test/path/token=quiet"),
             "https://example.test/path/token=<redacted>"
         );
+    }
+
+    #[test]
+    fn curl_form_credentials_are_masked_only_in_field_context() {
+        for option in [
+            "-d",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-ascii",
+            "--data-urlencode",
+        ] {
+            let body = if option == "--data-urlencode" {
+                "%63ode=quiet-acorn"
+            } else {
+                "grant_type=authorization_code&%63ode=quiet acorn"
+            };
+            let argv = ["curl", option, body];
+            assert_eq!(
+                redact_argv(&argv, RedactMode::Secrets),
+                format!("curl {option} <redacted>")
+            );
+            assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+            let prefix = if option == "-d" {
+                option.to_string()
+            } else {
+                format!("{option}=")
+            };
+            assert_eq!(
+                mask_token(&format!("{prefix}{body}")),
+                format!("{prefix}<redacted>")
+            );
+            let command = format!("curl {option} '{body}'");
+            assert_eq!(mask_token(&command), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_config_text(&command), REDACTED_PLACEHOLDER);
+        }
+        for key in [
+            "code_verifier",
+            "device_code",
+            "client_assertion",
+            "assertion",
+        ] {
+            let body = format!("grant_type=test&{key}=quiet-acorn");
+            assert_eq!(
+                redact_argv(&["curl", "--data", &body], RedactMode::Secrets),
+                "curl --data <redacted>"
+            );
+        }
+        for command in [
+            "curl --data 'note=two words&code=quiet-acorn'",
+            "curl --data-raw='page=two words&code=quiet-acorn'",
+            "curl '-dpage=one&code=quiet-acorn'",
+        ] {
+            assert_eq!(mask_token(command), REDACTED_PLACEHOLDER);
+        }
+        for argv in [
+            ["curl", "--data-raw", "q=code=example&page=one"],
+            ["curl", "--data", "q=codex%26code=example"],
+            ["curl", "--data-urlencode", "note=page&code=example"],
+            ["worker", "--label", "page=one&code=example"],
+        ] {
+            assert_eq!(redact_argv(&argv, RedactMode::Secrets), argv.join(" "));
+        }
     }
 
     #[test]
