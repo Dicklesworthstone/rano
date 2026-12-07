@@ -3879,6 +3879,13 @@ fn main() {
             }
         }
 
+        if args.include_udp && !unobservable.is_empty() {
+            reconcile_partial_udp_peers(&mut seen_keys, &unobservable, |key| {
+                active
+                    .get(key)
+                    .is_some_and(|info| info.last_observed_poll == stats.polls)
+            });
+        }
         let stale_keys: Vec<ConnKey> = active
             .keys()
             .filter(|k| !seen_keys.contains(*k))
@@ -10149,6 +10156,30 @@ fn observed_socket_key(key: &ConnKey) -> (u64, Proto, SocketKind, pcap_capture::
         key.socket_kind,
         canonical_socket_flow(key),
     )
+}
+
+/// A UDP socket keeps its inode when the owner connects it to a new peer or
+/// disconnects it back to a local binding. A verified sample of that inode
+/// supersedes its old endpoint even if an unrelated fd could not be inspected.
+fn reconcile_partial_udp_peers(
+    retained: &mut HashSet<ConnKey>,
+    partial: &HashSet<u32>,
+    observed: impl Fn(&ConnKey) -> bool,
+) {
+    let refreshed: HashSet<_> = retained
+        .iter()
+        .filter(|key| {
+            key.proto == Proto::Udp && partial.contains(&key.process.pid) && observed(key)
+        })
+        .map(|key| (key.process, key.inode))
+        .collect();
+    if !refreshed.is_empty() {
+        retained.retain(|key| {
+            key.proto != Proto::Udp
+                || !refreshed.contains(&(key.process, key.inode))
+                || observed(key)
+        });
+    }
 }
 
 /// Whether absence from this poll's socket observations can establish a close
@@ -29511,6 +29542,32 @@ mod tests {
                 !seen_sockets.contains(&observed_socket_key(&original)),
                 "a different {label} must not hide a sampled socket closure"
             );
+        }
+    }
+
+    #[test]
+    fn partial_descriptor_scan_retires_only_superseded_peers_of_verified_udp_sockets() {
+        let mut old = create_test_event("2026-12-06T20:00:00Z", "connect", Provider::Unknown).key;
+        old.proto = Proto::Udp;
+        let mut hidden = old.clone();
+        hidden.inode += 1;
+        let mut unrelated = old.clone();
+        unrelated.process.pid += 1;
+        let mut replacement = old.clone();
+        replacement.remote_port += 1;
+        let mut binding = old.clone();
+        binding.socket_kind = SocketKind::BoundUdp;
+        binding.remote_port = 0;
+        binding.remote_ip = "0.0.0.0".parse().unwrap();
+
+        for current in [replacement, binding] {
+            let expected = HashSet::from([current.clone(), hidden.clone(), unrelated.clone()]);
+            let mut retained = expected.clone();
+            retained.insert(old.clone());
+            reconcile_partial_udp_peers(&mut retained, &HashSet::from([old.process.pid]), |key| {
+                key == &current
+            });
+            assert_eq!(retained, expected);
         }
     }
 
