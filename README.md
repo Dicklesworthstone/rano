@@ -189,7 +189,11 @@ attribution immediately. A hidden socket's earlier episode ends with unknown
 duration, and its new episode starts when the socket is observed again.
 If a UDP socket keeps the same inode and changes peers or returns to a local
 binding, a positive sample retires its previous endpoint even during a partial
-descriptor scan. The next poll reports only the current endpoint for that socket.
+descriptor scan. The same holds for a Linux TCP socket that disconnects and
+reconnects to a different endpoint on the same file descriptor, including in
+TCP-only monitoring. If the descriptor still holds the inode after disconnect,
+a complete TCP table can retire the old endpoint before any reconnect. When
+the descriptor scan cannot confirm the inode, its prior episode stays open.
 When several workers expose the same socket and its first observed holder
 disappears or changes identity before validation completes, rano scans the
 process once more. A surviving holder can establish that the socket is still

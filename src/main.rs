@@ -3910,6 +3910,13 @@ fn main() {
             &monitored_roots,
             &pid_meta,
         ));
+        reconcile_partial_socket_endpoints(
+            &mut seen_keys,
+            &entries,
+            &inode_owners,
+            &incomplete_tables,
+            &args,
+        );
         // A visible co-owner must not open a second episode for a socket whose
         // previous primary owner is temporarily unobservable.
         let preserved_sockets: HashSet<_> = seen_keys
@@ -4215,13 +4222,6 @@ fn main() {
             }
         }
 
-        if args.include_udp && !unobservable.is_empty() {
-            reconcile_partial_udp_peers(&mut seen_keys, &unobservable, |key| {
-                active
-                    .get(key)
-                    .is_some_and(|info| info.last_observed_poll == stats.polls)
-            });
-        }
         let stale_keys: Vec<ConnKey> = active
             .keys()
             .filter(|k| !seen_keys.contains(*k))
@@ -10615,29 +10615,40 @@ fn observed_socket_key(key: &ConnKey) -> (u64, Proto, SocketKind, pcap_capture::
     )
 }
 
-/// A UDP socket keeps its inode when the owner connects it to a new peer or
-/// disconnects it back to a local binding. A verified sample of that inode
-/// supersedes its old endpoint even if an unrelated fd could not be inspected.
-fn reconcile_partial_udp_peers(
+/// An unreadable fd can conceal an old socket. If a verified descriptor still
+/// holds its inode, however, a complete table can establish whether the old
+/// endpoint remains. This includes a TCP socket disconnected with AF_UNSPEC:
+/// its descriptor survives while its endpoint disappears from /proc/net/tcp.
+fn reconcile_partial_socket_endpoints(
     retained: &mut HashSet<ConnKey>,
-    partial: &HashSet<u32>,
-    observed: impl Fn(&ConnKey) -> bool,
+    entries: &[(Proto, NetEntry)],
+    owners: &HashMap<u64, Vec<ProcessIdentity>>,
+    incomplete_tables: &HashSet<(Proto, bool)>,
+    args: &MonitorArgs,
 ) {
-    // A co-owner observes the same kernel socket. Its new peer also
-    // supersedes a peer retained for a primary with inaccessible descriptors.
-    let refreshed: HashSet<_> = retained
-        .iter()
-        .filter(|key| key.proto == Proto::Udp && observed(key))
-        .map(|key| key.inode)
-        .collect();
-    if !refreshed.is_empty() {
-        retained.retain(|key| {
-            key.proto != Proto::Udp
-                || !partial.contains(&key.process.pid)
-                || !refreshed.contains(&key.inode)
-                || observed(key)
-        });
+    if retained.is_empty() {
+        return;
     }
+    let mut visible = HashSet::new();
+    let endpoints: HashSet<_> = entries
+        .iter()
+        .filter_map(|(proto, entry)| {
+            visible.insert((*proto, entry.inode));
+            let flow = pcap_capture::FlowKey {
+                local_ip: entry.local_ip,
+                local_port: entry.local_port,
+                remote_ip: entry.remote_ip,
+                remote_port: entry.remote_port,
+            };
+            Some((entry.inode, *proto, socket_kind(*proto, entry, args)?, flow))
+        })
+        .collect();
+    retained.retain(|key| {
+        !owners.contains_key(&key.inode)
+            || (incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
+                && !visible.contains(&(key.proto, key.inode)))
+            || endpoints.contains(&(key.inode, key.proto, key.socket_kind, socket_flow(key)))
+    });
 }
 
 /// Whether absence from this poll's socket observations can establish a close
@@ -31067,6 +31078,102 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn partial_descriptor_scan_retires_superseded_peer_of_reconnected_tcp_socket() {
+        use std::net::{TcpListener, TcpStream};
+
+        let first = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let second = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(first.local_addr().unwrap()).unwrap();
+        let (_first_peer, _) = first.accept().unwrap();
+        let inode = parse_socket_inode(
+            fs::read_link(format!("/proc/self/fd/{}", client.as_raw_fd()))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let sample = || {
+            let link = fs::read_link(format!("/proc/self/fd/{}", client.as_raw_fd())).unwrap();
+            assert_eq!(parse_socket_inode(link.to_str().unwrap()), Some(inode));
+            let mut rows = Vec::new();
+            scan_net_file("/proc/net/tcp", false, |entry| {
+                if entry.inode == inode {
+                    rows.push((Proto::Tcp, entry));
+                }
+            })
+            .unwrap();
+            rows
+        };
+        let original = sample();
+        assert_eq!(original.len(), 1);
+        let entry = &original[0].1;
+        let mut old = create_test_event("2026-12-07T00:00:00Z", "connect", Provider::Unknown).key;
+        old.inode = inode;
+        old.local_ip = entry.local_ip;
+        old.local_port = entry.local_port;
+        old.remote_ip = entry.remote_ip;
+        old.remote_port = entry.remote_port;
+        let owners = HashMap::from([(inode, vec![old.process])]);
+        let remains =
+            |rows: &[(Proto, NetEntry)], owners: &HashMap<_, _>, incomplete: &HashSet<_>| {
+                let mut retained = HashSet::from([old.clone()]);
+                reconcile_partial_socket_endpoints(
+                    &mut retained,
+                    rows,
+                    owners,
+                    incomplete,
+                    &MonitorArgs::default(),
+                );
+                retained.contains(&old)
+            };
+        assert!(remains(&original, &owners, &HashSet::new()));
+        for (family, port) in [
+            (libc::AF_UNSPEC, 0),
+            (libc::AF_INET, second.local_addr().unwrap().port()),
+        ] {
+            let address = libc::sockaddr_in {
+                sin_family: family as libc::sa_family_t,
+                sin_port: port.to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: the live client owns the fd and the initialized sockaddr
+            // remains valid for the synchronous disconnect or reconnect call.
+            let result = unsafe {
+                libc::connect(
+                    client.as_raw_fd(),
+                    (&raw const address).cast(),
+                    std::mem::size_of_val(&address) as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            if family == libc::AF_UNSPEC {
+                let disconnected = sample();
+                assert!(disconnected.is_empty());
+                assert!(!remains(&disconnected, &owners, &HashSet::new()));
+                assert!(remains(&disconnected, &HashMap::new(), &HashSet::new()));
+                assert!(remains(
+                    &disconnected,
+                    &owners,
+                    &HashSet::from([(Proto::Tcp, false)])
+                ));
+            }
+        }
+        let (_second_peer, _) = second.accept().unwrap();
+        let current = sample();
+        assert_eq!(current.len(), 1);
+        assert_eq!(old.remote_port, first.local_addr().unwrap().port());
+        assert_eq!(
+            current[0].1.remote_port,
+            second.local_addr().unwrap().port()
+        );
+        assert!(!remains(&current, &owners, &HashSet::new()));
+    }
+
+    #[test]
     fn partial_descriptor_scan_retires_only_superseded_peers_of_verified_udp_sockets() {
         let mut old = create_test_event("2026-12-06T20:00:00Z", "connect", Provider::Unknown).key;
         old.proto = Proto::Udp;
@@ -31087,13 +31194,23 @@ mod tests {
         shared_binding.process = unrelated.process;
 
         for current in [replacement, binding, shared_replacement, shared_binding] {
-            let expected = HashSet::from([current.clone(), hidden.clone(), unrelated.clone()]);
-            let mut retained = expected.clone();
-            retained.insert(old.clone());
-            reconcile_partial_udp_peers(&mut retained, &HashSet::from([old.process.pid]), |key| {
-                key == &current
-            });
-            assert_eq!(retained, expected);
+            let entry = NetEntry {
+                inode: current.inode,
+                local_ip: current.local_ip,
+                local_port: current.local_port,
+                remote_ip: current.remote_ip,
+                remote_port: current.remote_port,
+                state: "01".to_string(),
+            };
+            let mut retained = HashSet::from([old.clone(), hidden.clone()]);
+            reconcile_partial_socket_endpoints(
+                &mut retained,
+                &[(Proto::Udp, entry)],
+                &HashMap::from([(current.inode, vec![current.process])]),
+                &HashSet::new(),
+                &MonitorArgs::default(),
+            );
+            assert_eq!(retained, HashSet::from([hidden.clone()]));
         }
     }
 
