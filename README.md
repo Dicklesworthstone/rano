@@ -636,6 +636,12 @@ Connection counts, durations, peaks, endpoint rankings and ancestry connection c
 
 Dates are checked against the Gregorian calendar. Timestamps accept a known numeric offset or `Z`, lower-case `t`/`z`, and up to nine fractional digits; query comparisons normalize both stored timestamps and boundaries to fixed nanosecond UTC precision. Leap-second inputs and the unknown offset `-00:00` are rejected explicitly. Relative arithmetic is checked, and `--since` must precede `--until`; the start is inclusive and the end exclusive.
 
+New event, session, and heartbeat timestamps retain nine fractional UTC digits.
+Relative windows retain the fraction of their reference instant. Same-second
+sessions can therefore be ordered by their recorded start times, and fractional
+report/export boundaries select the corresponding recorded events. Historical
+whole-second rows remain readable at their stored precision.
+
 `--latest` selects the newest session by metadata start time, including a valid empty session, with run ID as a deterministic tie-breaker. An events-only legacy database falls back to each run's latest normalized event. Explicit run IDs and unambiguous session names are accepted by report/export/diff; a missing reference or duplicate name fails with an actionable error. Diff thresholds must be finite and within `0..100`, and lists/count ties have stable ordering.
 
 ### `rano diff`

@@ -6307,8 +6307,14 @@ fn system_time_to_rfc3339(t: SystemTime) -> String {
     let year = tm.tm_year + 1900;
     let mon = tm.tm_mon + 1;
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        year,
+        mon,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        dur.subsec_nanos()
     )
 }
 
@@ -14139,7 +14145,7 @@ fn parse_time_filter(input: &Option<String>) -> Result<Option<String>, String> {
     };
 
     // Check for relative time formats: 1h, 24h, 7d, 30m
-    if let Some(ts) = parse_relative_time(s) {
+    if let Some(ts) = parse_relative_time(s, SystemTime::now()) {
         return Ok(Some(ts));
     }
 
@@ -14290,7 +14296,7 @@ fn validate_time_range(since: &Option<String>, until: &Option<String>) -> Result
     Ok(())
 }
 
-fn parse_relative_time(s: &str) -> Option<String> {
+fn parse_relative_time(s: &str, now: SystemTime) -> Option<String> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -14320,11 +14326,9 @@ fn parse_relative_time(s: &str) -> Option<String> {
     };
     let secs = num.checked_mul(multiplier)?;
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let target = now.as_secs().checked_sub(secs)?;
-    format_utc_seconds(i64::try_from(target).ok()?, 0).ok()
+    format_utc_seconds(i64::try_from(target).ok()?, now.subsec_nanos()).ok()
 }
 
 fn format_report_json(
@@ -21824,6 +21828,86 @@ mod tests {
         let value = parsed.expect("relative should return value");
         assert!(value.contains('T'));
         assert!(value.ends_with('Z'));
+    }
+
+    #[test]
+    fn relative_time_keeps_the_fraction_of_the_reference_instant() {
+        let now = UNIX_EPOCH + Duration::new(1_767_229_200, 123_456_789);
+        assert_eq!(
+            parse_relative_time("1h", now).as_deref(),
+            Some("2026-01-01T00:00:00.123456789Z")
+        );
+        assert_eq!(
+            parse_relative_time("0m", now).as_deref(),
+            Some("2026-01-01T01:00:00.123456789Z")
+        );
+        assert_eq!(parse_relative_time("1h", UNIX_EPOCH), None);
+    }
+
+    #[test]
+    fn native_timestamps_order_same_second_sessions_and_fractional_event_windows() {
+        let mut conn = setup_test_db();
+        let old = system_time_to_rfc3339(UNIX_EPOCH + Duration::new(1_767_225_600, 100_000_000));
+        let new = system_time_to_rfc3339(UNIX_EPOCH + Duration::new(1_767_225_600, 900_000_000));
+        assert_eq!(old, "2026-01-01T00:00:00.100000000Z");
+        assert_eq!(new, "2026-01-01T00:00:00.900000000Z");
+        let mut events = Vec::new();
+        // A legacy whole-second row sorts after fractional timestamps as raw
+        // text. A PID rollover makes the older modern run sort after the newer.
+        for (run, ts, provider) in [
+            ("legacy", "2026-01-01T00:00:00Z", Provider::Anthropic),
+            ("9999-1767225600100", old.as_str(), Provider::OpenAI),
+            ("10000-1767225600900", new.as_str(), Provider::Google),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions(run_id,start_ts,session_name) VALUES (?1,?2,?1)",
+                params![run, ts],
+            )
+            .unwrap();
+            let mut event = create_test_event(ts, "connect", provider);
+            event.run_id = run.to_string();
+            events.push(event);
+        }
+        write_sqlite_batch(&mut conn, &events).unwrap();
+        let newest = "10000-1767225600900";
+        assert_eq!(find_latest_session(&conn).unwrap().as_deref(), Some(newest));
+        let status = get_status_data(&conn).unwrap();
+        assert_eq!(status.session_name.as_deref(), Some(newest));
+        assert_eq!((status.total, status.openai, status.google), (1, 0, 1));
+
+        let since = parse_time_filter(&Some("2026-01-01T00:00:00.5Z".into())).unwrap();
+        let until = parse_time_filter(&Some("2026-01-01T00:00:01Z".into())).unwrap();
+        let filter = ReportFilter {
+            run_id: None,
+            since: since.clone(),
+            until: until.clone(),
+        };
+        let summary = query_summary(&conn, &filter).unwrap();
+        assert_eq!((summary.total_events, summary.connects), (1, 1));
+        let mut export = ExportFilter {
+            run_id: None,
+            since,
+            until,
+            providers: Vec::new(),
+            domain_patterns: Vec::new(),
+        };
+        let export_ids = |filter: &ExportFilter| {
+            let (sql, values) = build_export_query(filter, &["run_id".to_string()]);
+            let mut stmt = conn.prepare(&sql).unwrap();
+            stmt.query_map(rusqlite::params_from_iter(&values), |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(export_ids(&export), [newest]);
+        export.since = None;
+        export.until = None;
+        assert_eq!(
+            export_ids(&export),
+            ["legacy", "9999-1767225600100", newest]
+        );
     }
 
     #[test]
