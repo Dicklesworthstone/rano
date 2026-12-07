@@ -154,6 +154,9 @@ live capture or making PTR queries. Joining a different namespace requires
 owns the target network namespace. The current namespace works without that
 capability. The selected network namespace stays fixed for the session. The
 observer keeps its own filesystem, resolver configuration and PID visibility.
+If the target's main thread has already exited, rano selects the network
+namespace shared by its surviving workers. If the workers occupy different
+namespaces, pass the intended worker's thread ID to `--pid`.
 The startup banner and the session's SQLite report identify the selected kernel
 network namespace, for example `net:[4026532801]`.
 

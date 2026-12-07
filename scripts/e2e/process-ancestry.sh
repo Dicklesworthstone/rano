@@ -1824,7 +1824,9 @@ def exercise(executable, label, selection, repaired):
 
             # A fresh observer must discover the same group even though its
             # leader had already exited before the first process snapshot.
-            cold=subprocess.run([executable,'--no-config',*selected,'--once','--no-sqlite',
+            # Explicit namespace selection must reach the workers as well.
+            netns=['--pid-netns'] if repaired and selection=='pid-only' else []
+            cold=subprocess.run([executable,'--no-config',*selected,*netns,'--once','--no-sqlite',
                 '--no-dns','--no-banner','--json','--show-ancestry','--stats-interval-ms','0'],
                 capture_output=True,text=True,timeout=10)
             (case/'cold.jsonl').write_text(cold.stdout);(case/'cold.stderr').write_text(cold.stderr)

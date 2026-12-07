@@ -3321,20 +3321,88 @@ fn ancestry_chain_to_path(chain: &[(u32, String)]) -> String {
     out.join(",")
 }
 
+/// A terminal leader has released its namespace even while its workers still
+/// own sockets. In that case the process has a single selectable namespace
+/// only when all surviving workers agree.
+#[cfg(target_os = "linux")]
+fn open_pid_network_namespace(process_dir: &Path, pid: u32) -> Result<fs::File, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = process_dir.join("ns/net");
+    let leader = match fs::File::open(&path) {
+        Ok(file) => return Ok(file),
+        Err(error) => {
+            let failure = || format!("--pid-netns cannot open {}: {error}", path.display());
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(failure());
+            }
+            read_task_stat(process_dir, pid)
+                .filter(|stat| stat.terminal)
+                .ok_or_else(failure)?
+        }
+    };
+    let changed = || format!("--pid-netns cannot verify stable worker namespaces for PID {pid}");
+    let tasks = process_task_ids(process_dir, pid)?;
+    let mut sampled = Vec::new();
+    let mut selected = None;
+    let namespace_id = |metadata: fs::Metadata| (metadata.dev(), metadata.ino());
+    for &tid in &tasks {
+        if tid == pid {
+            continue;
+        }
+        let dir = process_dir.join("task").join(tid.to_string());
+        let stat = read_task_stat(&dir, tid).ok_or_else(changed)?;
+        if !stat.terminal {
+            let file = fs::File::open(dir.join("ns/net")).map_err(|error| {
+                format!("--pid-netns cannot open namespace of PID {pid} task {tid}: {error}")
+            })?;
+            let id = namespace_id(file.metadata().map_err(|_| changed())?);
+            match &selected {
+                Some((_, earlier)) if *earlier != id => {
+                    return Err(format!(
+                        "--pid-netns workers of PID {pid} occupy different network namespaces; select a worker thread ID with --pid"
+                    ));
+                }
+                None => selected = Some((file, id)),
+                _ => {}
+            }
+        }
+        sampled.push((dir, stat));
+    }
+    let (file, id) =
+        selected.ok_or_else(|| format!("--pid-netns PID {pid} has no live worker namespace"))?;
+    for (dir, before) in sampled {
+        let after = read_task_stat(&dir, before.process.identity.pid).ok_or_else(changed)?;
+        if after.process.identity != before.process.identity
+            || after.terminal != before.terminal
+            || (!after.terminal
+                && namespace_id(fs::metadata(dir.join("ns/net")).map_err(|_| changed())?) != id)
+        {
+            return Err(changed());
+        }
+    }
+    if process_task_ids(process_dir, pid)? != tasks
+        || read_task_stat(process_dir, pid).is_none_or(|after| {
+            after.process.identity != leader.process.identity || !after.terminal
+        })
+    {
+        return Err(changed());
+    }
+    Ok(file)
+}
+
 /// Select the observation namespace before any capture, resolver or output
 /// worker starts. New threads inherit it and /proc/net follows the observer.
 #[cfg(target_os = "linux")]
 fn enter_pid_network_namespace(pid: u32) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
 
-    let path = format!("/proc/{pid}/ns/net");
-    let target = fs::File::open(&path)
-        .map_err(|error| format!("--pid-netns cannot open {path}: {error}"))?;
+    let target = open_pid_network_namespace(Path::new(&format!("/proc/{pid}")), pid)?;
     // Keep the kernel namespace object pinned across the comparison and setns,
     // even if the numeric PID exits or moves to another namespace in between.
-    let selected = target
-        .metadata()
-        .map_err(|error| format!("--pid-netns cannot identify {path}: {error}"))?;
+    let selected = target.metadata().map_err(|error| {
+        format!("--pid-netns cannot identify the namespace of PID {pid}: {error}")
+    })?;
     let current = || {
         fs::metadata("/proc/thread-self/ns/net").map_err(|error| {
             format!("--pid-netns cannot identify the observer's network namespace: {error}")
@@ -20677,6 +20745,42 @@ mod tests {
         )
         .unwrap();
         process
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pid_namespace_after_leader_exit_requires_agreement_among_live_workers() {
+        use std::os::unix::fs::MetadataExt;
+
+        let process = leader_argv_fixture();
+        let first = process.join("task/43/ns/net");
+        fs::create_dir(process.join("task/43/ns")).unwrap();
+        fs::write(&first, b"worker namespace").unwrap();
+        let second = process.join("task/44");
+        fs::create_dir_all(second.join("ns")).unwrap();
+        task_stat_fixture(&second.join("stat"), 44, "S", 105);
+        assert!(open_pid_network_namespace(&process, 42).is_err());
+        fs::hard_link(&first, second.join("ns/net")).unwrap();
+        let selected = open_pid_network_namespace(&process, 42).unwrap();
+        assert_eq!(
+            selected.metadata().unwrap().ino(),
+            fs::metadata(&first).unwrap().ino()
+        );
+
+        let third = process.join("task/45");
+        fs::create_dir_all(third.join("ns")).unwrap();
+        task_stat_fixture(&third.join("stat"), 45, "S", 106);
+        fs::write(third.join("ns/net"), b"another namespace").unwrap();
+        let error = open_pid_network_namespace(&process, 42).unwrap_err();
+        assert!(error.contains("different network namespaces"), "{error}");
+        task_stat_fixture(&third.join("stat"), 45, "Z", 106);
+        assert!(open_pid_network_namespace(&process, 42).is_ok());
+        task_stat_fixture(&process.join("stat"), 42, "S", 100);
+        assert!(open_pid_network_namespace(&process, 42).is_err());
+        // An explicitly selected nonleader cannot borrow a sibling's namespace.
+        task_stat_fixture(&process.join("stat"), 42, "Z", 100);
+        fs::write(process.join("status"), "Tgid:\t99\n").unwrap();
+        assert!(open_pid_network_namespace(&process, 42).is_err());
     }
 
     #[test]
