@@ -1510,6 +1510,22 @@ struct PendingTcpSegment {
     captured_at: SystemTime,
 }
 
+/// Inclusive range of ACKs supported by the observed SYN and subsequent
+/// contiguous sequence space. Keep its length so crossing zero stays exact.
+#[cfg(feature = "pcap")]
+#[derive(Clone, Copy)]
+struct TcpAckRange {
+    first: u32,
+    contiguous: u32,
+}
+
+#[cfg(feature = "pcap")]
+impl TcpAckRange {
+    fn contains(self, acknowledgement: u32) -> bool {
+        acknowledgement.wrapping_sub(self.first) <= self.contiguous
+    }
+}
+
 #[cfg(feature = "pcap")]
 struct TcpStream {
     kind: TcpStreamKind,
@@ -1517,6 +1533,7 @@ struct TcpStream {
     syn_acknowledgement: Option<u32>,
     syn_payload_len: u32,
     peer_syn_sequence: Option<u32>,
+    request_ack_range: Option<TcpAckRange>,
     next_sequence: u32,
     contiguous_bytes: u32,
     buffer: Vec<u8>,
@@ -1545,6 +1562,7 @@ impl TcpStream {
             syn_acknowledgement,
             syn_payload_len,
             peer_syn_sequence: None,
+            request_ack_range: None,
             next_sequence: syn_sequence.wrapping_add(1),
             contiguous_bytes: 0,
             buffer: Vec::new(),
@@ -1562,8 +1580,11 @@ impl TcpStream {
         self.syn_sequence == sequence && self.syn_acknowledgement == acknowledgement
     }
 
-    fn covers_ack(&self, acknowledgement: u32) -> bool {
-        acknowledgement.wrapping_sub(self.syn_sequence.wrapping_add(1)) <= self.contiguous_bytes
+    fn ack_range(&self) -> TcpAckRange {
+        TcpAckRange {
+            first: self.syn_sequence.wrapping_add(1),
+            contiguous: self.contiguous_bytes,
+        }
     }
 
     fn block(&mut self) {
@@ -2019,6 +2040,7 @@ impl TcpReassembly {
             // of a known SYN must not erase the opposite pending response.
             self.discard(&reverse, counters);
         }
+        let mut handshake_request_range = None;
         if syn && packet.tcp_flags & 0x10 != 0 {
             let incompatible = self.flows.get(&reverse).is_some_and(|peer| {
                 packet
@@ -2035,6 +2057,9 @@ impl TcpReassembly {
                 self.discard(&reverse, counters);
             } else if let Some(peer) = self.flows.get_mut(&reverse) {
                 peer.peer_syn_sequence = Some(packet.tcp_sequence);
+                if peer.syn_acknowledgement.is_none() {
+                    handshake_request_range = Some(peer.ack_range());
+                }
             }
         }
         let kind = if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
@@ -2098,6 +2123,9 @@ impl TcpReassembly {
             return;
         };
         stream.last_seen = now;
+        if handshake_request_range.is_some() {
+            stream.request_ack_range = handshake_request_range;
+        }
         // On a replacement DNS connection, a contiguous server sequence
         // alone can belong to more than one generation. When we observed
         // both sides of this handshake, ACKs in a response must be supported
@@ -2107,12 +2135,8 @@ impl TcpReassembly {
             && !packet.payload.is_empty()
             && !stream.reorder_allowed
             && stream.state == TcpStreamState::Reading
-            && stream.syn_acknowledgement.is_some()
-            && self.flows.get(&reverse).is_some_and(|peer| {
-                peer.syn_acknowledgement.is_none()
-                    && peer.peer_syn_sequence == Some(stream.syn_sequence)
-                    && (packet.tcp_flags & 0x10 == 0
-                        || !peer.covers_ack(packet.tcp_acknowledgement))
+            && stream.request_ack_range.is_some_and(|range| {
+                packet.tcp_flags & 0x10 == 0 || !range.contains(packet.tcp_acknowledgement)
             });
         let accepted = if unverified_ack {
             stream.block();
@@ -2146,6 +2170,26 @@ impl TcpReassembly {
         };
         if !accepted || (fin && stream.has_incomplete_bytes()) {
             counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        // The server can outlive the request buffer (half-close, expiry or
+        // pressure eviction). Its evidence must survive those retirements.
+        if accepted
+            && stream.state == TcpStreamState::Reading
+            && stream.syn_acknowledgement.is_none()
+            && let Some(server_isn) = stream.peer_syn_sequence
+            && let Some(server) = self.flows.get_mut(&reverse)
+            && server.syn_sequence == server_isn
+            && server.request_ack_range.is_some()
+        {
+            let mut range = stream.ack_range();
+            let fin_sequence = packet
+                .tcp_sequence
+                .wrapping_add(u32::from(syn))
+                .wrapping_add(packet.payload.len() as u32);
+            if fin && fin_sequence == stream.next_sequence {
+                range.contiguous = range.contiguous.saturating_add(1);
+            }
+            server.request_ack_range = Some(range);
         }
         if !fin {
             self.allocated_bytes += stream.allocated_bytes();
@@ -7297,17 +7341,89 @@ mod tests {
         let captured = SystemTime::now();
         let syn = u32::MAX - 2;
         let mut peer = TcpStream::new(TcpStreamKind::Dns, syn, None, 0, captured, Instant::now());
-        assert!(peer.covers_ack(syn + 1));
-        assert!(!peer.covers_ack(syn) && !peer.covers_ack(0));
+        assert!(peer.ack_range().contains(syn + 1));
+        assert!(!peer.ack_range().contains(syn) && !peer.ack_range().contains(0));
         assert!(peer.accept(syn + 1, &[0, 8, 1, 2], captured, 32, |_, _| {}));
         for acknowledgement in [syn + 1, u32::MAX, 0, 1, 2] {
-            assert!(peer.covers_ack(acknowledgement));
+            assert!(peer.ack_range().contains(acknowledgement));
         }
-        assert!(!peer.covers_ack(syn) && !peer.covers_ack(3));
+        assert!(!peer.ack_range().contains(syn) && !peer.ack_range().contains(3));
         peer.contiguous_bytes = u32::MAX - 1;
         assert!(peer.accept(2, &[3, 4], captured, 32, |_, _| {}));
         assert_eq!(peer.contiguous_bytes, u32::MAX);
-        assert!(peer.covers_ack(syn));
+        assert!(peer.ack_range().contains(syn));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn replacement_dns_keeps_observed_request_ack_range_after_peer_retirement() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "half-close.test",
+            1,
+            &[("half-close.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        // A framed request is consumed even though it produces no mapping.
+        let mut request = response.clone();
+        request[4] &= 0x7f; // clear QR
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for retirement in ["fin", "evict", "expire", "gap-fin"] {
+            for valid_ack in [false, true] {
+                let mut capture = TcpTestCapture::new();
+                capture.streams.max_flows = 2;
+                capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+                let syn = u32::MAX - 8;
+                let start = syn + 1;
+                let end = start.wrapping_add(request.len() as u32);
+                capture.feed(client, (syn, 0, 0x02), &[], captured, now);
+                capture.feed(server, (5000, start, 0x12), &[], captured, now);
+                capture.feed(client, (start, 5001, 0x18), &request, captured, now);
+                let later = now + Duration::from_secs(10);
+                capture.feed(server, (5001, end, 0x18), &response[..10], captured, later);
+                let mut response_time = later;
+                match retirement {
+                    "fin" => {
+                        capture.feed(client, (end, 5011, 0x11), &[], captured, later);
+                    }
+                    "gap-fin" => {
+                        capture.feed(client, (end + 8, 5011, 0x11), &[], captured, later);
+                    }
+                    "evict" => {
+                        let other = FlowKey {
+                            local_port: 53001,
+                            ..client
+                        };
+                        capture.feed(other, (9000, 0, 0x02), &[], captured, later);
+                    }
+                    _ => {
+                        response_time = now + TCP_REASSEMBLY_IDLE_TTL;
+                        capture.streams.expire(response_time, &capture.counters);
+                    }
+                }
+                assert!(!capture.streams.flows.contains_key(&client));
+                let last_ack = end + u32::from(retirement == "fin");
+                let acknowledgement = last_ack + u32::from(!valid_ack);
+                let messages = capture.feed(
+                    server,
+                    (5011, acknowledgement, 0x18),
+                    &response[10..],
+                    captured,
+                    response_time,
+                );
+                assert_eq!(
+                    messages.len(),
+                    usize::from(valid_ack),
+                    "{retirement}: {acknowledgement}"
+                );
+                assert_eq!(
+                    capture.counters.snapshot().rejected_frames,
+                    u64::from(!valid_ack)
+                );
+            }
+        }
     }
 
     #[cfg(feature = "pcap")]
