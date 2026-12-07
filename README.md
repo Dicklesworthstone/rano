@@ -187,9 +187,12 @@ duration, and its new episode starts when the socket is observed again.
 If a UDP socket keeps the same inode and changes peers or returns to a local
 binding, a positive sample retires its previous endpoint even during a partial
 descriptor scan. The next poll reports only the current endpoint for that socket.
-Socket evidence retains one supporting task per distinct inode. If that task
-disappears, changes identity or becomes terminal before validation completes,
-its provisional socket evidence is deferred to a later poll.
+When several workers expose the same socket and its first observed holder
+disappears or changes identity before validation completes, rano scans the
+process once more. A surviving holder can establish that the socket is still
+open. Only the later scan supplies socket observations, and the poll retains
+the earlier visibility failure. A socket seen only through an unverified task
+remains unreported.
 
 The running observer always excludes its own PID from monitored targets, including explicit PID selection and descendant expansion. Its `--pattern` arguments and PTR lookup sockets therefore cannot create apparent AI traffic. Monitored parents, siblings and other descendants remain observable.
 

@@ -9775,6 +9775,7 @@ fn scan_process_task_inodes(
 struct ProcessFdSample {
     inodes: HashSet<u64>,
     verified_tasks: HashMap<ProcessIdentity, bool>, // true for terminal tasks
+    lost_shared_support: bool,
     failures: Vec<String>,
     vanished_fds: Vec<String>,
 }
@@ -9782,6 +9783,18 @@ struct ProcessFdSample {
 #[cfg(not(target_os = "macos"))]
 impl ProcessFdSample {
     fn finish(mut self, pid: u32, rescan: impl FnOnce() -> Self) -> (HashSet<u64>, Vec<String>) {
+        if self.lost_shared_support {
+            // A different worker also exposed the inode, but its fd set was
+            // not retained. Take one fresh sample instead of mixing socket
+            // lifetimes or assuming that worker still holds the descriptor.
+            let later = rescan();
+            self.failures.append(&mut self.vanished_fds);
+            self.failures.extend(later.failures);
+            self.failures.extend(later.vanished_fds);
+            self.failures.sort_unstable();
+            self.failures.dedup();
+            return (later.inodes, self.failures);
+        }
         if self.failures.is_empty() && !self.vanished_fds.is_empty() {
             // A socket can move to a slot or private task table visited earlier.
             // Recapture the whole selected process once. Mixing the two sets of
@@ -9820,9 +9833,8 @@ fn capture_process_fds(
     // Retain only one supporting task per distinct inode, even when thousands
     // of tasks share the same descriptor table. Until that task passes the
     // final identity check, its earlier fd links are provisional evidence.
-    // A later task cannot replace an already sampled support. If that chosen
-    // task fails verification, conservatively defer the inode to a later poll
-    // instead of retaining an unbounded set of alternative task proofs.
+    // One extra bit records whether another task also saw this socket. It
+    // permits a bounded recapture if the first support fails verification.
     let mut inode_tasks = HashMap::new();
     for tid in &tasks {
         let task_dir = process_dir.join("task").join(tid.to_string());
@@ -9888,7 +9900,10 @@ fn capture_process_fds(
             continue;
         }
         for inode in task_inodes {
-            inode_tasks.entry(inode).or_insert(before.process.identity);
+            let (primary, shared) = inode_tasks
+                .entry(inode)
+                .or_insert((before.process.identity, false));
+            *shared |= *primary != before.process.identity;
         }
     }
     // A vanished or newly created task may have transferred descriptors to a
@@ -9913,10 +9928,13 @@ fn capture_process_fds(
             sample.verified_tasks.insert(before, was_terminal);
         }
     }
-    sample.inodes = inode_tasks
-        .into_iter()
-        .filter_map(|(inode, task)| sample.verified_tasks.contains_key(&task).then_some(inode))
-        .collect();
+    for (inode, (primary, shared)) in inode_tasks {
+        if sample.verified_tasks.contains_key(&primary) {
+            sample.inodes.insert(inode);
+        } else if shared {
+            sample.lost_shared_support = true;
+        }
+    }
     sample
 }
 
@@ -20046,6 +20064,41 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn surviving_worker_recovers_shared_socket_after_first_holder_exits() {
+        let process = tempfile::tempdir().unwrap().keep();
+        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
+        task_socket_fixture(&process, 42, "net:[same]", Some(&[]));
+        task_socket_fixture(&process, 43, "net:[same]", Some(&[100, 101, 102]));
+        task_socket_fixture(&process, 44, "net:[same]", Some(&[100, 102, 103]));
+        let namespace = Ok(PathBuf::from("net:[same]"));
+        let mut holder_reads = 0;
+        let (inodes, errors) =
+            scan_process_task_inodes(&process, 42, &namespace, |task_dir, tid| {
+                if tid == 43 {
+                    holder_reads += 1;
+                    if holder_reads == 3 {
+                        // The first holder exits after both descriptor tables
+                        // were scanned. The survivor releases shared 102 and
+                        // private 103, while retaining the other shared socket.
+                        fs::rename(task_dir, process.join("retired-43")).unwrap();
+                        for fd in [1, 2] {
+                            fs::rename(
+                                process.join("task/44/fd").join(fd.to_string()),
+                                process.join(format!("released-{fd}")),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                read_task_stat(task_dir, tid)
+            });
+        assert_eq!(inodes, HashSet::from([100]));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("task 43 changed before fd scan completed"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn task_socket_scan_fences_positive_evidence_before_publication() {
         for failure_read in [1, 2, 3] {
             for unreadable in [false, true] {
@@ -20348,6 +20401,7 @@ mod tests {
             verified_tasks: HashMap::from([(task(1), false)]),
             failures: Vec::new(),
             vanished_fds: vec!["disappeared".into()],
+            lost_shared_support: false,
         };
         let mut mixed = first();
         mixed.failures.push("permission denied".into());
