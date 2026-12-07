@@ -6092,7 +6092,7 @@ OPTIONS:\n\
   --theme <name>            vivid|mono|colorblind (default: vivid)\n\
   --sqlite <path>           SQLite file for persistent logging\n\
   --no-sqlite               Disable SQLite logging\n\
-  --db-batch-size <n>       SQLite batch size (events per transaction)\n\
+  --db-batch-size <n>       Maximum events or hostname corrections per SQLite transaction\n\
   --db-flush-ms <ms>        SQLite flush interval in ms\n\
   --db-queue-max <n>        SQLite queue capacity (events)\n\
   --stats-interval-ms <ms>  Live stats interval (0 disables)\n\
@@ -8464,8 +8464,19 @@ fn sqlite_writer_loop(
     let flush_interval = Duration::from_millis(flush_ms);
     let mut shutdown: Option<(String, u64, u64, ObservationOutcome)> = None;
 
+    let mut following = None;
+    let mut corrections = Vec::new();
     loop {
-        match receiver.recv_timeout(flush_interval) {
+        let message = if let Some(message) = following.take() {
+            Ok(message)
+        } else if shutdown.is_some() {
+            receiver
+                .try_recv()
+                .map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(flush_interval.saturating_sub(last_flush.elapsed()))
+        };
+        match message {
             Ok(SqliteMsg::Event(event)) => {
                 batch.push(event);
             }
@@ -8478,7 +8489,21 @@ fn sqlite_writer_loop(
             Ok(SqliteMsg::DomainUpdate(update)) => {
                 flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
                 batch.clear();
-                write_domain_update(&mut conn, &update, &counters, log_writer.as_ref());
+                // Group only corrections already waiting in FIFO order. An intervening
+                // event, heartbeat or shutdown must observe every preceding update.
+                corrections.push(update);
+                while corrections.len() < batch_size {
+                    match receiver.try_recv() {
+                        Ok(SqliteMsg::DomainUpdate(update)) => corrections.push(update),
+                        Ok(message) => {
+                            following = Some(message);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                flush_domain_updates(&mut conn, &corrections, &counters, log_writer.as_ref());
+                corrections.clear();
                 last_flush = Instant::now();
             }
             Ok(SqliteMsg::Shutdown {
@@ -8488,7 +8513,6 @@ fn sqlite_writer_loop(
                 observation,
             }) => {
                 shutdown = Some((run_id, connects, closes, observation));
-                break;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -8499,30 +8523,6 @@ fn sqlite_writer_loop(
             flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
             batch.clear();
             last_flush = now;
-        }
-    }
-
-    while let Ok(msg) = receiver.try_recv() {
-        match msg {
-            SqliteMsg::Event(event) => batch.push(event),
-            SqliteMsg::Poll(poll) => {
-                flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
-                batch.clear();
-                publish_session_poll(&mut conn, &poll, &counters, log_writer.as_ref());
-            }
-            SqliteMsg::DomainUpdate(update) => {
-                flush_sqlite_batch(&mut conn, &batch, &counters, log_writer.as_ref());
-                batch.clear();
-                write_domain_update(&mut conn, &update, &counters, log_writer.as_ref());
-            }
-            SqliteMsg::Shutdown {
-                run_id,
-                connects,
-                closes,
-                observation,
-            } => {
-                shutdown = Some((run_id, connects, closes, observation));
-            }
         }
     }
 
@@ -8590,48 +8590,97 @@ fn finalize_session_with_retry(
     }
 }
 
+fn write_domain_transaction(
+    conn: &mut Connection,
+    updates: &[SqliteDomainUpdate],
+    counters: &SqliteCounters,
+) -> Result<(), SqliteWriteFailure> {
+    counters.prepare_write(conn)?;
+    let tx = conn.transaction()?;
+    {
+        let mut statement = tx.prepare_cached(
+            "UPDATE events SET domain=?1,domain_source=?2,ownership_json=?3,
+             alert=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE alert END,
+             alert_json=COALESCE(alert_json,?4)
+             WHERE run_id=?5 AND observation_id=?6 AND event='connect'",
+        )?;
+        for update in updates {
+            counters.prepare_write(&tx)?;
+            expect_single_row(statement.execute(params![
+                update.domain.as_deref().unwrap_or("unknown"),
+                update.domain_source,
+                update.ownership_json,
+                update.alert_json,
+                update.run_id,
+                update.observation_id,
+            ])?)?;
+        }
+    }
+    counters.prepare_write(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn flush_domain_updates(
+    conn: &mut Connection,
+    updates: &[SqliteDomainUpdate],
+    counters: &SqliteCounters,
+    log_writer: Option<&Arc<LogWriter>>,
+) {
+    let mut previous_busy = None;
+    for attempt in 0..3 {
+        let Err(error) = write_domain_transaction(conn, updates, counters) else {
+            return;
+        };
+        if let SqliteWriteFailure::Database(ref db_error) = error {
+            if matches!(
+                db_error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) && attempt < 2
+            {
+                previous_busy = Some(error.to_string());
+                counters.retry_pause(Duration::from_millis(25 * (attempt + 1)));
+                continue;
+            }
+            // A missing/ambiguous opening or a rejected row must not discard
+            // unrelated corrections. The failed transaction rolled back first.
+            if updates.len() > 1
+                && conn.is_autocommit()
+                && (matches!(db_error, rusqlite::Error::StatementChangedRows(_))
+                    || db_error.sqlite_error_code()
+                        == Some(rusqlite::ErrorCode::ConstraintViolation))
+            {
+                for update in updates {
+                    flush_domain_updates(conn, std::slice::from_ref(update), counters, log_writer);
+                }
+                return;
+            }
+        }
+        counters
+            .metadata_lost
+            .fetch_add(updates.len() as u64, Ordering::Relaxed);
+        let diagnostic = match (error, previous_busy) {
+            (SqliteWriteFailure::ShutdownDeadline, Some(busy)) => {
+                format!("{busy}; {}", SqliteWriteFailure::ShutdownDeadline)
+            }
+            (error, _) => error.to_string(),
+        };
+        counters.failure(
+            format!("sqlite hostname correction failed: {diagnostic}"),
+            log_writer,
+        );
+        return;
+    }
+}
+
+#[cfg(test)]
 fn write_domain_update(
     conn: &mut Connection,
     update: &SqliteDomainUpdate,
     counters: &SqliteCounters,
     log_writer: Option<&Arc<LogWriter>>,
 ) {
-    let mut failure = String::new();
-    for attempt in 0..3 {
-        if let Err(error) = counters.prepare_write(conn) {
-            if !failure.is_empty() {
-                failure.push_str("; ");
-            }
-            failure.push_str(&error.to_string());
-            break;
-        }
-        let result = conn.execute("UPDATE events SET domain=?1,domain_source=?2,ownership_json=?3,alert=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE alert END,alert_json=COALESCE(alert_json,?4) WHERE run_id=?5 AND observation_id=?6 AND event='connect'",
-            params![update.domain.as_deref().unwrap_or("unknown"), update.domain_source, update.ownership_json,
-                update.alert_json, update.run_id, update.observation_id]);
-        match result {
-            Ok(1) => return,
-            Ok(count) => {
-                failure = format!(
-                    "hostname correction expected one socket observation, found {}",
-                    count
-                );
-                break;
-            }
-            Err(error) => {
-                let retryable = matches!(&error, rusqlite::Error::SqliteFailure(code, _) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
-                failure = error.to_string();
-                if !retryable || attempt == 2 {
-                    break;
-                }
-                counters.retry_pause(Duration::from_millis(25 * (attempt + 1)));
-            }
-        }
-    }
-    counters.metadata_lost.fetch_add(1, Ordering::Relaxed);
-    counters.failure(
-        format!("sqlite hostname correction failed: {}", failure),
-        log_writer,
-    );
+    flush_domain_updates(conn, std::slice::from_ref(update), counters, log_writer);
 }
 
 fn publish_session_poll(
@@ -17296,35 +17345,35 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
     let (is_private, ip_version) = ip_flags(event.key.remote_ip);
     let domain = (event.key.socket_kind == SocketKind::Connection)
         .then(|| event.domain.as_deref().unwrap_or("unknown"));
-    let changed = conn.execute(
+    let mut insert = conn.prepare_cached(
         "INSERT INTO events (ts, run_id, event, provider, pid, comm, cmdline, proto, local_ip, local_port, remote_ip, remote_port, domain, domain_source, ancestry_path, remote_is_private, ip_version, duration_ms, alert, retry_count, ownership_json, observation_id, alert_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
-        params![
-            &event.ts,
-            &event.run_id,
-            &event.event,
-            event.provider.label(),
-            event.pid,
-            &event.comm,
-            event.cmdline.as_ref(),
-            proto,
-            event.key.local_ip.to_string(),
-            event.key.local_port as i64,
-            event.key.remote_ip.to_string(),
-            event.key.remote_port as i64,
-            domain,
-            event.domain_source.as_deref(),
-            event.ancestry_path.as_deref(),
-            if is_private { 1 } else { 0 },
-            ip_version,
-            event.duration_ms.map(|v| v as i64),
-            if event.alert { 1 } else { 0 },
-            event.retry_count.map(|v| v as i64),
-            event.ownership_json.as_deref(),
-            event.observation_id.as_deref(),
-            event.alert_json.as_deref(),
-        ],
     )?;
+    let changed = insert.execute(params![
+        &event.ts,
+        &event.run_id,
+        &event.event,
+        event.provider.label(),
+        event.pid,
+        &event.comm,
+        event.cmdline.as_ref(),
+        proto,
+        event.key.local_ip.to_string(),
+        event.key.local_port as i64,
+        event.key.remote_ip.to_string(),
+        event.key.remote_port as i64,
+        domain,
+        event.domain_source.as_deref(),
+        event.ancestry_path.as_deref(),
+        if is_private { 1 } else { 0 },
+        ip_version,
+        event.duration_ms.map(|v| v as i64),
+        if event.alert { 1 } else { 0 },
+        event.retry_count.map(|v| v as i64),
+        event.ownership_json.as_deref(),
+        event.observation_id.as_deref(),
+        event.alert_json.as_deref(),
+    ])?;
     expect_single_row(changed)
 }
 
@@ -24143,6 +24192,64 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unaffected, "test.example.com");
+    }
+
+    #[test]
+    fn hostname_correction_bursts_commit_together_and_isolate_bad_identities() {
+        let mut conn = setup_test_db();
+        let make_event = |id: &str| {
+            let mut event = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::OpenAI);
+            event.observation_id = Some(id.to_string());
+            event
+        };
+        let make_update = |id: &str| SqliteDomainUpdate {
+            run_id: "test-run".to_string(),
+            observation_id: id.to_string(),
+            domain: Some(format!("{id}.test")),
+            domain_source: Some("dns".to_string()),
+            ownership_json: "{}".to_string(),
+            alert_json: None,
+        };
+        let ids = (0..48)
+            .map(|index| format!("flow-{index}"))
+            .collect::<Vec<_>>();
+        let mut openings = ids.iter().map(|id| make_event(id)).collect::<Vec<_>>();
+        openings.extend([
+            make_event("ambiguous"),
+            make_event("ambiguous"),
+            make_event("last"),
+        ]);
+        write_sqlite_batch(&mut conn, &openings).unwrap();
+
+        let commits = Arc::new(AtomicU64::new(0));
+        let recorded = Arc::clone(&commits);
+        conn.commit_hook(Some(move || {
+            recorded.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        let counters = SqliteCounters::default();
+        let updates = ids.iter().map(|id| make_update(id)).collect::<Vec<_>>();
+        flush_domain_updates(&mut conn, &updates, &counters, None);
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        assert!(!counters.outcome().failed);
+
+        let updates = ["missing", "ambiguous", "last"].map(make_update);
+        flush_domain_updates(&mut conn, &updates, &counters, None);
+        let corrected: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE domain=observation_id || '.test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(corrected, 49);
+        let ambiguous: i64 = conn.query_row(
+            "SELECT count(*) FROM events WHERE observation_id='ambiguous' AND domain='test.example.com'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(ambiguous, 2);
+        assert_eq!(counters.outcome().metadata_lost, 2);
+        assert_eq!(counters.outcome().write_lost, 0);
     }
 
     #[test]
