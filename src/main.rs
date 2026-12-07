@@ -1951,7 +1951,10 @@ fn is_secret_flag(token: &str) -> bool {
     if !token.starts_with('-') || token.contains('=') {
         return false;
     }
-    let name = token.trim_start_matches('-').to_ascii_lowercase();
+    let name = token
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('_', "-");
     matches!(
         name.as_str(),
         "api-key"
@@ -1959,15 +1962,14 @@ fn is_secret_flag(token: &str) -> bool {
             | "token"
             | "with-token"
             | "access-token"
-            | "access_token"
-            | "api_key"
+            | "session-token"
+            | "access-key-id"
+            | "secret-access-key"
             | "auth-token"
             | "api-token"
             | "bearer-token"
             | "refresh-token"
-            | "refresh_token"
             | "client-secret"
-            | "client_secret"
             | "oauth2-bearer"
             | "password"
             | "passwd"
@@ -1977,7 +1979,20 @@ fn is_secret_flag(token: &str) -> bool {
             | "secret"
             | "user"
             | "proxy-user"
-    )
+    ) || [
+        "-api-key",
+        "-access-key-id",
+        "-secret-access-key",
+        "-access-token",
+        "-session-token",
+        "-api-token",
+        "-auth-token",
+        "-bearer-token",
+        "-refresh-token",
+        "-client-secret",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
 }
 
 fn looks_like_secret_key(name: &str) -> bool {
@@ -2387,6 +2402,7 @@ fn contains_credential_marker(value: &str) -> bool {
         || contains_credential_json(value)
         || contains_curl_credential(value)
         || value.split_whitespace().any(|word| {
+            let word = word.trim_matches(['\'', '"']);
             let (name, is_assignment) = word
                 .split_once('=')
                 .map_or((word, false), |(name, _)| (name, true));
@@ -2468,8 +2484,8 @@ fn redact_argv<S: AsRef<str>>(argv: &[S], mode: RedactMode) -> String {
     }
 
     let mut out: Vec<String> = Vec::with_capacity(argv.len());
-    let mut i = 0;
-    while i < argv.len() {
+    let mut mask_value = false;
+    for i in 0..argv.len() {
         let token = argv[i].as_ref();
         let basic_auth_pair = matches!(token, "-u" | "-U")
             && argv
@@ -2482,14 +2498,14 @@ fn redact_argv<S: AsRef<str>>(argv: &[S], mode: RedactMode) -> String {
                     .get(i + 1)
                     .is_some_and(|value| sensitive_curl_value(prefix, value.as_ref()))
         });
-        if (is_secret_flag(token) || basic_auth_pair || sensitive_curl_pair) && i + 1 < argv.len() {
-            out.push(token.to_string());
-            out.push(REDACTED_PLACEHOLDER.to_string());
-            i += 2;
-            continue;
-        }
-        out.push(mask_token(token));
-        i += 1;
+        out.push(if mask_value {
+            REDACTED_PLACEHOLDER.to_string()
+        } else {
+            mask_token(token)
+        });
+        // Inspect the original token even when it was masked. An optional
+        // credential flag may be followed immediately by another such flag.
+        mask_value = is_secret_flag(token) || basic_auth_pair || sensitive_curl_pair;
     }
     out.join(" ")
 }
@@ -33077,6 +33093,48 @@ mod tests {
             ),
             "--client-id demo --max-tokens 100"
         );
+    }
+
+    #[test]
+    fn provider_scoped_credentials_are_masked_across_argument_boundaries() {
+        for flag in [
+            "--openai-api-key",
+            "--anthropic_api_key",
+            "--azure-client-secret",
+            "--AWS_SESSION_TOKEN",
+            "--aws-secret-access-key",
+            "--custom-auth-token",
+        ] {
+            let secret = "quiet violet\nsecond line";
+            let argv = ["agent", flag, secret, "--model", "demo"];
+            assert_eq!(
+                redact_argv(&argv, RedactMode::Secrets),
+                format!("agent {flag} <redacted> --model demo")
+            );
+            assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+            assert_eq!(
+                mask_token(&format!("{flag}={secret}")),
+                format!("{flag}=<redacted>")
+            );
+            let wrapped = format!("agent '{flag}' '{secret}'");
+            assert_eq!(mask_token(&wrapped), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_config_text(&wrapped), REDACTED_PLACEHOLDER);
+        }
+        assert_eq!(
+            redact_argv(
+                &["--password", "--openai-api-key", "quiet violet"],
+                RedactMode::Secrets
+            ),
+            "--password <redacted> <redacted>"
+        );
+        let plain = [
+            "agent",
+            "--openai-api-key-file",
+            "key.txt",
+            "--max-tokens",
+            "200",
+        ];
+        assert_eq!(redact_argv(&plain, RedactMode::Secrets), plain.join(" "));
     }
 
     #[test]

@@ -976,6 +976,10 @@ including multiple cookies in one argument. A cookie-file operand such as
 OAuth credential options such as `--client-secret`, `--refresh-token` and
 `--oauth2-bearer` also mask the complete value in both separate and
 `--option=value` forms.
+Provider-qualified credential names such as `--openai-api-key`,
+`--azure-client-secret` and `--aws-session-token` follow the same rule,
+including underscore spellings. A multiline key passed as one argument stays
+masked in its entirety.
 
 When a single argument, match pattern or session name contains several words
 and a recognized credential flag or assignment, masking covers the complete
