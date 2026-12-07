@@ -76,7 +76,7 @@ holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[
                '--json', benign_json,
                '-b', f'sid={fake[35]}; theme=dark', f'--cookie=sid={fake[36]}',
                f"curl -b 'sid={fake[37]}; theme=blue'", '--cookie', 'cookies.txt',
-               '--openai-api-key', fake[38], '--password', '--azure-client-secret', fake[39],
+               '--anthropic-api-key', fake[38], '--password', '--azure-client-secret', fake[39],
                f"agent '--custom_auth_token' '{fake[40]}'",
                '--data-raw=page=one&view=full',
                '--url=https://example.test/path@version',

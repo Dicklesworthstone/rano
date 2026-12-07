@@ -224,7 +224,7 @@ impl FlowKey {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainEvidence {
     pub hostname: Option<String>,
     pub source: Option<DomainSource>,

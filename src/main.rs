@@ -4014,41 +4014,6 @@ fn main() {
             let pid = identity.pid;
 
             seen_keys.insert(key.clone());
-            let new_capture_floor =
-                new_socket_capture_floor(&key, &prior_tcp_inodes, capture_floor, now);
-
-            let mut domain_evidence = match active.get(&key) {
-                Some(info)
-                    if kind != SocketKind::Connection
-                        || (domain_cache.is_none() && (!ptr_enabled || info.domain.is_some())) =>
-                {
-                    info.domain_evidence.clone()
-                }
-                Some(info) => resolve_observed_domain(
-                    &key,
-                    Some(&info.domain_evidence),
-                    domain_cache.as_mut(),
-                    &mut dns_cache,
-                    ptr_enabled,
-                    info.capture_floor,
-                ),
-                None => resolve_observed_domain(
-                    &key,
-                    None,
-                    domain_cache.as_mut(),
-                    &mut dns_cache,
-                    ptr_enabled,
-                    new_capture_floor,
-                ),
-            };
-            if kind != SocketKind::Connection {
-                domain_evidence.scope = "not-applicable";
-            }
-            let domain = domain_evidence.hostname.clone();
-            let domain_source = domain_evidence
-                .source
-                .map(pcap_capture::DomainSource::label);
-            let evidence_json = format_domain_evidence_json(&domain_evidence);
             // An exec can retain the socket, PID, start time and provider. Use
             // the argv from this verified sample for later events in the episode.
             let cmdline = command_lines.observed(identity, meta, args.redact_cmdline);
@@ -4057,6 +4022,23 @@ fn main() {
             let ancestry = ancestry.map(|rendered| Arc::clone(&rendered.labels));
 
             if !active.contains_key(&key) {
+                let new_capture_floor =
+                    new_socket_capture_floor(&key, &prior_tcp_inodes, capture_floor, now);
+                let mut domain_evidence = resolve_observed_domain(
+                    &key,
+                    None,
+                    domain_cache.as_mut(),
+                    &mut dns_cache,
+                    ptr_enabled,
+                    new_capture_floor,
+                );
+                if kind != SocketKind::Connection {
+                    domain_evidence.scope = "not-applicable";
+                }
+                let domain = domain_evidence.hostname.clone();
+                let domain_source = domain_evidence
+                    .source
+                    .map(pcap_capture::DomainSource::label);
                 let observation_id = format!(
                     "{}:{}",
                     run_ctx.run_id,
@@ -4070,7 +4052,7 @@ fn main() {
                     meta.provider_origin,
                     kind,
                     &entry.state,
-                    Some(&evidence_json),
+                    Some(&format_domain_evidence_json(&domain_evidence)),
                     Some(&observation_id),
                 );
 
@@ -4198,10 +4180,20 @@ fn main() {
                 info.last_observed_poll = stats.polls;
                 info.comm.clone_from(&meta.comm);
                 info.cmdline.clone_from(cmdline);
-                info.socket_owners.clone_from(owners);
-                info.socket_state.clone_from(&entry.state);
+                let evidence = (kind == SocketKind::Connection
+                    && (domain_cache.is_some() || (ptr_enabled && info.domain.is_none())))
+                .then(|| {
+                    resolve_observed_domain(
+                        &key,
+                        Some(&info.domain_evidence),
+                        domain_cache.as_mut(),
+                        &mut dns_cache,
+                        ptr_enabled,
+                        info.capture_floor,
+                    )
+                });
                 let association_changed =
-                    apply_domain_evidence(&key, info, domain_evidence, &mut stats);
+                    refresh_held_socket(&key, info, owners, &entry.state, evidence, &mut stats);
                 info.ancestry = ancestry;
                 info.ancestry_path = ancestry_path;
                 if association_changed {
@@ -10823,6 +10815,28 @@ fn resolve_observed_domain(
     evidence
 }
 
+fn refresh_held_socket(
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    owners: &[ProcessIdentity],
+    state: &str,
+    evidence: Option<pcap_capture::DomainEvidence>,
+    stats: &mut Stats,
+) -> bool {
+    let changed = info.socket_owners != owners || info.socket_state != state;
+    if changed {
+        owners.clone_into(&mut info.socket_owners);
+        state.clone_into(&mut info.socket_state);
+    }
+    if let Some(evidence) = evidence.filter(|next| next != &info.domain_evidence) {
+        return apply_domain_evidence(key, info, evidence, stats);
+    }
+    if changed {
+        refresh_ownership_json(key, info);
+    }
+    false
+}
+
 fn apply_domain_evidence(
     key: &ConnKey,
     info: &mut ConnInfo,
@@ -10866,6 +10880,11 @@ fn apply_domain_evidence(
     info.domain.clone_from(&evidence.hostname);
     info.domain_source = source.map(str::to_string);
     info.domain_evidence = evidence;
+    refresh_ownership_json(key, info);
+    changed
+}
+
+fn refresh_ownership_json(key: &ConnKey, info: &mut ConnInfo) {
     info.ownership_json = format_socket_ownership_json(
         key.inode,
         key.process,
@@ -10877,7 +10896,6 @@ fn apply_domain_evidence(
         Some(&format_domain_evidence_json(&info.domain_evidence)),
         Some(&info.observation_id),
     );
-    changed
 }
 
 /// Recover captures delivered after the last socket sample without observing a
@@ -27891,6 +27909,66 @@ mod tests {
             alert_recorded: false,
         };
         (opening, info)
+    }
+
+    #[test]
+    fn held_socket_reuses_ownership_json_and_preserves_changes_in_evidence() {
+        let (opening, mut info) = alert_test_connection();
+        let key = &opening.key;
+        let mut owners = info.socket_owners.clone();
+        let mut stats = Stats::default();
+        refresh_ownership_json(key, &mut info);
+        let initial = info.ownership_json.as_ptr();
+        let same = info.domain_evidence.clone();
+        for evidence in [None, Some(same)] {
+            assert!(!refresh_held_socket(
+                key, &mut info, &owners, "01", evidence, &mut stats
+            ));
+            assert_eq!(initial, info.ownership_json.as_ptr());
+        }
+
+        owners.push(ProcessIdentity {
+            pid: 42042,
+            start_time: 993,
+        });
+        assert!(!refresh_held_socket(
+            key, &mut info, &owners, "08", None, &mut stats
+        ));
+        assert_eq!(info.socket_owners, owners);
+        assert!(info.ownership_json.contains("42042"));
+        assert!(info.ownership_json.contains(r#""kernel_state":"08""#));
+
+        let captured = pcap_capture::DomainEvidence {
+            captured_at: Some(UNIX_EPOCH + Duration::from_secs(123)),
+            ..info.domain_evidence.clone()
+        };
+        assert!(!refresh_held_socket(
+            key,
+            &mut info,
+            &owners,
+            "08",
+            Some(captured),
+            &mut stats
+        ));
+        assert!(info.ownership_json.contains("1970-01-01T00:02:03"));
+        assert!(stats.per_domain.is_empty());
+
+        let named = pcap_capture::DomainEvidence {
+            hostname: Some("api.example".to_string()),
+            source: Some(pcap_capture::DomainSource::Ptr),
+            scope: "reverse-ip",
+            ..Default::default()
+        };
+        assert!(refresh_held_socket(
+            key,
+            &mut info,
+            &owners,
+            "08",
+            Some(named),
+            &mut stats
+        ));
+        assert_eq!(info.domain.as_deref(), Some("api.example"));
+        assert_eq!(stats.per_domain.get("api.example"), Some(&1));
     }
 
     #[test]
