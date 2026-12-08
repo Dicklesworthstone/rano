@@ -663,6 +663,12 @@ retain this full-session value. In `quality.observation`,
 `max_sampled_peak_active` is the largest available measurement across the
 selected sessions, and `sampled_peak_sessions` counts the sessions supplying it.
 
+Time-filtered reports and exports reject a selected archived event with a
+missing timestamp. An undated event could fall on either side of a time bound.
+Unfiltered reports retain it in `unbucketed_events`. A strict time-filtered
+export checks every candidate session before emitting data, including events
+without a run identity.
+
 **Time range formats**
 
 - Relative: `1h`, `24h`, `7d`, `30m`, `1w`

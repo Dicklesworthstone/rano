@@ -12933,13 +12933,6 @@ fn write_export_rows(
     running: &AtomicBool,
 ) -> Result<(), String> {
     let result: Result<(), String> = (|| {
-        ensure_export_running(running)?;
-        if format == ExportFormat::Csv && !no_header {
-            writer
-                .write_all(format_csv_header(fields).as_bytes())
-                .map_err(|error| export_write_error(error, running))?;
-        }
-
         let mut row_count: usize = 0;
         loop {
             ensure_export_running(running)?;
@@ -12949,6 +12942,13 @@ fn write_export_rows(
                     .unwrap_or_else(|| format!("Failed to read row: {error}"))
             })?;
             ensure_export_running(running)?;
+            // The first SQLite step evaluates the chronological sort. Reject an
+            // unorderable selection before publishing even a CSV header.
+            if row_count == 0 && format == ExportFormat::Csv && !no_header {
+                writer
+                    .write_all(format_csv_header(fields).as_bytes())
+                    .map_err(|error| export_write_error(error, running))?;
+            }
             let Some(row) = next else {
                 break;
             };
@@ -13166,17 +13166,9 @@ fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<
     let mut sql = format!("SELECT {} FROM events WHERE 1=1", field_list);
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(ref run_id) = filter.run_id {
+    if let Some(run_id) = &filter.run_id {
         sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
-    }
-    if let Some(ref since) = filter.since {
-        sql.push_str(" AND rano_utc(ts) >= rano_utc(?)");
-        params.push(since.clone());
-    }
-    if let Some(ref until) = filter.until {
-        sql.push_str(" AND rano_utc(ts) < rano_utc(?)");
-        params.push(until.clone());
     }
 
     if !filter.providers.is_empty() {
@@ -13202,6 +13194,13 @@ fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<
         }
     }
 
+    append_time_bounds(
+        &mut sql,
+        &mut params,
+        &filter.since,
+        &filter.until,
+        EVENT_FILTER_TIME,
+    );
     sql.push_str(" ORDER BY rano_utc(ts) ASC, id ASC");
     (sql, params)
 }
@@ -15676,26 +15675,32 @@ struct HourlyActivity {
     providers: BTreeMap<String, i64>,
 }
 
+// NULL propagates through SQLite comparisons and would silently discard a
+// potentially matching event. Like any other unorderable event time, make it
+// trigger the timestamp parser when a window requires a chronological decision.
+const EVENT_FILTER_TIME: &str = "rano_utc(COALESCE(ts,''))";
+
 fn append_report_filter(sql: &mut String, params: &mut Vec<String>, filter: &ReportFilter) {
     if let Some(run_id) = &filter.run_id {
         sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
-    append_time_bounds(sql, params, filter, "rano_utc(ts)");
+    append_time_bounds(sql, params, &filter.since, &filter.until, EVENT_FILTER_TIME);
 }
 
 fn append_time_bounds(
     sql: &mut String,
     params: &mut Vec<String>,
-    filter: &ReportFilter,
+    since: &Option<String>,
+    until: &Option<String>,
     timestamp: &str,
 ) {
-    if let Some(since) = &filter.since {
-        sql.push_str(&format!(" AND {timestamp}>=rano_utc(?)"));
+    if let Some(since) = since {
+        sql.push_str(&format!(" AND {timestamp} >= rano_utc(?)"));
         params.push(since.clone());
     }
-    if let Some(until) = &filter.until {
-        sql.push_str(&format!(" AND {timestamp}<rano_utc(?)"));
+    if let Some(until) = until {
+        sql.push_str(&format!(" AND {timestamp} < rano_utc(?)"));
         params.push(until.clone());
     }
 }
@@ -16637,7 +16642,13 @@ fn query_session_quality_with_alerts(
                 sql.push_str(" AND run_id = ? COLLATE BINARY");
                 params.push(run_id.clone());
             }
-            append_time_bounds(sql, params, filter, ALERT_RECEIPT_TIME);
+            append_time_bounds(
+                sql,
+                params,
+                &filter.since,
+                &filter.until,
+                ALERT_RECEIPT_TIME,
+            );
             sql.push_str("))");
         } else {
             append_report_filter(sql, params, filter);
@@ -16904,18 +16915,7 @@ fn build_summary_query(
     );
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ? COLLATE BINARY");
-        params.push(run_id.clone());
-    }
-    if let Some(ref since) = filter.since {
-        sql.push_str(" AND rano_utc(ts) >= rano_utc(?)");
-        params.push(since.clone());
-    }
-    if let Some(ref until) = filter.until {
-        sql.push_str(" AND rano_utc(ts) < rano_utc(?)");
-        params.push(until.clone());
-    }
+    append_report_filter(&mut sql, &mut params, filter);
 
     (sql, params)
 }
@@ -16962,18 +16962,7 @@ fn build_providers_query(filter: &ReportFilter, endpoint: &str) -> (String, Vec<
     );
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ? COLLATE BINARY");
-        params.push(run_id.clone());
-    }
-    if let Some(ref since) = filter.since {
-        sql.push_str(" AND rano_utc(ts) >= rano_utc(?)");
-        params.push(since.clone());
-    }
-    if let Some(ref until) = filter.until {
-        sql.push_str(" AND rano_utc(ts) < rano_utc(?)");
-        params.push(until.clone());
-    }
+    append_report_filter(&mut sql, &mut params, filter);
 
     sql.push_str(" GROUP BY COALESCE(provider, 'unknown') ORDER BY events DESC, provider ASC");
     (sql, params)
@@ -17038,18 +17027,7 @@ fn build_ancestry_roots_query(
     );
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ? COLLATE BINARY");
-        params.push(run_id.clone());
-    }
-    if let Some(ref since) = filter.since {
-        sql.push_str(" AND rano_utc(ts) >= rano_utc(?)");
-        params.push(since.clone());
-    }
-    if let Some(ref until) = filter.until {
-        sql.push_str(" AND rano_utc(ts) < rano_utc(?)");
-        params.push(until.clone());
-    }
+    append_report_filter(&mut sql, &mut params, filter);
 
     sql.push_str(&format!(
         " GROUP BY root_seg ORDER BY connects DESC, root_seg ASC LIMIT {}",
@@ -17113,18 +17091,7 @@ fn build_domains_query(
     );
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ? COLLATE BINARY");
-        params.push(run_id.clone());
-    }
-    if let Some(ref since) = filter.since {
-        sql.push_str(" AND rano_utc(ts) >= rano_utc(?)");
-        params.push(since.clone());
-    }
-    if let Some(ref until) = filter.until {
-        sql.push_str(" AND rano_utc(ts) < rano_utc(?)");
-        params.push(until.clone());
-    }
+    append_report_filter(&mut sql, &mut params, filter);
 
     sql.push_str(&format!(
         " GROUP BY domain, COALESCE(provider, 'unknown') ORDER BY events DESC, domain ASC, provider ASC LIMIT {}",
@@ -17173,18 +17140,7 @@ fn build_ips_query(filter: &ReportFilter, top: usize, endpoint: &str) -> (String
     );
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(ref run_id) = filter.run_id {
-        sql.push_str(" AND run_id = ? COLLATE BINARY");
-        params.push(run_id.clone());
-    }
-    if let Some(ref since) = filter.since {
-        sql.push_str(" AND rano_utc(ts) >= rano_utc(?)");
-        params.push(since.clone());
-    }
-    if let Some(ref until) = filter.until {
-        sql.push_str(" AND rano_utc(ts) < rano_utc(?)");
-        params.push(until.clone());
-    }
+    append_report_filter(&mut sql, &mut params, filter);
 
     sql.push_str(&format!(
         " GROUP BY remote_ip ORDER BY events DESC, remote_ip ASC LIMIT {}",
@@ -17431,8 +17387,12 @@ fn configure_query_connection(conn: &Connection) -> rusqlite::Result<()> {
         rusqlite::functions::FunctionFlags::SQLITE_UTF8
             | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
         |context| {
-            let value: Option<String> = context.get(0)?;
-            Ok(value.and_then(|value| normalize_utc_timestamp(&value).ok()))
+            let rusqlite::types::ValueRef::Text(bytes) = context.get_raw(0) else {
+                return Ok(None);
+            };
+            Ok(std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|value| normalize_utc_timestamp(value).ok()))
         },
     )
 }
@@ -22648,8 +22608,8 @@ mod tests {
         };
         let (sql, params) = build_summary_query(&filter, true, "event IN ('connect','close')");
         assert!(sql.contains("run_id = ?"));
-        assert!(sql.contains("rano_utc(ts) >= rano_utc(?)"));
-        assert!(sql.contains("rano_utc(ts) < rano_utc(?)"));
+        assert!(sql.contains("rano_utc(COALESCE(ts,'')) >= rano_utc(?)"));
+        assert!(sql.contains("rano_utc(COALESCE(ts,'')) < rano_utc(?)"));
         assert_eq!(
             params,
             vec![
@@ -23372,6 +23332,91 @@ mod tests {
         );
         assert_eq!(summary.peak_unavailable, Some("invalid_event_timestamps"));
         assert_eq!(query_hourly_activity(&conn, &filter).unwrap().1, 1);
+    }
+
+    #[test]
+    fn ranged_history_refuses_missing_event_times_before_certifying_a_selection() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,provider TEXT);
+             CREATE TABLE sessions(run_id TEXT,start_ts TEXT,end_ts TEXT);
+             CREATE TABLE session_sqlite_outcomes(run_id TEXT,observed INTEGER,persisted INTEGER,queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+             CREATE TABLE session_observation_outcomes(run_id TEXT,polls INTEGER,incomplete_polls INTEGER,observation_errors INTEGER,failed INTEGER,pcap_json TEXT,ptr_json TEXT);
+             INSERT INTO sessions VALUES ('clean','2026-01-01','2026-01-03');
+             INSERT INTO session_sqlite_outcomes VALUES ('clean',1,1,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES ('clean',2,0,0,0,NULL,NULL);
+             INSERT INTO events VALUES (1,'2026-01-02','clean','connect','openai'),(2,NULL,NULL,'connect','anthropic');"
+        ).unwrap();
+        let all = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        assert_eq!(
+            query_session_quality(&conn, &all, true)
+                .unwrap()
+                .unidentified_events,
+            1
+        );
+        assert_eq!(query_hourly_activity(&conn, &all).unwrap().1, 1);
+        for (since, until) in [(Some("2026-01-01"), None), (None, Some("2026-01-03"))] {
+            let mut window = ReportFilter {
+                run_id: None,
+                since: since.map(String::from),
+                until: until.map(String::from),
+            };
+            assert!(query_session_quality(&conn, &window, true).is_err());
+            assert!(query_summary(&conn, &window).is_err());
+            let mut export = ExportFilter {
+                run_id: None,
+                since: window.since.clone(),
+                until: window.until.clone(),
+                providers: vec![],
+                domain_patterns: vec![],
+            };
+            let read = |filter: &ExportFilter| -> rusqlite::Result<i64> {
+                let (sql, params) = build_export_query(filter, &["id".into()]);
+                conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))
+            };
+            assert!(read(&export).is_err());
+            let fields = vec!["event".to_string()];
+            let (sql, params) = build_export_query(&export, &fields);
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let mut rows = stmt.query(rusqlite::params_from_iter(params)).unwrap();
+            let mut published = Vec::new();
+            assert!(
+                write_export_rows(
+                    &mut rows,
+                    &fields,
+                    ExportFormat::Csv,
+                    false,
+                    &mut published,
+                    &AtomicBool::new(true)
+                )
+                .is_err()
+            );
+            assert!(published.is_empty());
+            export.providers.push("openai".into());
+            assert_eq!(read(&export).unwrap(), 1);
+            window.run_id = Some("clean".into());
+            query_session_quality(&conn, &window, true)
+                .unwrap()
+                .require_clean("report")
+                .unwrap();
+        }
+        conn.execute("UPDATE events SET ts=x'ff' WHERE id=2", [])
+            .unwrap();
+        assert_eq!(query_hourly_activity(&conn, &all).unwrap().1, 1);
+        assert_eq!(
+            query_summary(&conn, &all).unwrap().peak_unavailable,
+            Some("invalid_event_timestamps")
+        );
+        let bounded = ReportFilter {
+            since: Some("2026-01-01".into()),
+            ..all
+        };
+        assert!(query_session_quality(&conn, &bounded, true).is_err());
     }
 
     #[test]
@@ -28983,8 +29028,8 @@ mod tests {
         };
         let fields = vec!["ts".to_string()];
         let (sql, params) = build_export_query(&filter, &fields);
-        assert!(sql.contains("rano_utc(ts) >= rano_utc(?)"));
-        assert!(sql.contains("rano_utc(ts) < rano_utc(?)"));
+        assert!(sql.contains("rano_utc(COALESCE(ts,'')) >= rano_utc(?)"));
+        assert!(sql.contains("rano_utc(COALESCE(ts,'')) < rano_utc(?)"));
         assert_eq!(params.len(), 2);
     }
 
