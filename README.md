@@ -162,6 +162,12 @@ network namespace, for example `net:[4026532801]`.
 
 During a Linux monitoring session, a failed TCP or UDP table read marks the poll incomplete. Rano retains earlier sockets for that protocol and address family while the observed process generation, selected root and provider attribution still match. If a complete descriptor scan shows that the process released its last fd for a socket, rano retires that observation even while the endpoint table is unavailable. An incomplete descriptor scan preserves uncertain ownership. A confirmed exit, exclusion or attribution change also retires the old observation. These retirements supply neither a measured close duration nor a network retry. Healthy tables continue processing; restored selection cannot create socket observations until their table is readable again. Complete polls resume peak and concurrency checks. The final observation receipt and exit status retain the earlier failure, even after recovery.
 
+A pattern match can become uncertain between reading a process's arguments and
+checking its identity again. Rano marks the poll incomplete when this hides a
+live matching process or its selected descendants, even on their first poll.
+Only verified process metadata can create a socket event. `--no-descendants`
+limits this check to the selected roots.
+
 Selecting a Linux process includes sockets in all its worker threads, including
 threads with independent descriptor tables. A socket shared by several threads
 is counted once for that process, and provider attribution stays with the process.

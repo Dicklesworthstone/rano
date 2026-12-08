@@ -3213,6 +3213,9 @@ struct ProcessSnapshot {
 struct RejectedScopedProcess {
     before: ProcStat,
     after: Option<ProcStat>,
+    // Selection hints only. Arguments sampled across a topology change
+    // must never supply a provider, an exclusion, or event metadata.
+    cmdline: Option<String>,
 }
 
 impl ProcessSnapshot {
@@ -3876,12 +3879,8 @@ fn main() {
             process_exists,
             |stat, meta| process_meta_is_current(stat, meta, read_proc_stat, read_argv),
         );
-        let scope_errors = unobservable_scope_processes(
-            &snapshot,
-            &args.pids,
-            &args.exclude_patterns,
-            process_exists,
-        );
+        let scope_errors =
+            unobservable_monitor_scope(&snapshot, &args, &roots, &excluded, process_exists);
         for (pid, error) in attribution_errors.into_iter().chain(scope_errors) {
             unobservable.insert(pid);
             if unattributable.insert(pid) {
@@ -9552,10 +9551,11 @@ fn preserve_incomplete_table_keys<'a>(
 /// it from the attribution snapshot must not turn missing coverage into a
 /// healthy empty observation. Reconstruct only the earlier selection here;
 /// rejected records never become socket owners or provider evidence.
-fn unobservable_scope_processes(
+fn unobservable_monitor_scope(
     snapshot: &ProcessSnapshot,
-    roots: &[u32],
-    exclude_patterns: &[String],
+    args: &MonitorArgs,
+    current_roots: &[u32],
+    excluded: &HashSet<u32>,
     mut exists: impl FnMut(u32) -> bool,
 ) -> Vec<(u32, String)> {
     if snapshot.rejected_scope.is_empty() {
@@ -9563,17 +9563,30 @@ fn unobservable_scope_processes(
     }
     let mut before = ProcessSnapshot {
         stat: snapshot.stat.clone(),
-        meta: snapshot.meta.clone(),
         ..ProcessSnapshot::default()
     };
+    let mut roots = args.pids.clone();
+    roots.extend_from_slice(current_roots);
+    let patterns: Vec<_> = args.patterns.iter().map(|p| p.to_lowercase()).collect();
     for (&pid, rejected) in &snapshot.rejected_scope {
         before.stat.insert(pid, rejected.before.clone());
+        if !patterns.is_empty() {
+            let comm = rejected.before.comm.to_lowercase();
+            let cmdline = rejected
+                .cmdline
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            if patterns
+                .iter()
+                .any(|pattern| comm.contains(pattern) || cmdline.contains(pattern))
+            {
+                roots.push(pid);
+            }
+        }
     }
-    // A readable exclusion of the requested root or an intermediate parent
-    // also excludes its earlier descendants, even if a leaf's metadata failed.
-    let excluded = excluded_processes(exclude_patterns, &before);
-    let selected = monitored_roots(roots, false, &before, &excluded);
-    let current_selected = monitored_roots(roots, false, snapshot, &excluded);
+    let selected = monitored_roots(&roots, args.no_descendants, &before, excluded);
+    let current_selected = monitored_roots(current_roots, args.no_descendants, snapshot, excluded);
     let mut errors = BTreeMap::new();
     for (pid, root) in selected {
         if current_selected.contains_key(&pid) && !snapshot.rejected_scope.contains_key(&pid) {
@@ -9595,10 +9608,15 @@ fn unobservable_scope_processes(
         // A live descendant can also lose selection when an intermediate
         // parent disappears. Its own readable record does not establish the
         // missing ancestry, even when the parent is definitely gone.
+        let selection = if args.pids.contains(&root.pid) {
+            "requested"
+        } else {
+            "pattern-selected"
+        };
         errors.insert(
             pid,
             format!(
-                "cannot observe selected PID {} under requested PID {}: identity, ancestry or arguments changed or became unreadable during poll",
+                "cannot observe selected PID {} under {selection} PID {}: identity, ancestry or arguments changed or became unreadable during poll",
                 pid, root.pid
             ),
         );
@@ -10265,7 +10283,13 @@ fn populate_process_scope(
                 pid,
                 RejectedScopedProcess {
                     before: expected.clone(),
-                    after: observed.stat.remove(&pid),
+                    after: observed.stat.remove(&pid).or_else(|| {
+                        observed
+                            .rejected_scope
+                            .remove(&pid)
+                            .and_then(|rejected| rejected.after)
+                    }),
+                    cmdline: None,
                 },
             );
             topology.stat.remove(&pid);
@@ -10285,15 +10309,34 @@ fn snapshot_process(
 ) -> Option<u32> {
     let before = read_proc_stat(pid)?;
     let argv = read_argv(pid);
-    let after = read_proc_stat(pid)?;
-    if before != after {
+    record_sampled_process(before, argv, read_proc_stat(pid), matcher, snapshot)
+}
+
+fn record_sampled_process(
+    before: ProcStat,
+    argv: Option<Vec<String>>,
+    after: Option<ProcStat>,
+    matcher: &ProviderMatcher,
+    snapshot: &mut ProcessSnapshot,
+) -> Option<u32> {
+    let pid = before.identity.pid;
+    if after.as_ref() != Some(&before) {
+        snapshot.rejected_scope.insert(
+            pid,
+            RejectedScopedProcess {
+                before,
+                after,
+                cmdline: argv.map(|argv| argv.join(" ")),
+            },
+        );
         return None;
     }
+    snapshot.rejected_scope.remove(&pid);
     if argv.is_none() {
         snapshot.unreadable_arguments.insert(pid);
     }
     Some(record_process(
-        after,
+        before,
         argv.unwrap_or_default(),
         matcher,
         snapshot,
@@ -11346,7 +11389,7 @@ mod darwin_backend {
     use super::{
         NetEntry, ProcStat, ProcessIdentity, ProcessSnapshot, Proto, ProviderMatcher, SocketScan,
         canonicalize_inode_owners, decode_argv, populate_process_scope, process_scope_ids,
-        record_process,
+        record_process, record_sampled_process,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_int;
@@ -11484,30 +11527,21 @@ mod darwin_backend {
     pub(super) fn collect_process_snapshot(matcher: &ProviderMatcher) -> ProcessSnapshot {
         let before = process_table();
         let mut reader = ArgumentReader::new();
-        let arguments: Vec<_> = before.keys().map(|pid| (*pid, reader.read(*pid))).collect();
-        let after = process_table();
+        let arguments: Vec<_> = before
+            .into_iter()
+            .map(|(pid, stat)| (stat, reader.read(pid)))
+            .collect();
+        let mut after = process_table();
         let mut snapshot = ProcessSnapshot::default();
-        if before.is_empty() || after.is_empty() {
+        if arguments.is_empty() || after.is_empty() {
             snapshot.enumeration_error = Some(
                 "cannot enumerate macOS process table; process snapshot unavailable".to_string(),
             );
             return snapshot;
         }
-        for (pid, argv) in arguments {
-            if let Some(stat) = before
-                .get(&pid)
-                .filter(|stat| after.get(&pid) == Some(stat))
-            {
-                if argv.is_none() {
-                    snapshot.unreadable_arguments.insert(pid);
-                }
-                record_process(
-                    stat.clone(),
-                    argv.unwrap_or_default(),
-                    matcher,
-                    &mut snapshot,
-                );
-            }
+        for (stat, argv) in arguments {
+            let current = after.remove(&stat.identity.pid);
+            record_sampled_process(stat, argv, current, matcher, &mut snapshot);
         }
         snapshot
     }
@@ -30572,6 +30606,80 @@ mod tests {
                         "read unselected thread-group leader arguments"
                     );
                 }
+            }
+        }
+    }
+
+    fn unobservable_scope_processes(
+        snapshot: &ProcessSnapshot,
+        pids: &[u32],
+        exclude_patterns: &[String],
+        exists: impl FnMut(u32) -> bool,
+    ) -> Vec<(u32, String)> {
+        let args = MonitorArgs {
+            pids: pids.to_vec(),
+            patterns: Vec::new(),
+            exclude_patterns: exclude_patterns.to_vec(),
+            ..Default::default()
+        };
+        let excluded = excluded_processes(exclude_patterns, snapshot);
+        let roots = find_root_pids(&[], &excluded, pids, snapshot);
+        unobservable_monitor_scope(snapshot, &args, &roots, &excluded, exists)
+    }
+
+    #[test]
+    fn changed_pattern_root_or_worker_marks_only_its_selected_scope_incomplete() {
+        let matcher = ProviderMatcher::default();
+        let fixture = topology_fixture(&[
+            (701, 0, 1, "launcher"),
+            (702, 701, 2, "worker"),
+            (703, 702, 3, "helper"),
+            (704, 0, 4, "unrelated"),
+        ]);
+        for rejected in [701, 702, 704] {
+            let mut snapshot = ProcessSnapshot::default();
+            for (&pid, original) in &fixture.stat {
+                let mut after = original.clone();
+                if pid == rejected {
+                    after.comm = "renamed".into();
+                }
+                let argv = vec![
+                    if pid == 701 {
+                        "agent-marker"
+                    } else {
+                        "ordinary"
+                    }
+                    .into(),
+                ];
+                record_sampled_process(
+                    original.clone(),
+                    Some(argv),
+                    Some(after),
+                    &matcher,
+                    &mut snapshot,
+                );
+            }
+            assert!(!snapshot.meta.contains_key(&rejected));
+            for no_descendants in [false, true] {
+                let args = MonitorArgs {
+                    patterns: vec!["AGENT-MARKER".into()],
+                    no_descendants,
+                    ..Default::default()
+                };
+                let excluded = HashSet::new();
+                let roots = find_root_pids(&args.patterns, &excluded, &[], &snapshot);
+                let missing: Vec<_> =
+                    unobservable_monitor_scope(&snapshot, &args, &roots, &excluded, |_| true)
+                        .into_iter()
+                        .map(|(pid, _)| pid)
+                        .collect();
+                let expected: &[u32] = match (rejected, no_descendants) {
+                    (701, false) => &[701, 702, 703],
+                    (701, true) => &[701],
+                    (702, false) => &[702, 703],
+                    _ => &[],
+                };
+                assert_eq!(missing, expected);
             }
         }
     }
