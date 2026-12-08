@@ -3618,7 +3618,10 @@ fn main() {
     {
         monitor_eprintln!("error: {}", display_text(&error));
         if args.json {
-            monitor_println!("{{\"type\":\"error\",\"message\":\"{}\"}}", escape_json(&error));
+            monitor_println!(
+                "{{\"type\":\"error\",\"message\":\"{}\"}}",
+                escape_json(&error)
+            );
         }
         std::process::exit(1);
     }
@@ -8382,9 +8385,12 @@ fn validate_capture_database(args: &MonitorArgs, input: &Path) -> Result<(), Str
         return Err("cannot identify SQLite journal files for an offline pcap input with a SQLite URI; use a filesystem path for --sqlite".to_string());
     }
     let protected = sqlite_artifact_paths(Path::new(&args.sqlite_path))?;
-    if conflicts_with_monitor_files(input, None, &protected)
-        .map_err(|error| format!("cannot identify offline pcap input {}: {error}", input.display()))?
-    {
+    if conflicts_with_monitor_files(input, None, &protected).map_err(|error| {
+        format!(
+            "cannot identify offline pcap input {}: {error}",
+            input.display()
+        )
+    })? {
         return Err(format!(
             "offline pcap input {} conflicts with the SQLite database or its journal files; choose a separate --sqlite path",
             input.display()
@@ -16148,11 +16154,15 @@ fn read_observation_outcome(
     if !matches!(failed, 0 | 1) {
         return Err(rusqlite::Error::IntegralValueOutOfRange(first + 3, failed));
     }
+    let peak_column = row.as_ref().column_index("sampled_peak_active")?;
     Ok(ObservationOutcome {
         polls: count(0)?,
         incomplete_polls: count(1)?,
         observation_errors: count(2)?,
-        sampled_peak_active: row.get("sampled_peak_active")?,
+        sampled_peak_active: row
+            .get::<_, Option<i64>>(peak_column)?
+            .map(|value| decode_sqlite_count(peak_column, value))
+            .transpose()?,
         failed: failed == 1,
         pcap: row.get(first + 4)?,
         ptr: row.get(first + 5)?,

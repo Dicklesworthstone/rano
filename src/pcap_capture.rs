@@ -9454,12 +9454,26 @@ mod tests {
                 .is_empty()
         );
         assert!(!capture.streams.known_flows.contains(&client));
-        assert_eq!(
+
+        // A client may finish its request direction before the resolver replies.
+        let mut capture = TcpTestCapture::new();
+        let question_end = 2 + 12 + dns_wire_name("terminal.test").len() + 4;
+        let mut query = dns[..question_end].to_vec();
+        query[..2].copy_from_slice(&((question_end - 2) as u16).to_be_bytes());
+        query[4..6].copy_from_slice(&0x0100u16.to_be_bytes());
+        query[8..10].copy_from_slice(&0u16.to_be_bytes());
+        assert!(
             capture
-                .feed(client, (2000, 0, 0x18), &dns, captured, now)
-                .len(),
-            1
+                .feed(client, (1000, 0, 0x11), &query, captured, now)
+                .is_empty()
         );
+        assert!(capture.streams.known_flows.contains(&client));
+        assert!(!capture.streams.known_flows.contains(&server));
+        let messages = capture.feed(server, (2000, 0, 0x18), &dns, captured, now);
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::DnsMapping { hostname, .. }] if hostname == "terminal.test")
+        );
+
         let mut capture = TcpTestCapture::new();
         capture.feed(server, (1000, 0, 0x04), &[], captured, now);
         for flow in [server, client] {
