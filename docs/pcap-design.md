@@ -264,7 +264,7 @@ DNS Response:
 
 ### What to Extract
 
-1. **DNS Responses only** (QR bit = 1)
+1. **DNS responses from a resolver** (UDP or TCP source port 53 and QR bit = 1). Messages sent to port 53 from another port do not supply hostname evidence.
 2. For each A/AAAA record in Answer section:
    - Query name (the original hostname)
    - Resolved IP address

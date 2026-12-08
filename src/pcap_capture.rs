@@ -2367,7 +2367,9 @@ fn handle_transport_packet(
     counters: &CaptureCounters,
 ) {
     let tcp = matches!(packet.proto, TransportProto::Tcp);
-    if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
+    // The response bit alone does not establish the sender's role. Request
+    // traffic still passes through TCP reassembly to bound response ACKs.
+    if packet.src_port == DNS_PORT {
         for response in parse_dns_responses(packet.payload, tcp) {
             for (ip, ttl_seconds) in response.answers {
                 send_mapping(
@@ -6704,14 +6706,14 @@ mod tests {
     #[cfg(feature = "pcap")]
     #[test]
     fn transport_parse_qinq_double_tagged_dns() {
-        // QinQ frame: 802.1ad outer (0x88A8) + 802.1Q inner (0x8100), UDP dst 53
+        // QinQ frame: 802.1ad outer (0x88A8) + 802.1Q inner (0x8100), UDP src 53
         // carrying a valid DNS response. The DNS payload must parse end to end.
         let packet = build_test_stacked_vlan_packet(&[0x88A8, 0x8100]);
         let result = parse_transport_packet(&packet);
         assert!(result.is_some(), "QinQ double-tagged frame should parse");
         let tp = result.unwrap();
         assert!(matches!(tp.proto, TransportProto::Udp));
-        assert_eq!(tp.dst_port, 53);
+        assert_eq!(tp.src_port, 53);
 
         let response = parse_dns_response(tp.payload).expect("DNS payload should parse");
         assert_eq!(response.hostname, "example.com");
@@ -7028,6 +7030,79 @@ mod tests {
             local_port: flow.remote_port,
             remote_ip: flow.local_ip,
             remote_port: flow.local_port,
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn only_resolver_direction_dns_answers_supply_hostname_evidence() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let dns = dns_response_with_records(
+            "resolver.test",
+            1,
+            &[("resolver.test", 1, 60, vec![203, 0, 113, 11])],
+        );
+        let framed = frame_tcp_dns(&[&dns]);
+
+        for (flow, response_direction) in [
+            (client, false),
+            (server, true),
+            (
+                FlowKey {
+                    remote_port: DNS_PORT,
+                    ..server
+                },
+                true,
+            ),
+        ] {
+            let mut capture = TcpTestCapture::new();
+            let datagram = TransportPacket {
+                src_ip: flow.local_ip,
+                dst_ip: flow.remote_ip,
+                src_port: flow.local_port,
+                dst_port: flow.remote_port,
+                proto: TransportProto::Udp,
+                tcp_sequence: 0,
+                tcp_acknowledgement: 0,
+                tcp_flags: 0,
+                payload: &dns,
+            };
+            capture.streams.handle_packet(
+                datagram,
+                captured,
+                now,
+                &capture.sender,
+                &capture.stop,
+                &capture.counters,
+            );
+            let udp: Vec<_> = capture.receiver.try_iter().collect();
+
+            // A self-contained frame before SYN takes the midstream fallback.
+            let midstream = capture.feed(flow, (900, 1001, 0x18), &framed, captured, now);
+            // A captured handshake enables stream reassembly, including split frames.
+            capture.feed(flow, (5000, 1001, 0x12), &[], captured, now);
+            assert!(
+                capture
+                    .feed(flow, (5001, 1001, 0x18), &framed[..10], captured, now)
+                    .is_empty()
+            );
+            let reassembled = capture.feed(flow, (5011, 1001, 0x18), &framed[10..], captured, now);
+            for messages in [udp, midstream, reassembled] {
+                if response_direction {
+                    assert!(
+                        matches!(messages.as_slice(), [PcapMsg::DnsMapping { hostname, ttl_seconds:60, .. }] if hostname == "resolver.test")
+                    );
+                } else {
+                    assert!(messages.is_empty(), "toward the resolver: {messages:?}");
+                }
+            }
+            assert_eq!(
+                capture.counters.snapshot().mappings,
+                if response_direction { 3 } else { 0 }
+            );
         }
     }
 
@@ -9984,7 +10059,7 @@ mod tests {
 
     #[cfg(feature = "pcap")]
     /// Build an Ethernet frame with the given stack of VLAN tag ethertypes
-    /// (outermost first), carrying IPv4/UDP dst 53 with a minimal DNS response.
+    /// (outermost first), carrying IPv4/UDP src 53 with a minimal DNS response.
     fn build_test_stacked_vlan_packet(tag_ethertypes: &[u16]) -> Vec<u8> {
         let dns_payload: &[u8] = &[
             0x12, 0x34, // ID
@@ -10029,9 +10104,9 @@ mod tests {
         packet.extend_from_slice(&[10, 0, 0, 1]);
         packet.extend_from_slice(&[10, 0, 0, 2]);
 
-        // UDP header with dst port 53 (DNS)
-        packet.extend_from_slice(&(1234u16).to_be_bytes());
+        // DNS response from the resolver to the client
         packet.extend_from_slice(&(53u16).to_be_bytes());
+        packet.extend_from_slice(&(1234u16).to_be_bytes());
         packet.extend_from_slice(&(udp_len as u16).to_be_bytes());
         packet.extend_from_slice(&[0x00, 0x00]); // checksum
 
