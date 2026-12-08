@@ -2636,6 +2636,7 @@ struct ObservationOutcome {
     polls: u64,
     incomplete_polls: u64,
     observation_errors: u64,
+    sampled_peak_active: Option<u64>,
     failed: bool,
     pcap: Option<String>,
     ptr: Option<String>,
@@ -2647,6 +2648,8 @@ impl ObservationOutcome {
             polls: stats.polls,
             incomplete_polls: stats.incomplete_polls,
             observation_errors: stats.observation_errors,
+            sampled_peak_active: (stats.polls > stats.incomplete_polls)
+                .then_some(stats.peak_active),
             failed: stats.incomplete_polls > 0
                 || stats.observation_errors > 0
                 || stats
@@ -2667,10 +2670,12 @@ impl ObservationOutcome {
 
     fn json(&self) -> String {
         format!(
-            "{{\"polls\":{},\"incomplete_polls\":{},\"observation_errors\":{},\"failed\":{},\"pcap\":{},\"ptr\":{}}}",
+            "{{\"polls\":{},\"incomplete_polls\":{},\"observation_errors\":{},\"sampled_peak_active\":{},\"failed\":{},\"pcap\":{},\"ptr\":{}}}",
             self.polls,
             self.incomplete_polls,
             self.observation_errors,
+            self.sampled_peak_active
+                .map_or_else(|| "null".to_string(), |count| count.to_string()),
             self.failed,
             self.pcap.as_deref().unwrap_or("null"),
             self.ptr.as_deref().unwrap_or("null")
@@ -16068,6 +16073,7 @@ fn read_observation_outcome(
         polls: count(0)?,
         incomplete_polls: count(1)?,
         observation_errors: count(2)?,
+        sampled_peak_active: row.get("sampled_peak_active")?,
         failed: failed == 1,
         pcap: row.get(first + 4)?,
         ptr: row.get(first + 5)?,
@@ -16205,14 +16211,26 @@ fn validate_observation_health_json(
     Ok(declared_failure)
 }
 
+// Legacy catalogs have no measurement. Even a reconstructed zero cannot
+// establish which endpoint count a complete poll actually sampled.
+fn sampled_peak_column(conn: &Connection) -> Result<&'static str, String> {
+    Ok(if column_exists(conn, "sessions", "sampled_peak_active")? {
+        "s.sampled_peak_active"
+    } else {
+        "NULL"
+    })
+}
+
 fn query_observation_outcome(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Option<ObservationOutcome>, String> {
+    let peak = sampled_peak_column(conn)?;
     let outcome = conn
         .query_row(
-            "SELECT polls,incomplete_polls,observation_errors,failed,pcap_json,ptr_json \
-             FROM session_observation_outcomes WHERE run_id = ? COLLATE BINARY",
+            &format!("SELECT o.polls,o.incomplete_polls,o.observation_errors,o.failed,o.pcap_json,o.ptr_json, \
+             {peak} AS sampled_peak_active FROM session_observation_outcomes o \
+             JOIN sessions s ON s.run_id = o.run_id COLLATE BINARY WHERE o.run_id = ? COLLATE BINARY"),
             [run_id],
             |row| read_observation_outcome(row, 0),
         )
@@ -16236,6 +16254,7 @@ fn validate_observation_outcome(
         failed |= validate_observation_health_json(conn, json, "ptr")?;
     }
     if outcome.incomplete_polls > outcome.polls
+        || (outcome.sampled_peak_active.is_some() && outcome.polls == outcome.incomplete_polls)
         || outcome.observation_errors < outcome.incomplete_polls
         || outcome.failed != failed
     {
@@ -16331,6 +16350,7 @@ struct ReportQuality {
     sqlite_failed: u64,
     sqlite: SqliteOutcome,
     observation_accounted: u64,
+    sampled_peak_sessions: u64,
     observation_failed: u64,
     observation: ObservationOutcome,
 }
@@ -16360,7 +16380,7 @@ impl ReportQuality {
 
     fn json(&self) -> String {
         format!(
-            "{{\"state\":\"{}\",\"scope\":\"full_sessions_overlapping_selection\",\"sessions\":{},\"degraded_sessions\":{},\"unknown_sessions\":{},\"unfinished_sessions\":{},\"legacy_sessions\":{},\"unidentified_events\":{},\"sqlite\":{{\"accounted_sessions\":{},\"unavailable_sessions\":{},\"failed_sessions\":{},\"observed\":{},\"persisted\":{},\"queue_lost\":{},\"write_lost\":{},\"metadata_lost\":{}}},\"observation\":{{\"accounted_sessions\":{},\"unavailable_sessions\":{},\"failed_sessions\":{},\"polls\":{},\"incomplete_polls\":{},\"observation_errors\":{}}}}}",
+            "{{\"state\":\"{}\",\"scope\":\"full_sessions_overlapping_selection\",\"sessions\":{},\"degraded_sessions\":{},\"unknown_sessions\":{},\"unfinished_sessions\":{},\"legacy_sessions\":{},\"unidentified_events\":{},\"sqlite\":{{\"accounted_sessions\":{},\"unavailable_sessions\":{},\"failed_sessions\":{},\"observed\":{},\"persisted\":{},\"queue_lost\":{},\"write_lost\":{},\"metadata_lost\":{}}},\"observation\":{{\"accounted_sessions\":{},\"unavailable_sessions\":{},\"failed_sessions\":{},\"polls\":{},\"incomplete_polls\":{},\"observation_errors\":{},\"sampled_peak_sessions\":{},\"max_sampled_peak_active\":{}}}}}",
             self.state(),
             self.sessions,
             self.degraded_sessions,
@@ -16382,6 +16402,10 @@ impl ReportQuality {
             self.observation.polls,
             self.observation.incomplete_polls,
             self.observation.observation_errors,
+            self.sampled_peak_sessions,
+            self.observation
+                .sampled_peak_active
+                .map_or_else(|| "null".to_string(), |count| count.to_string()),
         )
     }
 
@@ -16396,6 +16420,7 @@ impl ReportQuality {
                 "    observed={} persisted={} queue_lost={} write_lost={} metadata_lost={}\n",
                 "  Observation final accounting: available={}, unavailable={}, failed={}\n",
                 "    polls={} incomplete_polls={} observation_errors={}\n",
+                "    Maximum sampled active connections: {} (complete-poll measurements in {} sessions)\n",
             ),
             self.state(),
             self.sessions,
@@ -16418,6 +16443,10 @@ impl ReportQuality {
             self.observation.polls,
             self.observation.incomplete_polls,
             self.observation.observation_errors,
+            self.observation
+                .sampled_peak_active
+                .map_or_else(|| "unavailable".to_string(), |count| count.to_string()),
+            self.sampled_peak_sessions,
         )
     }
 }
@@ -16664,8 +16693,9 @@ fn query_session_quality_with_alerts(
     } else {
         String::new()
     };
+    let peak = sampled_peak_column(conn)?;
     sql.push_str(&format!(
-        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_counts} FROM chosen"
+        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_counts},{peak} AS sampled_peak_active FROM chosen"
     ));
     if verify_retained_rows {
         sql.push_str(" LEFT JOIN retained ON retained.run_id=chosen.run_id COLLATE BINARY");
@@ -16757,6 +16787,11 @@ fn query_session_quality_with_alerts(
                 format!("Invalid quality accounting for session '{run_id}': {error}")
             })?;
             add_quality_count(&mut quality.observation_accounted, 1)?;
+            if let Some(peak) = outcome.sampled_peak_active {
+                add_quality_count(&mut quality.sampled_peak_sessions, 1)?;
+                quality.observation.sampled_peak_active =
+                    Some(peak.max(quality.observation.sampled_peak_active.unwrap_or(0)));
+            }
             add_quality_count(&mut quality.observation_failed, u64::from(outcome.failed))?;
             for (total, count) in [
                 (&mut quality.observation.polls, outcome.polls),
@@ -17240,6 +17275,7 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "sessions", "network_namespace", "TEXT")?;
     ensure_column(conn, "sessions", "last_poll_ts", "TEXT")?;
     ensure_column(conn, "sessions", "active_at_poll", "INTEGER")?;
+    ensure_column(conn, "sessions", "sampled_peak_active", "INTEGER")?;
     ensure_column(conn, "sessions", "poll_valid", "INTEGER")?;
     let endpoint = endpoint_event_predicate(true, true, true);
     let unknown = unclassified_close_predicate(true, true, true);
@@ -17398,8 +17434,8 @@ fn finalize_session(
     let end_ts = now_rfc3339();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3 WHERE run_id = ?4 COLLATE BINARY",
-        params![end_ts, count(connects)?, count(closes)?, run_id],
+        "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3, sampled_peak_active = ?5 WHERE run_id = ?4 COLLATE BINARY",
+        params![end_ts, count(connects)?, count(closes)?, run_id, observation.sampled_peak_active.map(count).transpose()?],
     )?;
     expect_single_row(changed)?;
     let changed = tx.execute(
@@ -22980,6 +23016,99 @@ mod tests {
                 summary.duration_samples
             ),
             (Some(0.0), Some(0), 1)
+        );
+    }
+
+    #[test]
+    fn reports_retain_complete_poll_peaks_independently_of_event_order() {
+        let mut conn = setup_test_db();
+        for (run, polls, incomplete, peak) in [
+            ("swapped", 3, 1, 1),
+            ("empty", 1, 0, 0),
+            ("partial", 1, 1, 7),
+        ] {
+            let mut ctx = RunContext::new(&MonitorArgs::default(), "off", None);
+            ctx.run_id = run.to_string();
+            insert_session(&mut conn, &ctx).unwrap();
+            let (mut connects, mut closes) = (0, 0);
+            if run == "swapped" {
+                // The monitor writes the new endpoint before retiring the old
+                // endpoint in the same poll. They never coexisted in a sample.
+                let mut events = Vec::new();
+                for (ts, kind) in [
+                    ("2026-01-01", "connect"),
+                    ("2026-01-02", "connect"),
+                    ("2026-01-02", "close"),
+                ] {
+                    let mut event = create_test_event(ts, kind, Provider::OpenAI);
+                    event.run_id = run.to_string();
+                    events.push(event);
+                }
+                write_sqlite_batch(&mut conn, &events).unwrap();
+                (connects, closes) = (2, 1);
+            }
+            let stats = Stats {
+                polls,
+                incomplete_polls: incomplete,
+                observation_errors: incomplete,
+                peak_active: peak,
+                ..Stats::default()
+            };
+            finalize_session(
+                &mut conn,
+                run,
+                connects,
+                closes,
+                &SqliteOutcome {
+                    observed: connects + closes,
+                    persisted: connects + closes,
+                    ..SqliteOutcome::default()
+                },
+                &ObservationOutcome::from_stats(&stats),
+            )
+            .unwrap();
+        }
+        let filter = ReportFilter {
+            run_id: Some("swapped".into()),
+            since: Some("2026-01-02".into()),
+            until: None,
+        };
+        assert_eq!(query_summary(&conn, &filter).unwrap().peak_active, Some(2));
+        for (run, expected) in [("swapped", Some(1)), ("empty", Some(0)), ("partial", None)] {
+            let outcome = query_session(&conn, run)
+                .unwrap()
+                .unwrap()
+                .observation
+                .unwrap();
+            assert_eq!(outcome.sampled_peak_active, expected);
+        }
+        let all = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+        };
+        let quality = query_session_quality(&conn, &all, true).unwrap();
+        assert_eq!(quality.sampled_peak_sessions, 2);
+        assert_eq!(quality.observation.sampled_peak_active, Some(1));
+        conn.execute(
+            "UPDATE sessions SET sampled_peak_active=0 WHERE run_id='partial'",
+            [],
+        )
+        .unwrap();
+        assert!(query_session_quality(&conn, &all, false).is_err());
+        conn.execute("ALTER TABLE sessions DROP COLUMN sampled_peak_active", [])
+            .unwrap();
+        let legacy = query_session_quality(&conn, &all, true).unwrap();
+        assert_eq!(legacy.sampled_peak_sessions, 0);
+        assert_eq!(legacy.observation.sampled_peak_active, None);
+        assert_eq!(
+            query_session(&conn, "swapped")
+                .unwrap()
+                .unwrap()
+                .observation
+                .unwrap()
+                .sampled_peak_active,
+            None
         );
     }
 

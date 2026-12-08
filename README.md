@@ -645,6 +645,16 @@ Connection counts, durations, peaks, endpoint rankings and ancestry connection c
 
 `summary.peak_active` reconstructs the stored connect/close ledger in UTC timestamp and event-ID order, carrying earlier history into a selected window. Aggregate reports take the maximum per session; they never add separate observers together. This event-order peak can differ from the monitor's reconciled poll-boundary peak and cannot recover connections missed by polling. Missing opening history, invalid timestamps, absent run identity or event ordering, and windows with no endpoint events produce a typed `peak_unavailable_reason`. Unfiltered reports count malformed-time rows in `unbucketed_events`; time-filtered queries refuse timestamps they cannot order. The filtered connect-close balance is historical arithmetic and can be negative when a window contains only closes.
 
+Finalized session reports also include `session.observation.sampled_peak_active`,
+the highest number of active peer connections measured at the end of a complete
+poll. Replacing a connection within one poll can produce two adjacent opening
+records before the old close record, yet the sampled peak can remain one. A
+complete poll with zero connections measures zero. An archive that predates this
+measurement, or a run with no complete poll, has no measured peak. Time filters
+retain this full-session value. In `quality.observation`,
+`max_sampled_peak_active` is the largest available measurement across the
+selected sessions, and `sampled_peak_sessions` counts the sessions supplying it.
+
 **Time range formats**
 
 - Relative: `1h`, `24h`, `7d`, `30m`, `1w`
