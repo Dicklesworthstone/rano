@@ -443,6 +443,14 @@ with `--no-dns`) and ends with a nonzero status while preserving valid socket
 observations. Offline EOF is successful completion; truncated-file read errors
 are failures. Queue delivery/drain counters describe parsed messages, not a
 guarantee that every message contains unexpired hostname evidence.
+
+When replaying `RANO_PCAP_FILE`, choose a separate filesystem path for the
+SQLite history. Rano checks the database and its WAL, shared-memory and
+rollback-journal files before opening outputs. It rejects a collision even
+through a symbolic link or hard link, including when the input is invalid
+and capture would otherwise fall back. Use a filesystem path or `:memory:`
+for `--sqlite` during offline replay, or select `--no-sqlite`.
+
 DNS-over-TCP capture processes coalesced replies and can reassemble length prefixes
 and message bodies split across TCP segments after an observed SYN. TLS capture
 can likewise assemble the first visible ClientHello across consecutive TLS records

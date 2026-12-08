@@ -182,7 +182,7 @@ with (root / 'holder.stderr').open('w') as errors:
             holder.wait(timeout=5)
 PY
 
-e2e_section "Offline capture inputs survive conflicting file logs"
+e2e_section "Offline capture inputs survive conflicting log and SQLite paths"
 python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "offline input/log protection failed; inspect retained fixtures"
 import hashlib
 import json
@@ -190,6 +190,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -264,6 +265,40 @@ refused('trimmed-input', ['--domain-mode', 'pcap'], f' \t{capture}\n ', capture,
 invalid = root / 'invalid.pcap'
 invalid.write_bytes(b'not a pcap file\x00preserve these exact bytes\n')
 refused('invalid-input-fallback', ['--pcap'], str(invalid), invalid, invalid)
+
+# SQLite may truncate a hard-linked WAL or SHM file and remove any of its
+# journal files during ordinary startup/recovery. Use a saved, closed archive
+# so even the no-log case exercises the real monitor's SQLite startup path.
+for suffix in ['', '-wal', '-shm', '-journal']:
+    for alias in ['direct', 'symlink', 'hardlink']:
+        case = root / ('database' + suffix + '-' + alias)
+        case.mkdir()
+        database = case / 'history.sqlite'
+        with sqlite3.connect(database) as seed:
+            seed.execute('PRAGMA journal_mode=WAL').fetchone()
+            seed.execute('CREATE TABLE witness(value)')
+        seed.close()
+        artifact = Path(str(database) + suffix)
+        if suffix:
+            artifact.write_bytes(capture_bytes)
+        source = artifact
+        if alias != 'direct':
+            source = case / 'input.pcap'
+            if alias == 'hardlink':
+                os.link(artifact, source)
+            else:
+                source.symlink_to(artifact.name)
+        before = {p: p.read_bytes() for p in [source, artifact, database]}
+        result = subprocess.run([binary, '--no-config', '--pcap', '--once', '--no-dns',
+                                 '--json', '--no-banner', '--sqlite', str(database),
+                                 '--no-descendants', '--pid', str(os.getpid())],
+                                env=dict(os.environ, RANO_PCAP_FILE=str(source)),
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0 and 'offline pcap input' in result.stderr, (case, result)
+        records = list(map(json.loads, result.stdout.splitlines()))
+        assert any(r.get('type') == 'error' for r in records) and all('summary' not in r for r in records)
+        assert all(path.read_bytes() == original for path, original in before.items()), case
+print('PASS SQLite database, WAL, SHM and rollback-journal conflicts preserve every input byte', flush=True)
 
 holder_source = '''import json,os,socket,sys
 listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()

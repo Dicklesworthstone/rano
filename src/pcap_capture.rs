@@ -10,8 +10,6 @@ use std::time::{Duration, SystemTime};
 #[cfg(feature = "pcap")]
 use std::collections::HashSet;
 #[cfg(feature = "pcap")]
-use std::env;
-#[cfg(feature = "pcap")]
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(feature = "pcap")]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -1155,14 +1153,19 @@ pub struct PcapOptions {
     pub interface: Option<String>,
 }
 
+pub fn offline_capture_path() -> Option<std::path::PathBuf> {
+    std::env::var("RANO_PCAP_FILE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 #[cfg(feature = "pcap")]
 pub fn start_pcap_capture(options: PcapOptions) -> Result<PcapHandle, String> {
     use pcap::{Capture, Device};
 
-    let offline_path = env::var("RANO_PCAP_FILE")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let offline_path = offline_capture_path();
 
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));

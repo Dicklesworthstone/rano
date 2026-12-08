@@ -3610,6 +3610,15 @@ fn main() {
     }
 
     let args = cli.monitor;
+    if let Some(input) = requested_capture_input(&args)
+        && let Err(error) = validate_capture_database(&args, &input)
+    {
+        monitor_eprintln!("error: {}", display_text(&error));
+        if args.json {
+            monitor_println!("{{\"type\":\"error\",\"message\":\"{}\"}}", escape_json(&error));
+        }
+        std::process::exit(1);
+    }
     let (network_namespace, mut present_ipv6) = args
         .pid_netns
         .then(|| enter_pid_network_namespace(args.pids[0]))
@@ -8202,15 +8211,7 @@ fn open_log_writer(
 
     // Protect the requested input even if capture later falls back to PTR.
     // Keep the same whitespace/empty-value handling as start_pcap_capture.
-    let capture_input = if args.pcap || matches!(args.domain_mode, DomainMode::Pcap) {
-        env::var("RANO_PCAP_FILE")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    } else {
-        None
-    };
+    let capture_input = requested_capture_input(args);
 
     // A directory promises one file per run. PID/time identities make ordinary
     // names distinct; exclusive creation is still required for clock rollback,
@@ -8339,8 +8340,27 @@ fn validate_monitor_log_destination(
                 .to_string(),
         );
     }
-    let database = resolve_monitor_sink_path(Path::new(&args.sqlite_path))
-        .map_err(|error| format!("cannot identify SQLite log protection path: {error}"))?;
+    let protected = sqlite_artifact_paths(Path::new(&args.sqlite_path))?;
+    validate_monitor_log_paths(
+        args,
+        path,
+        opened,
+        &protected,
+        "SQLite database or journal files",
+    )
+}
+
+fn requested_capture_input(args: &MonitorArgs) -> Option<PathBuf> {
+    if args.pcap || args.domain_mode == DomainMode::Pcap {
+        pcap_capture::offline_capture_path()
+    } else {
+        None
+    }
+}
+
+fn sqlite_artifact_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let database = resolve_monitor_sink_path(path)
+        .map_err(|error| format!("cannot identify SQLite database path: {error}"))?;
     let mut protected = vec![database.clone()];
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name = database.as_os_str().to_os_string();
@@ -8350,13 +8370,28 @@ fn validate_monitor_log_destination(
                 .map_err(|error| format!("cannot identify SQLite journal path: {error}"))?,
         );
     }
-    validate_monitor_log_paths(
-        args,
-        path,
-        opened,
-        &protected,
-        "SQLite database or journal files",
-    )
+    Ok(protected)
+}
+
+/// Opening a SQLite archive can truncate or unlink its journal files even if
+/// the capture is already open for reading. Check before starting either sink.
+fn validate_capture_database(args: &MonitorArgs, input: &Path) -> Result<(), String> {
+    if args.no_sqlite || args.sqlite_path.is_empty() || args.sqlite_path == ":memory:" {
+        return Ok(());
+    }
+    if args.sqlite_path.starts_with("file:") {
+        return Err("cannot identify SQLite journal files for an offline pcap input with a SQLite URI; use a filesystem path for --sqlite".to_string());
+    }
+    let protected = sqlite_artifact_paths(Path::new(&args.sqlite_path))?;
+    if conflicts_with_monitor_files(input, None, &protected)
+        .map_err(|error| format!("cannot identify offline pcap input {}: {error}", input.display()))?
+    {
+        return Err(format!(
+            "offline pcap input {} conflicts with the SQLite database or its journal files; choose a separate --sqlite path",
+            input.display()
+        ));
+    }
+    Ok(())
 }
 
 fn validate_monitor_log_paths(
@@ -8372,11 +8407,8 @@ fn validate_monitor_log_paths(
             path.display()
         )
     };
-    let destination = resolve_monitor_sink_path(path)
-        .map_err(|error| format!("cannot resolve requested log {}: {error}", path.display()))?;
-    if protected
-        .iter()
-        .any(|source| destination.starts_with(source))
+    if conflicts_with_monitor_files(path, opened, protected)
+        .map_err(|error| format!("cannot identify requested log {}: {error}", path.display()))?
     {
         return Err(refused());
     }
@@ -8388,6 +8420,18 @@ fn validate_monitor_log_paths(
                 return Err(refused());
             }
         }
+    }
+    Ok(())
+}
+
+fn conflicts_with_monitor_files(
+    path: &Path,
+    opened: Option<&fs::File>,
+    protected: &[PathBuf],
+) -> io::Result<bool> {
+    let resolved = resolve_monitor_sink_path(path)?;
+    if protected.iter().any(|source| resolved.starts_with(source)) {
+        return Ok(true);
     }
     #[cfg(unix)]
     {
@@ -8402,7 +8446,7 @@ fn validate_monitor_log_paths(
                 for source in protected {
                     match fs::metadata(source) {
                         Ok(input) if input.dev() == output.dev() && input.ino() == output.ino() => {
-                            return Err(refused());
+                            return Ok(true);
                         }
                         Ok(_) => {}
                         Err(error)
@@ -8410,21 +8454,17 @@ fn validate_monitor_log_paths(
                                 error.kind(),
                                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                             ) => {}
-                        Err(error) => {
-                            return Err(format!(
-                                "cannot identify protected {description}: {error}"
-                            ));
-                        }
+                        Err(error) => return Err(error),
                     }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && opened.is_none() => {}
-            Err(error) => return Err(format!("cannot identify requested log: {error}")),
+            Err(error) => return Err(error),
         }
     }
     #[cfg(not(unix))]
     let _ = opened;
-    Ok(())
+    Ok(false)
 }
 
 fn start_sqlite_writer(
