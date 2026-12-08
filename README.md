@@ -470,7 +470,10 @@ fallback stops for the rest of the capture, while observed SYNs can still establ
 streams. A separate history of up to 4096 observed directions restricts queueing
 to the first observed epoch. Replacement, retired or previously observed tuples
 retain ordered processing; history exhaustion disables new queue grants while
-existing eligible streams may finish. Rejected payloads and discarded unfinished
+existing eligible streams may finish. If a replacement TLS connection's server
+handshake was missed, ClientHello pieces must agree on the peer acknowledgement.
+With a captured server handshake, observed contiguous response bytes can support
+acknowledgement changes up to and including the server's FIN. Rejected payloads and discarded unfinished
 buffers, including pending-only streams at shutdown, are counted in
 `rejected_frames`. These limits are separate from the DNS/SNI cache controlled by
 `--pcap-cache-max`.
