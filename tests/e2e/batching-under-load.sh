@@ -395,7 +395,7 @@ def until(predicate, monitor, description):
         time.sleep(0.02)
     raise AssertionError(f'no {description}; fixtures retained')
 
-for name in ['normal50', 'abort', 'ignore', 'finalize', 'ignore_finalize', 'unavailable_db', 'unavailable_file', 'full_file', 'queue_saturation']:
+for name in ['normal50', 'abort', 'ignore', 'discard_after_insert', 'finalize', 'ignore_finalize', 'unavailable_db', 'unavailable_file', 'full_file', 'queue_saturation']:
     case = root / name
     case.mkdir()
     count = 50 if name in ['normal50', 'queue_saturation'] else 1
@@ -410,6 +410,10 @@ for name in ['normal50', 'abort', 'ignore', 'finalize', 'ignore_finalize', 'unav
         conn.execute("CREATE TRIGGER force_abort BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'forced E2E batch failure'); END")
     if name == 'ignore':
         conn.execute("CREATE TRIGGER ignore_event BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END")
+    if name == 'discard_after_insert':
+        # SQLite reports one changed row to the INSERT caller even though the
+        # row no longer exists at commit. The writer must reject this mutation.
+        conn.execute("CREATE TRIGGER discard_event AFTER INSERT ON events BEGIN DELETE FROM events WHERE id=NEW.id; END")
     if name == 'finalize':
         conn.execute("CREATE TRIGGER force_finalize BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'forced E2E finalize failure'); END")
     if name == 'ignore_finalize':
@@ -463,8 +467,10 @@ for name in ['normal50', 'abort', 'ignore', 'finalize', 'ignore_finalize', 'unav
             assert not accounting['failed'] and not summary['log_failed'], 'normal sink reported failure'
         else:
             assert code != 0, 'failed sink reported success'
-        if name in ['abort', 'ignore', 'unavailable_db']:
+        if name in ['abort', 'ignore', 'discard_after_insert', 'unavailable_db']:
             assert persisted == 0 and accounting['write_lost'] == 2 and accounting['failed'], 'failed writes disappeared'
+        if name == 'discard_after_insert':
+            assert 'triggers or cascades' in accounting['error'], 'missing history protection diagnostic'
         if name == 'finalize':
             assert persisted == 2 and accounting['failed'] and 'forced E2E finalize failure' in accounting['error'], 'finalization error disappeared'
         if name == 'ignore_finalize':
@@ -473,7 +479,7 @@ for name in ['normal50', 'abort', 'ignore', 'finalize', 'ignore_finalize', 'unav
             assert accounting['queue_lost'] > 0 and accounting['failed'], 'queue loss not exercised'
         if name == 'full_file':
             assert persisted == 2 and summary['log_failed'], 'file write error disappeared'
-        if name in ['normal50', 'abort', 'ignore', 'full_file', 'finalize', 'ignore_finalize']:
+        if name in ['normal50', 'abort', 'ignore', 'discard_after_insert', 'full_file', 'finalize', 'ignore_finalize']:
             run_id = conn.execute('SELECT run_id FROM sessions ORDER BY rowid DESC LIMIT 1').fetchone()[0]
             report = subprocess.run([binary, 'report', '--sqlite', str(database), '--run-id', run_id,
                                      '--json'], check=True, capture_output=True, text=True)

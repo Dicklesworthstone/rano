@@ -8565,6 +8565,49 @@ fn start_sqlite_writer(
     })
 }
 
+/// SQLite's changes() excludes writes performed by triggers. An INSERT can
+/// report one change even if an AFTER trigger immediately deletes the row.
+/// Guard the writer connection at statement preparation, including automatic
+/// re-preparation after a schema change. No per-event reads or retained IDs.
+fn protect_sqlite_history(conn: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    conn.authorizer(Some(|context: AuthContext<'_>| {
+        let table = match context.action {
+            // This writer never deletes. Foreign-key cascades can reach the
+            // authorizer without a trigger name, even from a nested trigger.
+            AuthAction::Delete { table_name } => table_name,
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. }
+                if context.accessor.is_some() =>
+            {
+                table_name
+            }
+            _ => return Authorization::Allow,
+        };
+        if [
+            "events",
+            "sessions",
+            "session_sqlite_outcomes",
+            "session_observation_outcomes",
+        ]
+        .iter()
+        .any(|protected| table.eq_ignore_ascii_case(protected))
+        {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))
+}
+
+fn sqlite_write_diagnostic(error: &rusqlite::Error) -> String {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) {
+        format!("{error}; check for triggers or cascades that modify rano history tables")
+    } else {
+        error.to_string()
+    }
+}
+
 fn sqlite_writer_loop(
     sqlite_path: String,
     run_ctx: RunContext,
@@ -8588,8 +8631,16 @@ fn sqlite_writer_loop(
         return;
     }
 
+    if let Err(err) = protect_sqlite_history(&mut conn) {
+        let _ = ready_tx.send(Err(format!("sqlite history protection failed: {err}")));
+        return;
+    }
+
     if let Err(err) = insert_session(&mut conn, &run_ctx) {
-        let _ = ready_tx.send(Err(format!("sqlite session insert failed: {}", err)));
+        let _ = ready_tx.send(Err(format!(
+            "sqlite session insert failed: {}",
+            sqlite_write_diagnostic(&err)
+        )));
         return;
     }
 
@@ -8679,7 +8730,7 @@ fn sqlite_writer_loop(
             &counters,
         ) {
             counters.failure(
-                format!("sqlite finalize failed: {}", err),
+                format!("sqlite finalize failed: {}", sqlite_write_diagnostic(&err)),
                 log_writer.as_ref(),
             );
         }
@@ -8863,7 +8914,7 @@ fn publish_session_poll(
             }
             Err(error) => {
                 let retryable = matches!(&error, rusqlite::Error::SqliteFailure(code, _) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
-                failure = Some(error.to_string());
+                failure = Some(sqlite_write_diagnostic(&error));
                 if !retryable || attempt == 2 {
                     break;
                 }
@@ -8950,7 +9001,7 @@ impl From<rusqlite::Error> for SqliteWriteFailure {
 impl std::fmt::Display for SqliteWriteFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database(error) => error.fmt(formatter),
+            Self::Database(error) => formatter.write_str(&sqlite_write_diagnostic(error)),
             Self::ShutdownDeadline => formatter.write_str("sqlite shutdown retry budget exhausted"),
         }
     }
@@ -17729,9 +17780,14 @@ fn log_sqlite_event(conn: &mut Connection, event: &SqliteEvent) -> rusqlite::Res
     let (is_private, ip_version) = ip_flags(event.key.remote_ip);
     let domain = (event.key.socket_kind == SocketKind::Connection)
         .then(|| event.domain.as_deref().unwrap_or("unknown"));
+    // An imported UNIQUE ... ON CONFLICT REPLACE could otherwise delete a
+    // previous observation without invoking the authorizer. A conflict must
+    // instead produce zero changes and fail the whole batch below. Unlike
+    // INSERT OR ABORT this preserves an audit trigger's own conflict policy.
     let mut insert = conn.prepare_cached(
         "INSERT INTO events (ts, run_id, event, provider, pid, comm, cmdline, proto, local_ip, local_port, remote_ip, remote_port, domain, domain_source, ancestry_path, remote_is_private, ip_version, duration_ms, alert, retry_count, ownership_json, observation_id, alert_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+         ON CONFLICT DO NOTHING",
     )?;
     let changed = insert.execute(params![
         &event.ts,
@@ -26105,6 +26161,98 @@ mod tests {
                 .unwrap();
         }
         assert!(format_report_json(&conn, &filter, 5, true, true).is_ok());
+    }
+
+    #[test]
+    fn sqlite_rechecks_cached_inserts_when_triggers_can_rewrite_history() {
+        for rewrite in [
+            "DELETE FROM events WHERE id=NEW.id",
+            "DELETE FROM events WHERE id<>NEW.id",
+            "UPDATE events SET run_id='shifted' WHERE id=NEW.id",
+            "INSERT OR REPLACE INTO events(id,ts,event,provider) VALUES (NEW.id,NEW.ts,'close','unknown')",
+            "UPDATE sessions SET poll_valid=1",
+            "DELETE FROM session_sqlite_outcomes",
+            "DELETE FROM session_observation_outcomes",
+        ] {
+            let mut conn = setup_test_db();
+            protect_sqlite_history(&mut conn).unwrap();
+            let counters = SqliteCounters::default();
+            let opening = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
+            let closing = create_test_event("2026-01-20T12:00:01Z", "close", Provider::Anthropic);
+            counters.observed.store(2, Ordering::Relaxed);
+            flush_sqlite_batch(&mut conn, &[opening], &counters, None);
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER rewrite AFTER INSERT ON events BEGIN {rewrite}; END;"
+            ))
+            .unwrap();
+            flush_sqlite_batch(&mut conn, &[closing], &counters, None);
+            let result = counters.outcome();
+            assert_eq!((result.persisted, result.write_lost), (1, 1), "{rewrite}");
+            assert!(result.failed);
+            assert!(result.error.unwrap().contains("triggers or cascades"));
+            let retained: String = conn
+                .query_row("SELECT group_concat(event) FROM events", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(retained, "connect");
+        }
+    }
+
+    #[test]
+    fn sqlite_imported_constraints_cannot_replace_or_cascade_away_an_observation() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE sources(name TEXT PRIMARY KEY);
+             INSERT INTO sources VALUES ('anthropic');
+             CREATE TABLE events(
+                 id INTEGER PRIMARY KEY,ts TEXT UNIQUE ON CONFLICT REPLACE,event TEXT,
+                 provider TEXT REFERENCES sources(name) ON DELETE CASCADE,pid INTEGER,comm TEXT,
+                 cmdline TEXT,proto TEXT,local_ip TEXT,local_port INTEGER,remote_ip TEXT,
+                 remote_port INTEGER,domain TEXT);
+             CREATE TABLE audit(provider TEXT PRIMARY KEY);
+             CREATE TRIGGER log_provider AFTER INSERT ON events BEGIN
+                 INSERT OR IGNORE INTO audit VALUES(NEW.provider);
+             END;",
+        )
+        .unwrap();
+        init_sqlite(&mut conn).unwrap();
+        protect_sqlite_history(&mut conn).unwrap();
+        let opening = create_test_event("2026-01-20T12:00:00Z", "connect", Provider::Anthropic);
+        let closing = create_test_event("2026-01-20T12:00:01Z", "close", Provider::Anthropic);
+        write_sqlite_batch(&mut conn, &[opening.clone(), closing]).unwrap();
+        let audited: i64 = conn
+            .query_row("SELECT count(*) FROM audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(audited, 1);
+        let mut replacement = opening;
+        replacement.event = "close".to_string();
+        assert!(matches!(
+            write_sqlite_batch(&mut conn, &[replacement]),
+            Err(rusqlite::Error::StatementChangedRows(0))
+        ));
+        conn.execute_batch(
+            "CREATE TRIGGER cascade AFTER INSERT ON events BEGIN
+                 DELETE FROM sources WHERE name=NEW.provider;
+             END;",
+        )
+        .unwrap();
+        let next = create_test_event("2026-01-20T12:00:02Z", "connect", Provider::Anthropic);
+        assert_eq!(
+            write_sqlite_batch(&mut conn, &[next])
+                .unwrap_err()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+        );
+        let retained: String = conn
+            .query_row(
+                "SELECT group_concat(event) FROM (SELECT event FROM events ORDER BY id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, "connect,close");
     }
 
     #[test]

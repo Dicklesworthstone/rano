@@ -1687,6 +1687,13 @@ applies valid corrections to other sockets in the batch.
 
 If the queue fills, events are dropped with a warning. The final JSON summary reports `sqlite.observed`, `persisted`, `queue_lost`, and `write_lost`; after shutdown, observed events equal persisted events plus both loss counts. Synthesized alert rows are included. `sqlite_dropped` includes queue and failed-batch losses. Any loss, database startup/finalization failure, or requested file creation/write failure produces a nonzero exit status. Database degradation remains visible in the final summary even when monitoring continues.
 
+The monitor refuses SQLite statements whose triggers write back to `events`,
+`sessions` or either session outcome table. SQLite checks this when preparing
+the statement, even if a trigger's condition would be false. Triggers can
+still read history and append to separate audit tables. A rejected event batch
+rolls back and counts as write loss. This guard applies to the monitor's own
+connection. Other database clients can still change stored history.
+
 After SQLite finalizes a run, `rano report --latest --json` and `report --run-id ID --json` expose its full-session writer counts under `session.sqlite`, including `metadata_lost` and `failed`. The counts remain available when a report selects a shorter time window. An older session, a running monitor, or a failed finalization has no final accounting and returns `null`. The session's `connects` and `closes` fields also return `null` when their final totals have never been recorded. The report's `summary` counts stored events in the selected window.
 
 A failed stdout destination, including a closed pipe, requests graceful shutdown.
