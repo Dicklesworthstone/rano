@@ -8569,9 +8569,34 @@ fn start_sqlite_writer(
 /// report one change even if an AFTER trigger immediately deletes the row.
 /// Guard the writer connection at statement preparation, including automatic
 /// re-preparation after a schema change. No per-event reads or retained IDs.
-fn protect_sqlite_history(conn: &mut Connection) -> rusqlite::Result<()> {
+fn protect_sqlite_history(conn: &mut Connection) -> Result<(), String> {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+    const HISTORY: [&str; 4] = [
+        "events",
+        "sessions",
+        "session_sqlite_outcomes",
+        "session_observation_outcomes",
+    ];
+    // Foreign-key actions can appear to the authorizer as top-level UPDATEs,
+    // indistinguishable from legitimate poll, finalization and domain writes.
+    // Check imported schemas once, before accepting the first observation.
+    for table in HISTORY {
+        let rewrites: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1)
+             WHERE on_update IN ('CASCADE','SET NULL','SET DEFAULT')
+                OR on_delete IN ('SET NULL','SET DEFAULT'))",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("cannot check foreign keys on {table}: {error}"))?;
+        if rewrites {
+            return Err(format!(
+                "foreign-key actions can rewrite {table} history; use a separate SQLite database"
+            ));
+        }
+    }
     conn.authorizer(Some(|context: AuthContext<'_>| {
         let table = match context.action {
             // This writer never deletes. Foreign-key cascades can reach the
@@ -8584,20 +8609,16 @@ fn protect_sqlite_history(conn: &mut Connection) -> rusqlite::Result<()> {
             }
             _ => return Authorization::Allow,
         };
-        if [
-            "events",
-            "sessions",
-            "session_sqlite_outcomes",
-            "session_observation_outcomes",
-        ]
-        .iter()
-        .any(|protected| table.eq_ignore_ascii_case(protected))
+        if HISTORY
+            .iter()
+            .any(|protected| table.eq_ignore_ascii_case(protected))
         {
             Authorization::Deny
         } else {
             Authorization::Allow
         }
     }))
+    .map_err(|error| error.to_string())
 }
 
 fn sqlite_write_diagnostic(error: &rusqlite::Error) -> String {
@@ -8791,7 +8812,7 @@ fn write_domain_transaction(
     let tx = conn.transaction()?;
     {
         let mut statement = tx.prepare_cached(
-            "UPDATE events SET domain=?1,domain_source=?2,
+            "UPDATE OR ABORT events SET domain=?1,domain_source=?2,
              ownership_json=json_set(COALESCE(ownership_json,'{}'),'$.domain_evidence',json(?3)),
              alert=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE alert END,
              alert_json=COALESCE(alert_json,?4)
@@ -8896,7 +8917,7 @@ fn publish_session_poll(
             break;
         }
         let result = conn.execute(
-            "UPDATE sessions SET last_poll_ts=?1, active_at_poll=?2, poll_valid=?3, domain_mode=?5 WHERE run_id=?4 COLLATE BINARY",
+            "UPDATE OR ABORT sessions SET last_poll_ts=?1, active_at_poll=?2, poll_valid=?3, domain_mode=?5 WHERE run_id=?4 COLLATE BINARY",
             params![
                 poll.ts,
                 poll.active as i64,
@@ -17671,7 +17692,8 @@ fn configure_query_connection(conn: &Connection) -> rusqlite::Result<()> {
 fn insert_session(conn: &mut Connection, ctx: &RunContext) -> rusqlite::Result<()> {
     let changed = conn.execute(
         "INSERT INTO sessions (run_id, start_ts, host, user, patterns, domain_mode, args, interval_ms, stats_interval_ms, session_name, observer_pid, observer_start_time, network_namespace)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT DO NOTHING",
         params![
             &ctx.run_id,
             &ctx.start_ts,
@@ -17706,13 +17728,13 @@ fn finalize_session(
     let end_ts = now_rfc3339();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE sessions SET end_ts = ?1, connects = ?2, closes = ?3, sampled_peak_active = ?5 WHERE run_id = ?4 COLLATE BINARY",
+        "UPDATE OR ABORT sessions SET end_ts = ?1, connects = ?2, closes = ?3, sampled_peak_active = ?5 WHERE run_id = ?4 COLLATE BINARY",
         params![end_ts, count(connects)?, count(closes)?, run_id, observation.sampled_peak_active.map(count).transpose()?],
     )?;
     expect_single_row(changed)?;
     let changed = tx.execute(
         "INSERT INTO session_sqlite_outcomes (run_id,observed,persisted,queue_lost,write_lost,metadata_lost,failed)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
         params![
             run_id,
             count(outcome.observed)?,
@@ -17726,7 +17748,7 @@ fn finalize_session(
     expect_single_row(changed)?;
     let changed = tx.execute(
         "INSERT INTO session_observation_outcomes (run_id,polls,incomplete_polls,observation_errors,failed,pcap_json,ptr_json)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
         params![
             run_id,
             count(observation.polls)?,
@@ -26196,6 +26218,71 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(retained, "connect");
+        }
+    }
+
+    #[test]
+    fn late_hostname_conflicts_preserve_both_original_observations() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,event TEXT,provider TEXT,
+              pid INTEGER,comm TEXT,cmdline TEXT,proto TEXT,local_ip TEXT,local_port INTEGER,
+              remote_ip TEXT,remote_port INTEGER,domain TEXT UNIQUE ON CONFLICT REPLACE);",
+        )
+        .unwrap();
+        init_sqlite(&mut conn).unwrap();
+        protect_sqlite_history(&mut conn).unwrap();
+        let mut first = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::OpenAI);
+        first.observation_id = Some("one".to_string());
+        let mut second = first.clone();
+        second.observation_id = Some("two".to_string());
+        second.domain = None;
+        write_sqlite_batch(&mut conn, &[first, second]).unwrap();
+        let counters = SqliteCounters::default();
+        let mut correction = SqliteDomainUpdate {
+            run_id: "test-run".to_string(),
+            observation_id: "two".to_string(),
+            domain: Some("test.example.com".to_string()),
+            domain_source: Some("dns".to_string()),
+            domain_evidence_json: "{}".to_string(),
+            alert_json: None,
+        };
+        write_domain_update(&mut conn, &correction, &counters, None);
+        assert_eq!(counters.outcome().metadata_lost, 1);
+        assert!(counters.outcome().failed);
+        correction.domain = Some("other.test".to_string());
+        write_domain_update(&mut conn, &correction, &counters, None);
+        assert_eq!(counters.outcome().metadata_lost, 1);
+        let domains: String = conn
+            .query_row(
+                "SELECT group_concat(domain) FROM (SELECT domain FROM events ORDER BY id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(domains, "test.example.com,other.test");
+    }
+
+    #[test]
+    fn history_writer_rejects_foreign_keys_that_can_disguise_indirect_updates() {
+        for action in [
+            "ON UPDATE CASCADE",
+            "ON DELETE SET NULL",
+            "ON UPDATE SET DEFAULT",
+            "ON DELETE SET DEFAULT",
+            "ON UPDATE SET NULL",
+        ] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE targets(name TEXT PRIMARY KEY);
+                 CREATE TABLE events(domain TEXT REFERENCES targets(name) {action});"
+            ))
+            .unwrap();
+            let error = protect_sqlite_history(&mut conn).unwrap_err();
+            assert!(
+                error.contains("foreign-key actions can rewrite events"),
+                "{error}"
+            );
         }
     }
 

@@ -1694,6 +1694,13 @@ still read history and append to separate audit tables. A rejected event batch
 rolls back and counts as write loss. This guard applies to the monitor's own
 connection. Other database clients can still change stored history.
 
+For imported databases, the writer checks the four history tables at startup
+and rejects foreign-key actions that could update those records indirectly.
+A uniqueness conflict cannot silently replace an earlier event, session or
+receipt. A conflicting hostname correction leaves both original rows intact
+and counts as metadata loss. Updates use SQLite's abort policy, which also
+applies to conflicting writes in their audit triggers.
+
 After SQLite finalizes a run, `rano report --latest --json` and `report --run-id ID --json` expose its full-session writer counts under `session.sqlite`, including `metadata_lost` and `failed`. The counts remain available when a report selects a shorter time window. An older session, a running monitor, or a failed finalization has no final accounting and returns `null`. The session's `connects` and `closes` fields also return `null` when their final totals have never been recorded. The report's `summary` counts stored events in the selected window.
 
 A failed stdout destination, including a closed pipe, requests graceful shutdown.
