@@ -752,6 +752,14 @@ short-lived connection was observed.
   `old_unclassified` and `new_unclassified` count excluded openings without
   a usable peer. An archive missing a required peer column returns
   `remote_endpoints: null`.
+- **Which processes used each peer**: two providers can swap peers while
+  every peer total and provider total stays the same. The comparison also
+  groups openings by peer, stored provider and process name (`comm`). It
+  applies `--threshold` independently to each group. JSON
+  `endpoint_attribution_changes` adds `provider` and `comm` to the peer
+  change fields and is `null` when peer comparison is unavailable. PIDs
+  can change between runs, so processes with the same labels share a
+  count. A label change alone can also produce a difference.
 - **Processes observed only in new/old history**: process-name set differences in
   retained event rows (`new_processes` and `removed_processes`).
 - **Stored provider event counts**: all per-provider count changes in retained

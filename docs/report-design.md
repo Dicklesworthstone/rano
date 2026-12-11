@@ -418,6 +418,16 @@ empty and `unknown` hostnames, local socket lifetimes and synthesized threshold
 alerts cannot create a hostname delta. Its process and provider comparisons
 continue to describe all stored event activity, including local sockets.
 
+Peer comparisons count only stored `connect` rows with a usable TCP or UDP
+peer. Each opening contributes once to a peer total and once to the group
+identified by that peer, provider and process name. The two comparisons use
+the same snapshot and apply the percentage threshold independently. For
+example, a process switching from one peer to another can appear in
+`endpoint_attribution_changes` even when another process made the opposite
+switch and `remote_endpoints.changes` is empty. Unknown labels stay visible
+as `unknown`. Different executables can share the same labels. The counts
+can include accepted connections.
+
 ## Error Cases
 
 | Condition | Behavior |

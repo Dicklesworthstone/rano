@@ -1388,6 +1388,20 @@ struct DiffResult {
 struct EndpointDiff {
     unclassified: [i64; 2],
     changes: Vec<EndpointChange>,
+    attribution_changes: Vec<AttributedEndpointChange>,
+}
+
+impl EndpointDiff {
+    fn has_changes(&self) -> bool {
+        !self.changes.is_empty() || !self.attribution_changes.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AttributedEndpointChange {
+    provider: String,
+    comm: String,
+    opening: EndpointChange,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1396,6 +1410,19 @@ struct EndpointChange {
     peer: std::net::SocketAddr,
     old_count: i64,
     new_count: i64,
+}
+
+impl EndpointChange {
+    fn json_fields(&self) -> String {
+        format!(
+            r#""proto": "{}", "remote_ip": "{}", "remote_port": {}, "old_count": {}, "new_count": {}"#,
+            self.proto,
+            self.peer.ip(),
+            self.peer.port(),
+            self.old_count,
+            self.new_count
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -6367,6 +6394,7 @@ OUTPUT SECTIONS:\n\
   Basis and quality Stored observations and validated receipts for each session\n\
   Domains           Domains retained only in old/new history, and count changes\n\
   Remote endpoints  TCP/UDP peer IP and port changes, even without DNS\n\
+  Attribution       Changes in peer openings by provider and process name\n\
   Processes         Process names retained only in old/new history\n\
   Providers         Changes in stored event counts per provider\n\n\
 Missing observations do not establish absence or unchanged behavior. Default\n\
@@ -13951,17 +13979,21 @@ fn compare_remote_endpoints(
     }
     let endpoint =
         endpoint_event_predicate(true, true, column_exists(conn, "events", "ownership_json")?);
-    // Aggregate raw spellings in SQLite first. Merge equivalent IP spellings
-    // and transport case in Rust, without trusting imported column collations.
+    // Group by stored labels because PIDs can change on every invocation.
+    // Two providers can trade peers without changing any individual total.
+    // Merge equivalent IP spellings and transport case after the SQL grouping.
     let sql = format!(
-        "SELECT proto,remote_ip,remote_port,COALESCE(({endpoint}),0),COUNT(*) FROM events \
+        "SELECT proto,remote_ip,remote_port,COALESCE(({endpoint}),0),\
+         COALESCE(provider,'unknown') COLLATE BINARY,\
+         COALESCE(NULLIF(comm COLLATE BINARY,''),'unknown') COLLATE BINARY,COUNT(*) FROM events \
          WHERE run_id = ? COLLATE BINARY AND event = 'connect' COLLATE BINARY \
-         GROUP BY proto COLLATE BINARY,remote_ip COLLATE BINARY,remote_port COLLATE BINARY,4"
+         GROUP BY proto COLLATE BINARY,remote_ip COLLATE BINARY,remote_port COLLATE BINARY,4,5,6"
     );
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|error| format!("Failed to prepare remote endpoint comparison: {error}"))?;
     let mut counts = BTreeMap::new();
+    let mut attributed = BTreeMap::new();
     let mut diff = EndpointDiff::default();
     for (side, run_id) in [old_id, new_id].into_iter().enumerate() {
         let read_error = |error| format!("Failed to read remote endpoints for '{run_id}': {error}");
@@ -13972,13 +14004,21 @@ fn compare_remote_endpoints(
                 } else {
                     None
                 };
-                Ok((key, row.get::<_, i64>(4)?))
+                Ok((
+                    key,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
             })
             .map_err(read_error)?;
         for row in rows {
-            let (key, count) = row.map_err(read_error)?;
+            let (key, provider, comm, count) = row.map_err(read_error)?;
             if let Some(key) = key {
                 counts.entry(key).or_insert([0_i64; 2])[side] += count;
+                attributed
+                    .entry((key, provider, comm))
+                    .or_insert([0_i64; 2])[side] += count;
             } else {
                 diff.unclassified[side] += count;
             }
@@ -13991,6 +14031,20 @@ fn compare_remote_endpoints(
                 peer,
                 old_count,
                 new_count,
+            });
+        }
+    }
+    for (((proto, peer), provider, comm), [old_count, new_count]) in attributed {
+        if significant_count_change(old_count, new_count, threshold_pct) {
+            diff.attribution_changes.push(AttributedEndpointChange {
+                provider,
+                comm,
+                opening: EndpointChange {
+                    proto,
+                    peer,
+                    old_count,
+                    new_count,
+                },
             });
         }
     }
@@ -14308,7 +14362,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             );
         }
         if endpoints.changes.is_empty() {
-            println!("  No changes among identified peers at this threshold.");
+            println!("  No changes in peer totals at this threshold.");
         }
         if endpoints.unclassified != [0, 0] {
             println!(
@@ -14317,6 +14371,22 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
             );
         }
         println!();
+        if !endpoints.attribution_changes.is_empty() {
+            println!("{cyan}Remote endpoint openings by provider and process:{reset}");
+            for change in &endpoints.attribution_changes {
+                let opening = &change.opening;
+                println!(
+                    "  {} {}  provider={} comm={}: {} → {}",
+                    opening.proto,
+                    opening.peer,
+                    display_text(&change.provider),
+                    display_text(&change.comm),
+                    opening.old_count,
+                    opening.new_count
+                );
+            }
+            println!();
+        }
     } else {
         println!(
             "Remote endpoint comparison unavailable (missing protocol, IP or port columns).\n"
@@ -14355,7 +14425,7 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     let has_changes = result
         .remote_endpoints
         .as_ref()
-        .is_some_and(|peers| !peers.changes.is_empty())
+        .is_some_and(EndpointDiff::has_changes)
         || !result.new_domains.is_empty()
         || !result.removed_domains.is_empty()
         || !result.changed_domains.is_empty()
@@ -14437,12 +14507,29 @@ fn output_diff_json(result: &DiffResult) -> Result<(), String> {
             if i > 0 {
                 json.push_str(", ");
             }
-            json.push_str(&format!(
-                "{{\"proto\": \"{}\", \"remote_ip\": \"{}\", \"remote_port\": {}, \"old_count\": {}, \"new_count\": {}}}",
-                change.proto, change.peer.ip(), change.peer.port(), change.old_count, change.new_count
-            ));
+            json.push_str(&format!("{{{}}}", change.json_fields()));
         }
         json.push_str("]}");
+    } else {
+        json.push_str("null");
+    }
+    json.push_str(",\n");
+
+    json.push_str("  \"endpoint_attribution_changes\": ");
+    if let Some(endpoints) = &result.remote_endpoints {
+        json.push('[');
+        for (i, change) in endpoints.attribution_changes.iter().enumerate() {
+            if i > 0 {
+                json.push_str(", ");
+            }
+            json.push_str(&format!(
+                r#"{{{}, "provider": "{}", "comm": "{}"}}"#,
+                change.opening.json_fields(),
+                escape_json(&change.provider),
+                escape_json(&change.comm)
+            ));
+        }
+        json.push(']');
     } else {
         json.push_str("null");
     }
@@ -33339,6 +33426,78 @@ mod tests {
     }
 
     #[test]
+    fn diff_detects_swapped_process_peers_despite_equal_totals() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO events(ts,run_id,event,provider,comm,pid,proto,remote_ip,remote_port) VALUES
+             ('t','old','connect','openai','agent',1,'tcp','192.0.2.3',443),
+             ('t','old','connect','openai','helper',2,'tcp','192.0.2.4',443),
+             ('t','new','connect','openai','helper',3,'tcp','::ffff:192.0.2.3',443),
+             ('t','new','connect','openai','agent',4,'tcp','192.0.2.4',443);",
+        )
+        .unwrap();
+        let diff = compute_session_diff(&conn, "old", "new", 100.0, false).unwrap();
+        assert!(diff.provider_changes.is_empty());
+        assert!(diff.new_processes.is_empty() && diff.removed_processes.is_empty());
+        let peers = diff.remote_endpoints.unwrap();
+        assert!(peers.changes.is_empty() && peers.has_changes());
+        let changes: Vec<_> = peers
+            .attribution_changes
+            .iter()
+            .map(|change| {
+                assert_eq!(change.provider, "openai");
+                let opening = &change.opening;
+                (
+                    opening.peer.to_string(),
+                    change.comm.as_str(),
+                    opening.old_count,
+                    opening.new_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("192.0.2.3:443".into(), "agent", 1, 0),
+                ("192.0.2.3:443".into(), "helper", 0, 1),
+                ("192.0.2.4:443".into(), "agent", 0, 1),
+                ("192.0.2.4:443".into(), "helper", 1, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_threshold_applies_to_each_label_pair_independently_of_peer_totals() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(run_id TEXT,event TEXT,provider TEXT COLLATE NOCASE,
+                comm TEXT COLLATE NOCASE,pid INTEGER,proto TEXT,remote_ip TEXT,remote_port INTEGER);
+             INSERT INTO events VALUES
+             ('old','connect','openai','Agent',1,'udp','192.0.2.1',53),
+             ('old','connect','openai','Agent',2,'UDP','::ffff:192.0.2.1',53),
+             ('old','connect','openai','agent',3,'udp','192.0.2.1',53),
+             ('old','connect',NULL,NULL,4,'udp','192.0.2.1',53),
+             ('new','connect','openai','Agent',5,'udp','192.0.2.1',53),
+             ('new','connect','openai','agent',6,'udp','192.0.2.1',53),
+             ('new','connect','unknown','unknown',7,'udp','192.0.2.1',53),
+             ('new','close','openai','Agent',5,'udp','192.0.2.1',53);",
+        )
+        .unwrap();
+        let compare = |threshold| {
+            compare_remote_endpoints(&conn, "old", "new", threshold)
+                .unwrap()
+                .unwrap()
+        };
+        let diff = compare(50.0);
+        assert!(diff.changes.is_empty());
+        assert_eq!(diff.attribution_changes.len(), 1);
+        let change = &diff.attribution_changes[0];
+        assert_eq!(change.comm, "Agent");
+        assert_eq!((change.opening.old_count, change.opening.new_count), (2, 1));
+        assert!(!compare(50.01).has_changes());
+    }
+
+    #[test]
     fn endpoint_comparison_reports_missing_evidence_and_counts_only_verified_openings() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE events(run_id TEXT COLLATE NOCASE,event TEXT);")
@@ -33365,7 +33524,9 @@ mod tests {
              ('a','connect','tcp','192.0.2.2',443,NULL),
              ('a','connect','tcp','not-an-ip',443,NULL),
              ('a','connect','tcp','192.0.2.2',65536,NULL),
-             ('a','connect',NULL,'192.0.2.2',443,NULL);",
+             ('a','connect',NULL,'192.0.2.2',443,NULL);
+             ALTER TABLE events ADD COLUMN comm TEXT;
+             ALTER TABLE events ADD COLUMN provider TEXT;",
         )
         .unwrap();
         let compare = |threshold| {
@@ -33375,6 +33536,10 @@ mod tests {
         };
         let diff = compare(50.0);
         assert_eq!(diff.unclassified, [2, 3]);
+        assert_eq!(diff.attribution_changes.len(), 1);
+        assert_eq!(diff.attribution_changes[0].provider, "unknown");
+        assert_eq!(diff.attribution_changes[0].comm, "unknown");
+        assert_eq!(diff.attribution_changes[0].opening, diff.changes[0]);
         assert_eq!(
             diff.changes,
             [EndpointChange {

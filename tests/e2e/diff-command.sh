@@ -8,6 +8,7 @@ set -euo pipefail
 # 3. Threshold filtering behavior
 # 4. Error handling for unknown session ids
 # 5. Strict mode, legacy/unfinished/corrupt accounting, and a real all-event-loss run
+# 6. DNS-free peer changes, including a swap with identical endpoint and provider totals
 
 TMP_DIR=$(mktemp -d)
 cleanup() {
@@ -160,6 +161,7 @@ e2e_section "Test 5: Quality-aware history and strict-mode controls"
 # A failure before quality assertions still preserves every command's stdout/stderr.
 e2e_run "rano diff quality controls and held-socket persistence loss" \
   python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_DIFF_QUALITY_BASELINE:-}" claude <<'PY'
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -263,6 +265,87 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
         old = compare(peer_db, "peer-old", "peer-new", pretty=True, executable=incumbent)
         assert old.returncode == 0 and "No differences" in old.stdout, old
     print("PASS: DNS-free peer port change visible even with equal provider and process counts")
+
+
+# Keep the same two clients and listeners alive across both monitors. Swap
+# only the clients' destinations, leaving every individual total unchanged.
+if sys.platform == "linux":
+    swap_db = directory / "peer-swap.sqlite"
+    actors = [("claude", "anthropic"), ("codex", "openai")]
+    client_code = """
+import socket, sys
+with open('/proc/self/comm', 'w') as comm:
+    comm.write(sys.argv[1])
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    for port in sys.stdin:
+        client.connect(('127.0.0.1', int(port)))
+        client.send(sys.argv[1].encode())
+"""
+    with ExitStack() as stack:
+        peers, clients, pid_args = [], [], []
+        for comm, _ in actors:
+            peer = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            peer.bind(("127.0.0.1", 0))
+            peer.settimeout(5)
+            peers.append(peer)
+            # A full interpreter path can itself contain a provider marker.
+            child = stack.enter_context(subprocess.Popen(
+                ["python3", "-c", client_code, comm], stdin=subprocess.PIPE, text=True
+            ))
+            clients.append(child)
+            pid_args.extend(["--pid", str(child.pid)])
+        ports = [peer.getsockname()[1] for peer in peers]
+        for phase, name in enumerate(["swap-old", "swap-new"]):
+            expected = []
+            for i, (comm, provider) in enumerate(actors):
+                dest = i ^ phase
+                print(ports[dest], file=clients[i].stdin, flush=True)
+                payload, (_, local_port) = peers[dest].recvfrom(32)
+                assert payload == comm.encode(), payload
+                expected.append((clients[i].pid, comm, provider, "connect", "udp", local_port,
+                                 "127.0.0.1", ports[dest], "unknown"))
+            result = invoke([
+                "--no-config", *pid_args, "--no-descendants", "--once", "--no-dns",
+                "--include-udp", "--no-banner", "--json", "--stats-interval-ms", "0",
+                "--sqlite", str(swap_db), "--session-name", name,
+            ], name)
+            assert result.returncode == 0, (name, result.stderr)
+            with sqlite3.connect(swap_db) as db:
+                rows = db.execute(
+                    "SELECT pid,comm,provider,event,proto,local_port,remote_ip,remote_port,domain "
+                    "FROM events JOIN sessions USING(run_id) WHERE session_name=?", (name,)
+                ).fetchall()
+            assert sorted(rows) == sorted(expected), (name, rows, expected)
+
+    swap = (swap_db, "swap-old", "swap-new")
+    incumbent = os.environ.get("RANO_DIFF_ATTRIBUTION_BASELINE")
+    if incumbent:
+        original = decoded(compare(*swap, strict=True, executable=incumbent))
+        assert original["remote_endpoints"]["changes"] == [], original
+        assert "endpoint_attribution_changes" not in original, original
+        old = compare(*swap, strict=True, pretty=True, executable=incumbent)
+        assert old.returncode == 0 and "No differences" in old.stdout, old
+    value = decoded(compare(*swap, strict=True))
+    assert all(not value[k] for k in ("new_domains", "removed_domains", "changed_domains",
+                                      "new_processes", "removed_processes", "provider_changes")), value
+    assert value["remote_endpoints"] == {
+        "basis": "connect", "old_unclassified": 0, "new_unclassified": 0, "changes": []
+    }, value
+    changes = [
+        {"proto": "udp", "remote_ip": "127.0.0.1", "remote_port": port,
+         "provider": provider, "comm": comm, "old_count": int(i == j), "new_count": int(i != j)}
+        for i, port in enumerate(ports) for j, (comm, provider) in enumerate(actors)
+    ]
+    key = lambda row: (row["remote_port"], row["provider"])
+    assert sorted(value["endpoint_attribution_changes"], key=key) == sorted(changes, key=key), value
+    pretty = compare(*swap, strict=True, pretty=True)
+    assert pretty.returncode == 0 and "No differences" not in pretty.stdout, pretty
+    assert "Remote endpoint openings by provider and process:" in pretty.stdout, pretty.stdout
+    for row in changes:
+        line = ("udp 127.0.0.1:{remote_port}  provider={provider} comm={comm}: "
+                "{old_count} → {new_count}").format(**row)
+        assert line in pretty.stdout, pretty.stdout
+    print("PASS: strict diff detects a DNS-free peer swap with unchanged totals")
 
 
 control_path = directory / "quality-controls.sqlite"
