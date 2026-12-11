@@ -78,7 +78,12 @@ observed client sequence position. A matching handshake accounts for SYN
 payload. If only the server's SYN/ACK was captured, its ACK establishes the
 initial client position. Contiguous request bytes acknowledging observed
 server data can extend that range, including across sequence-number wrap.
-Missing request bytes can leave the response unresolved.
+For a paired replacement connection, request data and the client's FIN must
+also acknowledge sequence progress seen on the server side. If the server
+SYN/ACK arrives late, its sequence must agree with the acknowledgements on
+the retained requests, including requests already parsed. A missing or
+inconsistent acknowledgement cannot extend the range used to accept a
+response. Missing request bytes can leave the response unresolved.
 Connections whose earlier and current sequence and acknowledgement ranges
 overlap can still be ambiguous.
 

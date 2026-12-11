@@ -252,6 +252,27 @@ try:
     paired = paired_exchange(0xfffffff0, 8000)
     observe('dns-paired-request', capture('dns-paired-request', closed + paired), name, 'dns', 1,
             rejected=0, first_byte_frame=6)
+    # The client reuses its sequence space, but the resolver changed ISN.
+    # A delayed request from the old connection has the right sequence and
+    # length. Its ACK must not authorize an otherwise contiguous response tail.
+    # Exercise a complete request already consumed before the SYN/ACK too.
+    request_ack_baseline = os.environ.get('RANO_PCAP_REQUEST_ACK_BASELINE')
+    opening, handshake, _, _, tail = paired_exchange(2000, 8000)
+    prefix = tcp_frame(dns_flow, 8001, response[:9], ack=2001)
+    for early in (False, True):
+        for case, ack, flags in [('valid', 8001, 0x18), ('stale', 4001, 0x18),
+                                 ('ahead', 8002, 0x18), ('missing', 8001, 0x08)]:
+            label = f'dns-request-ack-{case}-{"early" if early else "ordered"}'
+            request = tcp_frame(client, 2001, query, flags, ack=ack)
+            pair = [request, handshake] if early else [handshake, request]
+            fixture = capture(label, [*closed, opening, *pair, prefix, tail])
+            if case == 'valid':
+                observe(label, fixture, name, 'dns', 1, rejected=0, first_byte_frame=6)
+            else:
+                observe(label, fixture, 'unknown', None, 0, rejected=2)
+            if request_ack_baseline:
+                observe(f'baseline-{label}', fixture, name, 'dns', 1,
+                        str(Path(request_ack_baseline).resolve()), rejected=0, first_byte_frame=6)
     missing_query = closed + paired[:2] + paired[3:]
     missing_fixture = capture('dns-paired-request-gap', missing_query)
     observe('dns-paired-request-gap', missing_fixture, 'unknown', None, 0, rejected=1)

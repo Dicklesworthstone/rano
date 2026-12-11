@@ -1573,8 +1573,8 @@ struct TcpStream {
     // When the peer has no payload stream of its own, its FIN still caps
     // how far observed data can advance the peer ACK evidence.
     peer_data_limit: Option<u32>,
-    // ACKs attached to retained TLS bytes also need validation if the peer's
-    // first SYN/ACK is delivered after those bytes.
+    // ClientHello bytes and DNS requests can arrive before the server's
+    // SYN/ACK. Keep the ACK span even after consuming a complete request.
     observed_peer_acks: Option<TcpAckRange>,
     next_sequence: u32,
     contiguous_bytes: u32,
@@ -1629,6 +1629,15 @@ impl TcpStream {
             first: self.syn_sequence.wrapping_add(1),
             contiguous: self.contiguous_bytes,
         }
+    }
+
+    fn record_peer_ack(&mut self, acknowledgement: u32) -> bool {
+        self.observed_peer_acks
+            .get_or_insert(TcpAckRange {
+                first: acknowledgement,
+                contiguous: 0,
+            })
+            .include_ack(acknowledgement)
     }
 
     fn observe_unpaired_dns_request(
@@ -2131,7 +2140,8 @@ impl TcpReassembly {
                     || peer
                         .peer_syn_sequence
                         .is_some_and(|previous| previous != packet.tcp_sequence)
-                    || (matches!(peer.kind, TcpStreamKind::Tls)
+                    || ((matches!(peer.kind, TcpStreamKind::Tls)
+                        || (!allow_reordering && peer.peer_syn_sequence.is_none()))
                         && peer.observed_peer_acks.is_some_and(|observed| {
                             let range = peer.peer_ack_range.unwrap_or(TcpAckRange {
                                 first: packet.tcp_sequence.wrapping_add(1),
@@ -2143,6 +2153,18 @@ impl TcpReassembly {
             if incompatible {
                 // A changed SYN/ACK epoch can reveal a missed replacement SYN.
                 // Its ACK may cover SYN data (Fast Open), not just the SYN bit.
+                // A completed but unconfirmed request no longer has a frame
+                // buffer for discard() to count. Account for its rejected
+                // evidence once, just as for a still-buffered request.
+                if self.flows.get(&reverse).is_some_and(|peer| {
+                    matches!(peer.kind, TcpStreamKind::Dns)
+                        && peer.state == TcpStreamState::Reading
+                        && peer.peer_syn_sequence.is_none()
+                        && peer.observed_peer_acks.is_some()
+                        && !peer.has_incomplete_bytes()
+                }) {
+                    counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                }
                 self.discard(&reverse, counters);
             } else if let Some(peer) = self.flows.get_mut(&reverse) {
                 peer.peer_syn_sequence = Some(packet.tcp_sequence);
@@ -2278,14 +2300,35 @@ impl TcpReassembly {
                     && stream
                         .observed_peer_acks
                         .is_some_and(|observed| !observed.contains(packet.tcp_acknowledgement)))
-                || !stream
-                    .observed_peer_acks
-                    .get_or_insert(TcpAckRange {
-                        first: packet.tcp_acknowledgement,
-                        contiguous: 0,
-                    })
-                    .include_ack(packet.tcp_acknowledgement));
+                || !stream.record_peer_ack(packet.tcp_acknowledgement));
+        // A delayed request from an earlier use of this tuple can occupy
+        // exactly the next client sequence position. Letting it advance the
+        // response ACK bound would also admit a stale response tail. Verify
+        // request bytes and FIN against the other direction before accepting
+        // them. A late SYN/ACK checks the accumulated pre-handshake ACK span.
+        let invalid_dns_request_ack = packet.dst_port == DNS_PORT
+            && packet.src_port != DNS_PORT
+            && stream.syn_acknowledgement.is_none()
+            && stream.state == TcpStreamState::Reading
+            && !syn
+            && (fin || !packet.payload.is_empty())
+            && match stream.peer_syn_sequence {
+                None => {
+                    packet.tcp_flags & 0x10 == 0
+                        || !stream.record_peer_ack(packet.tcp_acknowledgement)
+                }
+                Some(server_isn) => self.flows.get(&reverse).is_none_or(|server| {
+                    server.syn_sequence != server_isn
+                        || (!server.reorder_allowed
+                            && (packet.tcp_flags & 0x10 == 0
+                                || !server.ack_range().contains(packet.tcp_acknowledgement)
+                                || !captured_at
+                                    .duration_since(server.last_captured_at)
+                                    .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)))
+                }),
+            };
         let unverified_ack = invalid_tls_ack
+            || invalid_dns_request_ack
             || (!syn
                 && !packet.payload.is_empty()
                 && (!stream.reorder_allowed || tls_payload)
@@ -7590,6 +7633,117 @@ mod tests {
         assert!(peer.accept(2, &[3, 4], captured, 32, |_, _| {}));
         assert_eq!(peer.contiguous_bytes, u32::MAX);
         assert!(peer.ack_range().contains(syn));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn paired_dns_replacement_validates_request_acks_before_admitting_response_tails() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "paired.test",
+            1,
+            &[("paired.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let mut request = response.clone();
+        request[4] &= 0x7f;
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for (client_isn, server_isn) in [(1000u32, 4000u32), (u32::MAX - 8, u32::MAX - 2)] {
+            let start = client_isn + 1;
+            let reply = server_isn + 1;
+            let consumed = start.wrapping_add(request.len() as u32);
+            for (ack, flags, valid) in [
+                (reply, 0x18, true),
+                (5001, 0x18, false),                  // previous server
+                (reply.wrapping_add(1), 0x18, false), // uncaptured bytes
+                (reply, 0x08, false),                 // ACK flag absent
+            ] {
+                for early_request in [false, true] {
+                    for history in [0, TCP_REASSEMBLY_MAX_HISTORY] {
+                        let mut capture = TcpTestCapture::new();
+                        capture.streams.max_history = history;
+                        capture.feed(client, (client_isn, 0, 0x02), &[], captured, now);
+                        capture.feed(server, (5000, start, 0x12), &[], captured, now);
+                        capture.feed(client, (start, 5001, 0x14), &[], captured, now);
+                        capture.feed(client, (client_isn, 0, 0x02), &[], captured, now);
+                        if early_request {
+                            capture.feed(client, (start, ack, flags), &request, captured, now);
+                        }
+                        capture.feed(server, (server_isn, start, 0x12), &[], captured, now);
+                        if !early_request {
+                            capture.feed(client, (start, ack, flags), &request, captured, now);
+                        }
+                        // A repeated handshake must not revive rejected bytes.
+                        capture.feed(server, (server_isn, start, 0x12), &[], captured, now);
+                        capture.feed(server, (reply, start, 0x18), &response[..9], captured, now);
+                        let result = capture.feed(
+                            server,
+                            (reply.wrapping_add(9), consumed, 0x18),
+                            &response[9..],
+                            captured,
+                            now,
+                        );
+                        assert_eq!(result.len(), usize::from(valid));
+                        if valid {
+                            assert!(matches!(&result[0], PcapMsg::DnsMapping { hostname, .. }
+                                if hostname == "paired.test"));
+                        }
+                        assert_eq!(
+                            capture.counters.snapshot().rejected_frames,
+                            if valid { 0 } else { 2 }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn paired_dns_fin_can_only_acknowledge_observed_server_bytes() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "half-close.test",
+            1,
+            &[("half-close.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let reply = u32::MAX - 2;
+        for (ack, flags, accepted) in [
+            (reply, 0x11, true),
+            (reply.wrapping_add(9), 0x11, true),
+            (reply.wrapping_add(10), 0x11, false),
+            (reply, 0x01, false),
+        ] {
+            for acknowledge_fin in [false, true] {
+                let mut capture = TcpTestCapture::new();
+                capture.feed(client, (500, 0, 0x02), &[], captured, now);
+                capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                capture.feed(server, (reply - 1, 1001, 0x12), &[], captured, now);
+                capture.feed(server, (reply, 1001, 0x18), &response[..9], captured, now);
+                capture.feed(client, (1001, ack, flags), &[], captured, now);
+                let result = capture.feed(
+                    server,
+                    (
+                        reply.wrapping_add(9),
+                        1001 + u32::from(acknowledge_fin),
+                        0x18,
+                    ),
+                    &response[9..],
+                    captured,
+                    now,
+                );
+                // An invalid FIN must not invalidate the previously confirmed range.
+                assert_eq!(result.len(), usize::from(accepted || !acknowledge_fin));
+                assert_eq!(
+                    capture.counters.snapshot().rejected_frames,
+                    u64::from(!accepted) + u64::from(!accepted && acknowledge_fin)
+                );
+            }
+        }
     }
 
     #[cfg(feature = "pcap")]
