@@ -213,6 +213,58 @@ def reject(result, side, run_id, state=None):
         assert "omit --strict" in result.stderr, result.stderr
 
 
+# Only the remote UDP port changes. The process, provider, address, event
+# counts and absence of DNS evidence are identical in both real sessions.
+peer_db = directory / "peer-ports.sqlite"
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
+     socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first, \
+     socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+    # Keep both listeners bound so the kernel cannot reuse the first port
+    # and the same local-only observations appear in both sessions.
+    first.bind(("127.0.0.1", 0))
+    second.bind(("127.0.0.1", 0))
+    ports = []
+    for name, peer in [("peer-old", first), ("peer-new", second)]:
+        ports.append(peer.getsockname()[1])
+        client.connect(peer.getsockname())
+        client.send(b"observed")
+        peer.settimeout(2)
+        assert peer.recv(32) == b"observed"
+        result = invoke([
+            "--no-config", "--pid", str(os.getpid()), "--no-descendants", "--once",
+            "--no-dns", "--include-udp", "--no-banner", "--json", "--stats-interval-ms", "0",
+            "--sqlite", str(peer_db), "--session-name", name,
+        ], name)
+        assert result.returncode == 0, (name, result.stderr)
+    with sqlite3.connect(peer_db) as conn:
+        openings = conn.execute(
+            "SELECT s.session_name,e.proto,e.remote_ip,e.remote_port FROM events e "
+            "JOIN sessions s USING(run_id) WHERE e.event='connect' ORDER BY s.session_name DESC"
+        ).fetchall()
+    assert openings == [("peer-old", "udp", "127.0.0.1", ports[0]),
+                        ("peer-new", "udp", "127.0.0.1", ports[1])], openings
+    value = decoded(compare(peer_db, "peer-old", "peer-new", strict=True))
+    assert all(not value[k] for k in ("new_domains", "removed_domains", "changed_domains",
+                                      "new_processes", "removed_processes", "provider_changes")), value
+    assert value["remote_endpoints"] == {
+        "basis": "connect", "old_unclassified": 0, "new_unclassified": 0,
+        "changes": sorted([
+            {"proto": "udp", "remote_ip": "127.0.0.1", "remote_port": port,
+             "old_count": int(i == 0), "new_count": int(i == 1)}
+            for i, port in enumerate(ports)
+        ], key=lambda row: row["remote_port"]),
+    }, value
+    pretty = compare(peer_db, "peer-old", "peer-new", pretty=True)
+    assert pretty.returncode == 0 and "No differences" not in pretty.stdout, pretty
+    for port in ports:
+        assert f"udp 127.0.0.1:{port}" in pretty.stdout, pretty.stdout
+    incumbent = os.environ.get("RANO_DIFF_ENDPOINT_BASELINE")
+    if incumbent:
+        old = compare(peer_db, "peer-old", "peer-new", pretty=True, executable=incumbent)
+        assert old.returncode == 0 and "No differences" in old.stdout, old
+    print("PASS: DNS-free peer port change visible even with equal provider and process counts")
+
+
 control_path = directory / "quality-controls.sqlite"
 with sqlite3.connect(control_path) as conn:
     conn.executescript("""

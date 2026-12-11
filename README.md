@@ -699,7 +699,7 @@ quality accounting for the old and new sessions. A lost event can make a process
 domain disappear from stored history while its connection remains open; a set
 difference therefore does not establish actual appearance or disappearance.
 
-Session resolution, final quality receipts, and all domain, process, and provider
+Session resolution, final quality receipts, and all domain, endpoint, process, and provider
 counts share one database snapshot, so an active monitor can keep writing while the
 comparison remains consistent.
 
@@ -741,10 +741,21 @@ short-lived connection was observed.
   endpoint observations (`new_domains` and `removed_domains` in JSON).
 - **Domain count changes**: changes in retained endpoint event counts at or above
   `--threshold` (`changed_domains`).
+- **Remote endpoint openings**: compare TCP and UDP peers by protocol, IP and
+  port even when DNS is off. Each stored `connect` counts once. A later close
+  does not count again. Remote peers can include clients of an accepted
+  connection. Local listeners, UDP binds and alert rows do not count.
+  JSON `remote_endpoints.changes` lists `proto`, `remote_ip`, `remote_port`,
+  `old_count` and `new_count`. Peers observed on only one side always appear.
+  Shared peers appear when their count changes by at least `--threshold`
+  percent of the old count. IPv4-mapped IPv6 addresses compare as IPv4.
+  `old_unclassified` and `new_unclassified` count excluded openings without
+  a usable peer. An archive missing a required peer column returns
+  `remote_endpoints: null`.
 - **Processes observed only in new/old history**: process-name set differences in
   retained event rows (`new_processes` and `removed_processes`).
 - **Stored provider event counts**: all per-provider count changes in retained
-  event rows (`provider_changes`); the domain threshold does not filter these.
+  event rows (`provider_changes`). The threshold does not filter these.
 
 When no differences meet those rules, the result describes the stored observations
 at the selected threshold. Equal stored history does not establish unchanged behavior.

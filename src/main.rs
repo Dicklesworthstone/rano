@@ -1361,6 +1361,8 @@ const STATUS_DEFAULT_FORMAT: &str = "{active} active | anthropic:{anthropic} ope
 /// Set and count differences between the stored observations of two sessions.
 #[derive(Clone, Debug)]
 struct DiffResult {
+    /// A legacy archive may lack the peer columns needed to compare openings.
+    remote_endpoints: Option<EndpointDiff>,
     /// Domains retained only in the new session's event history
     new_domains: Vec<String>,
     /// Domains retained only in the old session's event history
@@ -1380,6 +1382,20 @@ struct DiffResult {
     /// Validated whole-session receipts from the same snapshot as the event counts
     old_quality: ReportQuality,
     new_quality: ReportQuality,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EndpointDiff {
+    unclassified: [i64; 2],
+    changes: Vec<EndpointChange>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EndpointChange {
+    proto: &'static str,
+    peer: std::net::SocketAddr,
+    old_count: i64,
+    new_count: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -6340,7 +6356,7 @@ OPTIONS:\n\
   --old <id>        Run ID or session name for baseline session (required)\n\
   --new <id>        Run ID or session name for comparison session (required)\n\
   --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
-  --threshold <N>   Percentage change threshold for 'significant' (default: 50)\n\
+  --threshold <N>   Domain and remote endpoint count threshold in % (default: 50)\n\
   --json            Output in JSON format\n\
   --strict          Require both finalized receipts with no recorded failures\n\
   --color <mode>    Color output: auto|always|never (default: auto)\n\
@@ -6350,6 +6366,7 @@ OPTIONS:\n\
 OUTPUT SECTIONS:\n\
   Basis and quality Stored observations and validated receipts for each session\n\
   Domains           Domains retained only in old/new history, and count changes\n\
+  Remote endpoints  TCP/UDP peer IP and port changes, even without DNS\n\
   Processes         Process names retained only in old/new history\n\
   Providers         Changes in stored event counts per provider\n\n\
 Missing observations do not establish absence or unchanged behavior. Default\n\
@@ -13752,6 +13769,7 @@ fn compute_session_diff(
     // Get domain counts for each session
     let old_domains = get_session_domain_counts(conn, &old_id)?;
     let new_domains = get_session_domain_counts(conn, &new_id)?;
+    let remote_endpoints = compare_remote_endpoints(conn, &old_id, &new_id, threshold_pct)?;
 
     // Get process names for each session
     let old_processes = get_session_processes(conn, &old_id)?;
@@ -13793,14 +13811,7 @@ fn compute_session_diff(
     for domain in old_domain_set.intersection(&new_domain_set) {
         let old_count = *old_domains.get(*domain).unwrap_or(&0);
         let new_count = *new_domains.get(*domain).unwrap_or(&0);
-        if old_count > 0 {
-            let change_pct =
-                ((new_count as f64 - old_count as f64) / old_count as f64).abs() * 100.0;
-            if old_count != new_count && change_pct >= threshold_pct {
-                changed_domains.push(((*domain).clone(), old_count, new_count));
-            }
-        } else if new_count > 0 {
-            // Old was 0, new is non-zero -> 100% change
+        if significant_count_change(old_count, new_count, threshold_pct) {
             changed_domains.push(((*domain).clone(), old_count, new_count));
         }
     }
@@ -13833,6 +13844,7 @@ fn compute_session_diff(
     }
 
     Ok(DiffResult {
+        remote_endpoints,
         new_domains: added_domains,
         removed_domains,
         changed_domains,
@@ -13844,6 +13856,91 @@ fn compute_session_diff(
         old_quality,
         new_quality,
     })
+}
+
+fn significant_count_change(old: i64, new: i64, threshold_pct: f64) -> bool {
+    old != new
+        && (old == 0 || new == 0 || old.abs_diff(new) as f64 * 100.0 >= old as f64 * threshold_pct)
+}
+
+/// Count one observation per opening, independent of DNS and of whether the
+/// observer stayed alive long enough to record a matching close. A peer is
+/// directional only in the socket-table sense: accepted connections count too.
+fn compare_remote_endpoints(
+    conn: &Connection,
+    old_id: &str,
+    new_id: &str,
+    threshold_pct: f64,
+) -> Result<Option<EndpointDiff>, String> {
+    for column in ["proto", "remote_ip", "remote_port"] {
+        if !column_exists(conn, "events", column)? {
+            return Ok(None);
+        }
+    }
+    let endpoint =
+        endpoint_event_predicate(true, true, column_exists(conn, "events", "ownership_json")?);
+    // Aggregate raw spellings in SQLite first. Merge equivalent IP spellings
+    // and transport case in Rust, without trusting imported column collations.
+    let sql = format!(
+        "SELECT proto,remote_ip,remote_port,COALESCE(({endpoint}),0),COUNT(*) FROM events \
+         WHERE run_id = ? COLLATE BINARY AND event = 'connect' COLLATE BINARY \
+         GROUP BY proto COLLATE BINARY,remote_ip COLLATE BINARY,remote_port COLLATE BINARY,4"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|error| format!("Failed to prepare remote endpoint comparison: {error}"))?;
+    let mut counts = BTreeMap::new();
+    let mut diff = EndpointDiff::default();
+    for (side, run_id) in [old_id, new_id].into_iter().enumerate() {
+        let read_error = |error| format!("Failed to read remote endpoints for '{run_id}': {error}");
+        let rows = stmt
+            .query_map([run_id], |row| {
+                let key = if row.get::<_, bool>(3)? {
+                    remote_endpoint_key(row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?)
+                } else {
+                    None
+                };
+                Ok((key, row.get::<_, i64>(4)?))
+            })
+            .map_err(read_error)?;
+        for row in rows {
+            let (key, count) = row.map_err(read_error)?;
+            if let Some(key) = key {
+                counts.entry(key).or_insert([0_i64; 2])[side] += count;
+            } else {
+                diff.unclassified[side] += count;
+            }
+        }
+    }
+    for ((proto, peer), [old_count, new_count]) in counts {
+        if significant_count_change(old_count, new_count, threshold_pct) {
+            diff.changes.push(EndpointChange {
+                proto,
+                peer,
+                old_count,
+                new_count,
+            });
+        }
+    }
+    Ok(Some(diff))
+}
+
+fn remote_endpoint_key(
+    proto: rusqlite::types::ValueRef<'_>,
+    ip: rusqlite::types::ValueRef<'_>,
+    port: rusqlite::types::ValueRef<'_>,
+) -> Option<(&'static str, std::net::SocketAddr)> {
+    let proto = proto.as_str().ok()?;
+    let proto = if proto.eq_ignore_ascii_case("tcp") {
+        "tcp"
+    } else if proto.eq_ignore_ascii_case("udp") {
+        "udp"
+    } else {
+        return None;
+    };
+    let ip = ip.as_str().ok()?.parse::<IpAddr>().ok()?.to_canonical();
+    let port = u16::try_from(port.as_i64().ok()?).ok()?;
+    (!ip.is_unspecified() && port != 0).then_some((proto, std::net::SocketAddr::new(ip, port)))
 }
 
 fn require_strict_diff_quality(result: &DiffResult) -> Result<(), String> {
@@ -14121,6 +14218,39 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
         println!();
     }
 
+    if let Some(endpoints) = &result.remote_endpoints {
+        println!("{cyan}Remote endpoint openings:{reset}");
+        for change in &endpoints.changes {
+            let color = if change.new_count > change.old_count {
+                green
+            } else {
+                red
+            };
+            println!(
+                "  {} {}: {} → {} ({color}{:+}{reset})",
+                change.proto,
+                change.peer,
+                change.old_count,
+                change.new_count,
+                change.new_count - change.old_count
+            );
+        }
+        if endpoints.changes.is_empty() {
+            println!("  No changes among identified peers at this threshold.");
+        }
+        if endpoints.unclassified != [0, 0] {
+            println!(
+                "  Openings without a usable peer excluded: old={}, new={}",
+                endpoints.unclassified[0], endpoints.unclassified[1]
+            );
+        }
+        println!();
+    } else {
+        println!(
+            "Remote endpoint comparison unavailable (missing protocol, IP or port columns).\n"
+        );
+    }
+
     // New processes
     if !result.new_processes.is_empty() {
         println!(
@@ -14150,7 +14280,11 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
     }
 
     // Summary
-    let has_changes = !result.new_domains.is_empty()
+    let has_changes = result
+        .remote_endpoints
+        .as_ref()
+        .is_some_and(|peers| !peers.changes.is_empty())
+        || !result.new_domains.is_empty()
         || !result.removed_domains.is_empty()
         || !result.changed_domains.is_empty()
         || !result.new_processes.is_empty()
@@ -14220,6 +14354,27 @@ fn output_diff_json(result: &DiffResult) -> Result<(), String> {
         ));
     }
     json.push_str("],\n");
+
+    json.push_str("  \"remote_endpoints\": ");
+    if let Some(endpoints) = &result.remote_endpoints {
+        json.push_str(&format!(
+            "{{\"basis\": \"connect\", \"old_unclassified\": {}, \"new_unclassified\": {}, \"changes\": [",
+            endpoints.unclassified[0], endpoints.unclassified[1]
+        ));
+        for (i, change) in endpoints.changes.iter().enumerate() {
+            if i > 0 {
+                json.push_str(", ");
+            }
+            json.push_str(&format!(
+                "{{\"proto\": \"{}\", \"remote_ip\": \"{}\", \"remote_port\": {}, \"old_count\": {}, \"new_count\": {}}}",
+                change.proto, change.peer.ip(), change.peer.port(), change.old_count, change.new_count
+            ));
+        }
+        json.push_str("]}");
+    } else {
+        json.push_str("null");
+    }
+    json.push_str(",\n");
 
     // new_processes array
     json.push_str("  \"new_processes\": [");
@@ -32908,8 +33063,104 @@ mod tests {
     }
 
     #[test]
+    fn session_diff_finds_peer_changes_without_hostname_or_provider_changes() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO events(ts,run_id,event,provider,comm,proto,remote_ip,remote_port,domain) VALUES
+            ('t','old','connect','openai','agent','tcp','192.0.2.3',443,NULL),
+            ('t','old','connect','openai','agent','tcp','192.0.2.4',443,'unknown'),
+            ('t','old','connect','openai','agent','UDP','2001:0db8:0::1',53,NULL),
+            ('t','new','connect','openai','agent','udp','192.0.2.3',443,NULL),
+            ('t','new','connect','openai','agent','tcp','192.0.2.4',8443,NULL),
+            ('t','new','connect','openai','agent','udp','2001:db8::1',53,'unknown');",
+        ).unwrap();
+        let diff = compute_session_diff(&conn, "old", "new", 100.0, false).unwrap();
+        assert!(diff.new_domains.is_empty() && diff.removed_domains.is_empty());
+        assert!(diff.provider_changes.is_empty());
+        assert!(diff.new_processes.is_empty() && diff.removed_processes.is_empty());
+        let peers = diff.remote_endpoints.unwrap();
+        assert_eq!(peers.unclassified, [0, 0]);
+        let endpoints: Vec<_> = peers
+            .changes
+            .iter()
+            .map(|entry| {
+                (
+                    entry.proto,
+                    entry.peer.to_string(),
+                    entry.old_count,
+                    entry.new_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            endpoints,
+            [
+                ("tcp", "192.0.2.3:443".to_string(), 1, 0),
+                ("tcp", "192.0.2.4:443".to_string(), 1, 0),
+                ("tcp", "192.0.2.4:8443".to_string(), 0, 1),
+                ("udp", "192.0.2.3:443".to_string(), 0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_comparison_reports_missing_evidence_and_counts_only_verified_openings() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE events(run_id TEXT COLLATE NOCASE,event TEXT);")
+            .unwrap();
+        assert!(
+            compare_remote_endpoints(&conn, "A", "a", 0.0)
+                .unwrap()
+                .is_none()
+        );
+        conn.execute_batch(
+            "ALTER TABLE events ADD COLUMN proto TEXT;
+             ALTER TABLE events ADD COLUMN remote_ip TEXT;
+             ALTER TABLE events ADD COLUMN remote_port INTEGER;
+             ALTER TABLE events ADD COLUMN ownership_json TEXT;
+             INSERT INTO events VALUES
+             ('A','connect','tcp','::ffff:192.0.2.2',443,NULL),
+             ('A','connect','tcp','192.0.2.2',443,NULL),
+             ('A','close','tcp','192.0.2.2',443,NULL),
+             ('A','listen','tcp','0.0.0.0',0,NULL),
+             ('A','bind','udp','::',0,NULL),
+             ('A','alert','tcp','192.0.2.2',443,NULL),
+             ('A','connect','tcp','192.0.2.2',443,'{\"remote_present\":false}'),
+             ('A','connect','tcp','0:0::0',443,NULL),
+             ('a','connect','tcp','192.0.2.2',443,NULL),
+             ('a','connect','tcp','not-an-ip',443,NULL),
+             ('a','connect','tcp','192.0.2.2',65536,NULL),
+             ('a','connect',NULL,'192.0.2.2',443,NULL);",
+        )
+        .unwrap();
+        let compare = |threshold| {
+            compare_remote_endpoints(&conn, "A", "a", threshold)
+                .unwrap()
+                .unwrap()
+        };
+        let diff = compare(50.0);
+        assert_eq!(diff.unclassified, [2, 3]);
+        assert_eq!(
+            diff.changes,
+            [EndpointChange {
+                proto: "tcp",
+                peer: "192.0.2.2:443".parse().unwrap(),
+                old_count: 2,
+                new_count: 1
+            }]
+        );
+        assert!(compare(50.01).changes.is_empty());
+        let same = compare_remote_endpoints(&conn, "A", "A", 0.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.unclassified, [2, 2]);
+        assert!(same.changes.is_empty());
+    }
+
+    #[test]
     fn test_diff_result_empty() {
         let result = DiffResult {
+            remote_endpoints: None,
             new_domains: vec![],
             removed_domains: vec![],
             changed_domains: vec![],
@@ -32937,6 +33188,7 @@ mod tests {
         provider_changes.insert("openai".to_string(), (5, 3));
 
         let result = DiffResult {
+            remote_endpoints: None,
             new_domains: vec!["new.example.com".to_string()],
             removed_domains: vec!["old.example.com".to_string()],
             changed_domains: vec![("api.anthropic.com".to_string(), 100, 150)],
@@ -32970,6 +33222,7 @@ mod tests {
     #[test]
     fn test_diff_result_run_ids() {
         let result = DiffResult {
+            remote_endpoints: None,
             new_domains: vec![],
             removed_domains: vec![],
             changed_domains: vec![],
