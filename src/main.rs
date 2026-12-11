@@ -2263,10 +2263,11 @@ fn sensitive_curl_value(prefix: &str, value: &str) -> bool {
 /// Remove quoting from one literal shell operand without evaluating variables,
 /// substitutions or commands. Within double quotes the shell only consumes
 /// backslashes before $, backtick, double quote, backslash or a newline; JSON
-/// escapes such as \u0061 must survive for field-name decoding.
-fn literal_shell_operand(operand: &str, mut quote: Option<char>) -> String {
+/// escapes such as \u0061 must survive for field-name decoding. Return the
+/// unconsumed suffix after the first separator for scanning subsequent words.
+fn literal_shell_operand(operand: &str, mut quote: Option<char>) -> (String, &str) {
     let mut value = String::new();
-    let mut chars = operand.chars().peekable();
+    let mut chars = operand.chars();
     while let Some(character) = chars.next() {
         if quote == Some('\'') {
             if character == '\'' {
@@ -2275,12 +2276,12 @@ fn literal_shell_operand(operand: &str, mut quote: Option<char>) -> String {
                 value.push(character);
             }
         } else if character == '\\' {
-            match chars.peek().copied() {
+            match chars.clone().next() {
                 Some('\n') => {
                     chars.next();
                 }
                 Some(next) if quote.is_none() || matches!(next, '$' | '\x60' | '"' | '\\') => {
-                    value.push(chars.next().expect("peeked character exists"));
+                    value.push(chars.next().expect("next character exists"));
                 }
                 _ => value.push(character),
             }
@@ -2298,7 +2299,7 @@ fn literal_shell_operand(operand: &str, mut quote: Option<char>) -> String {
             value.push(character);
         }
     }
-    value
+    (value, chars.as_str())
 }
 
 /// Free-text shell arguments and config values can include the whole invocation.
@@ -2339,7 +2340,7 @@ fn contains_curl_credential(text: &str) -> bool {
         let quote = (!separate && before.len() < start)
             .then(|| text[..start].chars().next_back())
             .flatten();
-        let value = literal_shell_operand(operand, quote);
+        let (value, _) = literal_shell_operand(operand, quote);
         if sensitive_curl_value(prefix, &value) {
             return true;
         }
@@ -2390,6 +2391,23 @@ fn credential_url_prefix(token: &str) -> Option<&str> {
     (authority.contains('@') || credential_parameter).then_some(&token[..scheme_start])
 }
 
+/// In shell text the opening quote can follow '=' or split a parameter
+/// name. Decode each word once, preserving the raw URL check for real argv
+/// where characters such as '&' are data rather than shell separators.
+fn contains_shell_credential_url(mut text: &str) -> bool {
+    if !text.contains("://") || !text.contains(['\'', '"', '\\']) {
+        return false;
+    }
+    while !text.is_empty() {
+        let (word, rest) = literal_shell_operand(text, None);
+        if credential_url_prefix(&word).is_some() {
+            return true;
+        }
+        text = rest;
+    }
+    false
+}
+
 // A match pattern, session label or shell-command argument may contain several
 // words. Whitespace alone cannot tell us where an embedded credential ends.
 fn contains_credential_marker(value: &str) -> bool {
@@ -2429,6 +2447,9 @@ fn mask_token(token: &str) -> String {
     }
     if let Some(prefix) = credential_url_prefix(token) {
         return format!("{prefix}{REDACTED_PLACEHOLDER}");
+    }
+    if contains_shell_credential_url(token) {
+        return REDACTED_PLACEHOLDER.to_string();
     }
     if let Some(prefix) = credential_header_prefix(token) {
         return format!("{prefix}: {REDACTED_PLACEHOLDER}");
@@ -12516,6 +12537,7 @@ fn redact_config_text(value: &str) -> String {
     // may consume the rest of the string, including whitespace and newlines.
     if credential_header_prefix(value).is_some()
         || credential_url_prefix(value).is_some()
+        || contains_shell_credential_url(value)
         || contains_credential_marker(value)
     {
         return REDACTED_PLACEHOLDER.to_string();
@@ -33668,7 +33690,7 @@ mod tests {
         }
         assert_eq!(
             literal_shell_operand(r#""{\"password\":\"$VALUE \u0061\"}" --verbose"#, None),
-            r#"{"password":"$VALUE \u0061"}"#
+            (r#"{"password":"$VALUE \u0061"}"#.to_string(), "--verbose")
         );
     }
 
@@ -34038,6 +34060,31 @@ mod tests {
             );
             assert_eq!(redact_config_text(command), REDACTED_PLACEHOLDER);
             assert_eq!(redact_argv(&[command], RedactMode::Off), command);
+        }
+    }
+
+    #[test]
+    fn shell_url_assignments_mask_credentials_across_quote_boundaries() {
+        for command in [
+            r#"url="https://guest:quiet@example.test/path"; curl "$url""#,
+            "curl --url='https://example.test/?page=one&sig=quiet'",
+            r#"endpoint="https://example.test/#/route?note=two words&%63ode=quiet""#,
+            r#"curl --url=https://example.test/?view=full\&s'i'g=quiet"#,
+            r#"printf '%s' '"';curl --url='https://example.test/?code=quiet'"#,
+        ] {
+            let argv = ["sh", "-c", command];
+            assert_eq!(redact_argv(&argv, RedactMode::Secrets), "sh -c <redacted>");
+            assert_eq!(redact_config_text(command), REDACTED_PLACEHOLDER);
+            assert_eq!(redact_argv(&argv, RedactMode::Off), argv.join(" "));
+        }
+        for command in [
+            r#"url="https://example.test/path@version"; curl "$url""#,
+            "curl --url='https://example.test/?page=one&email=guest@example.test'",
+            "curl --url='https://example.test/?next=page%26sig%3dexample'",
+            "curl --url='https://example.test/?q=why?code=example'",
+        ] {
+            assert_eq!(mask_token(command), command);
+            assert_eq!(redact_config_text(command), command);
         }
     }
 

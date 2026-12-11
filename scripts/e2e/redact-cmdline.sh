@@ -46,7 +46,8 @@ fake = ['FAKE MULTIWORD\n雪 CREDENTIAL', 'FAKE ASSIGNMENT VALUE',
         'muted-holly', 'quiet-aspen', 'plain-sage', 'mild-thyme', 'calm-mint',
         'faint-acacia', 'hushed-myrtle', 'still-spruce', 'quiet-sequoia', 'soft-cedar',
         'quiet-plum', 'soft-coral', 'pale-fern', 'quiet violet\nsecond line', 'still walnut',
-        'muted sorrel']
+        'muted sorrel', 'quiet-elm', 'calm-poppy', 'pale-iris']
+benign_shell_url = "curl --url='https://example.test/?page=one&email=guest@example.test'"
 benign_json = json.dumps({'model': 'demo', 'max_tokens': 100, 'messages': [{'content': 'ordinary input'}]})
 holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[0],
                f'API_KEY={fake[1]}', f'--token={fake[2]}', fake[3], '', '--model', 'two words',
@@ -78,6 +79,9 @@ holder_argv = ['python3', '-u', '-c', holder_code, 'claude', '--password', fake[
                f"curl -b 'sid={fake[37]}; theme=blue'", '--cookie', 'cookies.txt',
                '--anthropic-api-key', fake[38], '--password', '--azure-client-secret', fake[39],
                f"agent '--custom_auth_token' '{fake[40]}'",
+               f'url="https://guest:{fake[41]}@example.test/path"; curl "$url"',
+               f"curl --url='https://example.test/?page=one&sig={fake[42]}'",
+               benign_shell_url,
                '--data-raw=page=one&view=full',
                '--url=https://example.test/path@version',
                '--url=https://example.test/?page=one&view=full#chapter',
@@ -116,6 +120,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
     try:
         command = [binary, '--no-config', '--pid', str(holder.pid), '--no-descendants',
                    '--pattern', fake[4], '--pattern', f'fixture --password {fake[11]}',
+                   '--pattern', f"curl --url='https://example.test/?view=two&sig={fake[43]}'",
                    '--session-name', f'fixture TOKEN={fake[12]}',
                    '--interval-ms', '20', '--no-dns', '--no-banner',
                    '--json', '--stats-interval-ms', '0', '--sqlite', str(case / 'events.sqlite'),
@@ -156,7 +161,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert all(fake[4] in value for value in sessions[0][:2]), 'off changed session metadata'
         elif mode == 'all':
             assert all(value == f'<redacted:{len(holder_argv)} args>' for value in durable), 'all leaked argv or counted wrong'
-            assert sessions[0][0].startswith('<redacted:') and sessions[0][1] == '<redacted:2 patterns>'
+            assert sessions[0][0].startswith('<redacted:') and sessions[0][1] == '<redacted:3 patterns>'
             assert sessions[0][2] == '<redacted>', 'all leaked session name'
         else:
             for value in durable + list(sessions[0]):
@@ -171,6 +176,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
             assert all('--url=https://example.test/path@version' in value for value in durable), 'benign URL changed'
             assert all('--url=https://example.test/?page=one&view=full#chapter' in value for value in durable), 'benign query changed'
             assert all('--url=https://example.test/?q=why?code=example' in value for value in durable), 'query value treated as a new field'
+            assert all(benign_shell_url in value for value in durable), 'benign quoted URL changed'
             assert all('-u -c import json,socket,sys' in value for value in durable), 'Python option mistaken for basic auth'
             assert all('http.https://example.test/.extraHeader=Authorization: <redacted>' in value for value in durable), 'Git header mask missing'
             assert all('-u <redacted> -U<redacted> --url=<redacted>' in value for value in durable), 'HTTP credential masks missing'
@@ -179,6 +185,7 @@ for mode in ['secrets', 'off', 'all', 'audit']:
         if mode != 'audit':
             assert any(fake[0] in row.get('cmdline', '') for row in live), 'live display policy changed'
             assert any(fake[20] in row.get('cmdline', '') for row in live), 'live URL display policy changed'
+            assert all(any(fake[i] in row.get('cmdline', '') for row in live) for i in (41,42)), 'live quoted URL display policy changed'
             assert any(fake[27] in row.get('cmdline', '') for row in live), 'live form display policy changed'
             assert any(fake[30] in row.get('cmdline', '') for row in live), 'live JSON display policy changed'
         else:
