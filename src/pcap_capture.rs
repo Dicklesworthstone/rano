@@ -34,6 +34,9 @@ const TCP_REASSEMBLY_MAX_FLOWS: usize = 128;
 const TCP_REASSEMBLY_MAX_HISTORY: usize = 4096;
 const TCP_REASSEMBLY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const TCP_REASSEMBLY_IDLE_TTL: Duration = Duration::from_secs(30);
+// Outstanding DNS questions hold at most one 253-byte name per ID, never
+// request payloads. This separate bound also covers pipelined requests.
+const TCP_DNS_MAX_QUESTIONS: usize = 64;
 // Bound sparse reordering independently of the shared payload allocation cap.
 const TCP_REASSEMBLY_MAX_PENDING: usize = 32;
 const TCP_REASSEMBLY_MAX_WINDOW: usize = 256 * 1024;
@@ -1513,6 +1516,84 @@ struct PendingTcpSegment {
     captured_at: SystemTime,
 }
 
+#[cfg(feature = "pcap")]
+#[derive(PartialEq)]
+struct DnsQuestion {
+    name: String,
+    kind: u16,
+    class: u16,
+}
+
+#[cfg(feature = "pcap")]
+impl DnsQuestion {
+    // The TCP framer has already supplied exactly one complete DNS message.
+    // The response parser still validates the answer sections before use.
+    fn read(message: &[u8], response: bool) -> Option<(u16, Self)> {
+        let qr = if response { 0x80 } else { 0 };
+        if message.len() < 12
+            || message[2] & 0xf8 != qr // QR and standard query opcode
+            || message[4..6] != [0, 1]
+        {
+            return None;
+        }
+        let id = u16::from_be_bytes([message[0], message[1]]);
+        let mut offset = 12;
+        let name = parse_dns_name(message, &mut offset, 0)?.to_ascii_lowercase();
+        let fields = message.get(offset..offset + 4)?;
+        Some((
+            id,
+            Self {
+                name,
+                kind: u16::from_be_bytes([fields[0], fields[1]]),
+                class: u16::from_be_bytes([fields[2], fields[3]]),
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "pcap")]
+#[derive(Default)]
+struct DnsTransactions {
+    // Absence means we only have transport evidence. Once a question was
+    // seen, an empty table means a reply would replay a completed exchange.
+    questions: Option<HashMap<u16, Option<DnsQuestion>>>,
+}
+
+#[cfg(feature = "pcap")]
+impl DnsTransactions {
+    fn observe(&mut self, message: &[u8], response: bool) -> bool {
+        if response && self.questions.is_none() {
+            return true;
+        }
+        let Some((id, question)) = DnsQuestion::read(message, response) else {
+            return !response;
+        };
+        let pending = self.questions.get_or_insert_default();
+        if response {
+            if pending.get(&id).and_then(Option::as_ref) != Some(&question) {
+                // A contradictory reply cannot consume the genuine request.
+                return false;
+            }
+            pending.remove(&id);
+            return true;
+        }
+        let full = pending.len() >= TCP_DNS_MAX_QUESTIONS;
+        match pending.entry(id) {
+            Entry::Occupied(mut slot) => {
+                // Concurrent reuse of one ID cannot establish which request
+                // was answered. Keep this ID ambiguous until the next epoch.
+                slot.insert(None);
+                false
+            }
+            Entry::Vacant(_) if full => false,
+            Entry::Vacant(slot) => {
+                slot.insert(Some(question));
+                true
+            }
+        }
+    }
+}
+
 /// Inclusive range of ACKs supported by the observed SYN and subsequent
 /// contiguous sequence space. Keep its length so crossing zero stays exact.
 #[cfg(feature = "pcap")]
@@ -1576,6 +1657,9 @@ struct TcpStream {
     // ClientHello bytes and DNS requests can arrive before the server's
     // SYN/ACK. Keep the ACK span even after consuming a complete request.
     observed_peer_acks: Option<TcpAckRange>,
+    // The client holds early questions only until a matching SYN/ACK.
+    // The server owns them thereafter so a client FIN cannot erase them.
+    dns: DnsTransactions,
     next_sequence: u32,
     contiguous_bytes: u32,
     buffer: Vec<u8>,
@@ -1607,6 +1691,7 @@ impl TcpStream {
             peer_ack_range: None,
             peer_data_limit: None,
             observed_peer_acks: None,
+            dns: DnsTransactions::default(),
             next_sequence: syn_sequence.wrapping_add(1),
             contiguous_bytes: 0,
             buffer: Vec::new(),
@@ -2131,6 +2216,7 @@ impl TcpReassembly {
             self.discard(&reverse, counters);
         }
         let mut handshake_request_range = None;
+        let mut handshake_dns = None;
         if syn && packet.tcp_flags & 0x10 != 0 {
             let incompatible = self.flows.get(&reverse).is_some_and(|peer| {
                 packet
@@ -2167,6 +2253,9 @@ impl TcpReassembly {
                 }
                 self.discard(&reverse, counters);
             } else if let Some(peer) = self.flows.get_mut(&reverse) {
+                if peer.peer_syn_sequence.is_none() && peer.syn_acknowledgement.is_none() {
+                    handshake_dns = Some(std::mem::take(&mut peer.dns));
+                }
                 peer.peer_syn_sequence = Some(packet.tcp_sequence);
                 if matches!(peer.kind, TcpStreamKind::Tls) {
                     let first = packet.tcp_sequence.wrapping_add(1);
@@ -2282,6 +2371,9 @@ impl TcpReassembly {
         if handshake_request_range.is_some() {
             stream.peer_ack_range = handshake_request_range;
         }
+        if let Some(queries) = handshake_dns {
+            stream.dns = queries;
+        }
         // On a replacement DNS connection, a contiguous server sequence
         // alone can belong to more than one generation. Require response ACKs
         // to agree with the handshake and observed contiguous request bytes,
@@ -2356,12 +2448,31 @@ impl TcpReassembly {
             .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
         {
             stream.last_captured_at = captured_at;
-            stream.accept(
+            // Even with verified TCP progress, old and new sequence and ACK
+            // ranges can overlap. Cross-check the echoed transaction against
+            // fully reassembled questions on ordered replacement connections.
+            // First-epoch queues can deliver opposite directions out of order.
+            let check_dns = !stream.reorder_allowed
+                && matches!(stream.kind, TcpStreamKind::Dns)
+                && packet.src_port != packet.dst_port;
+            let response = packet.src_port == DNS_PORT;
+            let mut local_dns = std::mem::take(&mut stream.dns);
+            let transactions = if check_dns && !response && stream.peer_syn_sequence.is_some() {
+                self.flows.get_mut(&reverse).map(|server| &mut server.dns)
+            } else {
+                None
+            }
+            .unwrap_or(&mut local_dns);
+            let accepted = stream.accept(
                 packet.tcp_sequence.wrapping_add(u32::from(syn)),
                 packet.payload,
                 captured_at,
                 self.max_bytes.saturating_sub(self.allocated_bytes),
                 |payload, frame_captured_at| {
+                    if check_dns && !transactions.observe(&payload[2..], response) {
+                        counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                     handle_transport_packet(
                         TransportPacket { payload, ..packet },
                         frame_captured_at,
@@ -2370,7 +2481,9 @@ impl TcpReassembly {
                         counters,
                     );
                 },
-            )
+            );
+            stream.dns = local_dns;
+            accepted
         } else {
             // Offline replay must not compress a capture-time idle interval
             // into an apparently contiguous connection. Backwards capture
@@ -7696,6 +7809,108 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn paired_dns_replacement_matches_transactions_when_both_tcp_ranges_overlap() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let reply = |name: &str, kind| {
+            dns_response_with_records(name, kind, &[(name, 1, 90, vec![203, 0, 113, 4])])
+        };
+        let current = reply("new.test", 1);
+        let mut wrong_id = current.clone();
+        wrong_id[0] ^= 1;
+        let mut request = dns_response_with_records("NeW.TeSt", 1, &[]);
+        request[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+        let request = frame_tcp_dns(&[&request]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for stale in [reply("old.test", 1), wrong_id, reply("new.test", 255)] {
+            for early in [false, true] {
+                for history in [0, TCP_REASSEMBLY_MAX_HISTORY] {
+                    let mut capture = TcpTestCapture::new();
+                    capture.streams.max_history = history;
+                    let start = u32::MAX - 6;
+                    let response_start = u32::MAX - 4;
+                    let consumed = start.wrapping_add(request.len() as u32);
+                    let syn = (start - 1, 0, 0x02);
+                    let handshake = (response_start - 1, start, 0x12);
+                    capture.feed(client, syn, &[], captured, now);
+                    capture.feed(server, handshake, &[], captured, now);
+                    capture.feed(client, (start, response_start, 0x14), &[], captured, now);
+                    capture.feed(client, syn, &[], captured, now);
+                    if !early {
+                        capture.feed(server, handshake, &[], captured, now);
+                    }
+                    for (offset, data) in [(0, &request[..8]), (8, &request[8..])] {
+                        capture.feed(
+                            client,
+                            (start.wrapping_add(offset), response_start, 0x18),
+                            data,
+                            captured,
+                            now,
+                        );
+                    }
+                    // Delayed or repeated SYN/ACK, then a client half-close.
+                    capture.feed(server, handshake, &[], captured, now);
+                    capture.feed(client, (consumed, response_start, 0x11), &[], captured, now);
+                    let data = frame_tcp_dns(&[&stale, &current, &current]);
+                    let mut emitted = Vec::new();
+                    for (offset, bytes) in [(0, &data[..2]), (2, &data[2..])] {
+                        emitted.extend(capture.feed(
+                            server,
+                            (response_start.wrapping_add(offset), consumed + 1, 0x18),
+                            bytes,
+                            captured,
+                            now,
+                        ));
+                    }
+                    assert!(matches!(emitted.as_slice(),
+                        [PcapMsg::DnsMapping { hostname, .. }] if hostname == "new.test"));
+                    // The stale response and the duplicate answer are rejected.
+                    assert_eq!(capture.counters.snapshot().rejected_frames, 2);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_dns_transactions_support_pipelining_and_bound_ambiguous_ids() {
+        let mut transactions = DnsTransactions::default();
+        let question = |id: u16, reply: bool| {
+            let mut data = dns_response_with_records("lookup.test", 1, &[]);
+            data[..2].copy_from_slice(&id.to_be_bytes());
+            if !reply {
+                data[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+            }
+            data
+        };
+        // Response-only evidence retains its original handling.
+        assert!(transactions.observe(&question(0, true), true));
+        let limit = TCP_DNS_MAX_QUESTIONS as u16;
+        for id in 0..limit {
+            assert!(transactions.observe(&question(id, false), false));
+        }
+        assert!(!transactions.observe(&question(limit, false), false));
+        assert!(!transactions.observe(&question(limit, true), true));
+        assert_eq!(
+            transactions.questions.as_ref().unwrap().len(),
+            limit as usize
+        );
+        assert!(!transactions.observe(&question(0, false), false));
+        assert!(!transactions.observe(&question(0, true), true));
+        for id in (1..limit).rev() {
+            assert!(transactions.observe(&question(id, true), true));
+            assert!(!transactions.observe(&question(id, true), true));
+        }
+        // Completed IDs can be reused, and a free slot accepts a new ID.
+        for id in [1, limit] {
+            assert!(transactions.observe(&question(id, false), false));
+            assert!(transactions.observe(&question(id, true), true));
         }
     }
 

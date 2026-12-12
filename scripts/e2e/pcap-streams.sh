@@ -289,6 +289,34 @@ try:
     retired = [*closed[:2], tcp_frame(client, 2001, old_query, ack=4001),
                tcp_frame(dns_flow, 4001, old_response[:9], ack=old_ack),
                tcp_frame(client, old_ack, flags=0x14, ack=4010)]
+    # Both initial sequence numbers and the request length repeat. Transport
+    # checks cannot distinguish these two messages. The replacement request
+    # still tells us the expected ID, name, type and class.
+    transaction_baseline = os.environ.get('RANO_PCAP_TRANSACTION_BASELINE')
+    changed_type = response.replace(dns_question(name), dns_question(name)[:-4] + b'\x00\xff\x00\x01')
+    changed_id = response[:2] + b'\x00\x02' + response[4:]
+    for case, answer, cut, previous_name in [
+        ('name', old_response, 9, old_name), ('type', changed_type, 9, name),
+        ('id', changed_id, 2, name), ('valid', response, 9, name)
+    ]:
+        label = f'dns-reused-transaction-{case}'
+        assert response[:cut] == answer[:cut] and len(answer) == len(response)
+        prefix = tcp_frame(dns_flow, 4001, response[:cut], ack=old_ack)
+        suffix = tcp_frame(dns_flow, 4001 + cut, answer[cut:], ack=old_ack)
+        frames = retired + paired_exchange(2000, 4000)[:3] + [prefix, suffix]
+        fixture = capture(label, frames)
+        if case == 'valid':
+            observe(label, fixture, name, 'dns', 1, rejected=1, first_byte_frame=8)
+        else:
+            observe(label, fixture, 'unknown', None, 0, rejected=2)
+            # A rejected reply cannot spend the outstanding transaction or
+            # discard an independently framed correct answer that follows it.
+            recover = frames + [tcp_frame(dns_flow, 4001 + len(answer), response, ack=old_ack)]
+            observe(label + '-recover', capture(label + '-recover', recover), name, 'dns', 1,
+                    rejected=2, first_byte_frame=10)
+        if transaction_baseline:
+            observe('baseline-' + label, fixture, previous_name, 'dns', 1,
+                    str(Path(transaction_baseline).resolve()), rejected=1, first_byte_frame=8)
     unpaired = retired + paired_exchange(500, 4000)[1:]
     observe('dns-unpaired-syn', capture('dns-unpaired-syn', unpaired), name, 'dns', 1,
             rejected=2, first_byte_frame=7)  # retired prefix and unanchored request

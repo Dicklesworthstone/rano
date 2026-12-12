@@ -84,8 +84,23 @@ SYN/ACK arrives late, its sequence must agree with the acknowledgements on
 the retained requests, including requests already parsed. A missing or
 inconsistent acknowledgement cannot extend the range used to accept a
 response. Missing request bytes can leave the response unresolved.
-Connections whose earlier and current sequence and acknowledgement ranges
-overlap can still be ambiguous.
+
+On ordered replacement connections the DNS transaction adds a second
+check when the client and server initial sequence numbers both repeat.
+Once the client stream supplies a complete standard question, each reply
+must echo an outstanding transaction ID, case-insensitive name, type and
+class. The check survives a delayed or repeated SYN/ACK and a subsequent
+client half-close. Replies may arrive in a different order than questions.
+A contradictory reply increments `rejected_frames` and leaves the question
+available for a later valid answer. A matching reply consumes the ID.
+Concurrent reuse of an outstanding ID makes that ID ambiguous until the
+next connection. Each connection retains up to 64 question entries, each
+with at most 253 bytes of name data, separate from the wire-buffer budget.
+Ambiguous IDs and questions exceeding that limit count as rejections.
+
+First-epoch reordering, response-only captures and streams without a
+reassembled question retain their existing transport checks. Overlapping
+sequence ranges with identical IDs and questions can still be ambiguous.
 
 # Pcap Domain Attribution Design
 
