@@ -3919,7 +3919,8 @@ fn main() {
         } else {
             scan_sockets(&targets, &snapshot, args.include_udp, &mut present_ipv6)
         };
-        let mut unobservable: HashSet<_> = inode_errors.iter().map(|(pid, _)| *pid).collect();
+        let incomplete_descriptors: HashSet<_> = inode_errors.iter().map(|(pid, _)| *pid).collect();
+        let mut unobservable = incomplete_descriptors.clone();
         // An incomplete descriptor scan cannot establish socket absence, but
         // the owners it did confirm remain positive evidence. Attribution
         // failures are different: their process/root/provider metadata cannot
@@ -3967,12 +3968,16 @@ fn main() {
             }
         }
         let mut seen_keys = preserve_unobservable_keys(active.keys(), &unobservable, &snapshot);
-        // Missing descriptors can conceal a socket, but cannot undo a verified
-        // change to its owner attribution. Only uncertain process metadata
-        // needs the earlier attribution until visibility recovers.
+        // Descriptor and metadata failures are independent. Losing argv
+        // does not invalidate a complete scan that proves the previous
+        // primary relinquished its last fd. Retaining it here would hide
+        // the verified co-owner below for the entire metadata outage.
         seen_keys.retain(|key| {
-            unattributable.contains(&key.process.pid)
-                || attribution_is_current(key, &snapshot, &monitored_roots, &pid_meta)
+            if unattributable.contains(&key.process.pid) {
+                ownership_still_possible(key, &targets, &incomplete_descriptors, &inode_owners)
+            } else {
+                attribution_is_current(key, &snapshot, &monitored_roots, &pid_meta)
+            }
         });
         // A failed socket table supplies no evidence of closure for its
         // family and protocol. It cannot resurrect an exited, excluded or
@@ -9646,6 +9651,21 @@ fn preserve_unobservable_keys<'a>(
     .collect()
 }
 
+/// Called after generation checks. An unscanned or incompletely scanned
+/// process may still hold its old socket, even if another owner is visible.
+fn ownership_still_possible(
+    key: &ConnKey,
+    targets: &HashSet<u32>,
+    incomplete_descriptors: &HashSet<u32>,
+    owners: &HashMap<u64, Vec<ProcessIdentity>>,
+) -> bool {
+    !targets.contains(&key.process.pid)
+        || incomplete_descriptors.contains(&key.process.pid)
+        || owners
+            .get(&key.inode)
+            .is_some_and(|holders| holders.binary_search(&key.process).is_ok())
+}
+
 fn attribution_is_current(
     key: &ConnKey,
     snapshot: &ProcessSnapshot,
@@ -9815,7 +9835,7 @@ fn unobservable_processes(
             if !seen.insert(current) {
                 errors.entry(process.pid).or_insert_with(|| {
                     format!(
-                        "cannot attribute tracked PID {}: cyclic process snapshot; preserving prior socket observations",
+                        "cannot attribute tracked PID {}: cyclic process snapshot; withholding new attribution",
                         process.pid
                     )
                 });
@@ -9824,7 +9844,7 @@ fn unobservable_processes(
             if snapshot.unreadable_arguments.contains(&current) {
                 errors.entry(process.pid).or_insert_with(|| {
                     format!(
-                        "cannot attribute tracked PID {}: arguments of live PID {} are unreadable; preserving prior socket observations",
+                        "cannot attribute tracked PID {}: arguments of live PID {} are unreadable; withholding new attribution",
                         process.pid, current
                     )
                 });
@@ -9834,7 +9854,7 @@ fn unobservable_processes(
                 if exists(current) {
                     errors.entry(process.pid).or_insert_with(|| {
                         format!(
-                            "cannot observe tracked PID {}: live PID {} is missing from the process snapshot; preserving prior socket observations",
+                            "cannot observe tracked PID {}: live PID {} is missing from the process snapshot; withholding new attribution",
                             process.pid, current
                         )
                     });
@@ -9848,7 +9868,7 @@ fn unobservable_processes(
                 {
                     errors.entry(process.pid).or_insert_with(|| {
                         format!(
-                            "cannot attribute tracked PID {}: identity, ancestry or arguments of PID {} changed or became unreadable during poll; preserving prior socket observations",
+                            "cannot attribute tracked PID {}: identity, ancestry or arguments of PID {} changed or became unreadable during poll; withholding new attribution",
                             process.pid, current
                         )
                     });
@@ -9871,7 +9891,7 @@ fn unobservable_processes(
                 ParentLink::Inconsistent(parent) => {
                     errors.entry(process.pid).or_insert_with(|| {
                         format!(
-                            "cannot attribute tracked PID {}: parent PID {} started after child PID {}; process snapshot inconsistent; preserving prior socket observations",
+                            "cannot attribute tracked PID {}: parent PID {} started after child PID {}; process snapshot inconsistent; withholding new attribution",
                             process.pid, parent.pid, stat.identity.pid
                         )
                     });
@@ -21529,6 +21549,48 @@ mod tests {
             preserve_unobservable_keys(keys.iter(), &inaccessible, &ProcessSnapshot::default())
                 .contains(&key)
         );
+    }
+
+    #[test]
+    fn lost_metadata_preserves_only_possible_descriptor_ownership() {
+        let mut key = create_test_event("2026-12-12T10:00:00Z", "connect", Provider::Anthropic).key;
+        key.process = ProcessIdentity {
+            pid: 10,
+            start_time: 100,
+        };
+        let other = ProcessIdentity {
+            pid: 20,
+            start_time: 200,
+        };
+        let both = HashSet::from([10, 20]);
+        let healthy = HashSet::new();
+        let held = HashMap::from([(key.inode, vec![key.process, other])]);
+        assert!(ownership_still_possible(&key, &both, &healthy, &held));
+        for released in [
+            HashMap::new(),
+            HashMap::from([(key.inode, vec![other])]),
+            HashMap::from([(key.inode + 1, vec![key.process])]),
+        ] {
+            assert!(!ownership_still_possible(&key, &both, &healthy, &released));
+            assert!(!ownership_still_possible(
+                &key,
+                &both,
+                &HashSet::from([20]),
+                &released,
+            ));
+            assert!(ownership_still_possible(
+                &key,
+                &both,
+                &HashSet::from([10]),
+                &released,
+            ));
+            assert!(ownership_still_possible(
+                &key,
+                &HashSet::from([20]),
+                &healthy,
+                &released,
+            ));
+        }
     }
 
     #[test]

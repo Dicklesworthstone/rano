@@ -894,6 +894,106 @@ for kind in ('exit','excluded'):
 exercise(binary,'tcp-table')
 if os.environ.get('RANO_TABLE_SCOPE_ONLY')=='1':raise SystemExit(0)
 
+# Losing argv cannot undo a complete descriptor scan. Keep both sibling
+# processes alive throughout the handoff so PID exit cannot explain it.
+def shared_release(executable,baseline=False):
+    import contextlib,socket
+    case=root/('baseline-release' if baseline else 'candidate-release');case.mkdir()
+    holder_code='''import os,sys
+a,b=map(int,sys.argv[1:3])
+for action in sys.stdin:
+    if action.strip()=='close':
+        os.close(a);os.close(b)
+    else:
+        os.write(a,b'x');assert os.read(b,1)==b'x'
+    print('ok',flush=True)
+'''
+    def command(holder,action):
+        print(action,file=holder.stdin,flush=True)
+        assert select.select([holder.stdout],[],[],5)[0] and holder.stdout.readline()=='ok\n'
+    def inventory(holder):
+        links=[os.readlink(path) for path in pathlib.Path(f'/proc/{holder.pid}/fd').iterdir()]
+        return {link[8:-1] for link in links if link.startswith('socket:[')}
+    with contextlib.ExitStack() as stack:
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1',0));listener.listen()
+            with socket.create_connection(listener.getsockname()) as client, listener.accept()[0] as peer:
+                fds=(client.fileno(),peer.fileno())
+                holders=[stack.enter_context(subprocess.Popen(
+                    ['python3','-u','-c',holder_code,*map(str,fds),marker],pass_fds=fds,
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)) for marker in ('claude','codex')]
+        primary,secondary=sorted(holders,key=lambda child:child.pid)
+        providers=dict(zip([h.pid for h in holders],['anthropic','openai']))
+        for holder in holders:command(holder,'proof')
+        inodes=inventory(primary)
+        assert len(inodes)==2 and inventory(secondary)==inodes
+        active=case/'fault-active';probe=case/'fault-probe';database=case/'events.sqlite'
+        env=dict(os.environ,LD_PRELOAD=str(library),RANO_TEST_BLOCK_PATH=f'/proc/{primary.pid}/cmdline',
+                 RANO_TEST_FAULT_ACTIVE=str(active),RANO_TEST_FAULT_PROBE=str(probe))
+        with open(case/'stdout.jsonl','w') as out,open(case/'stderr','w') as err:
+            monitor=subprocess.Popen([executable,'--no-config','--pid',str(primary.pid),'--pid',str(secondary.pid),
+                '--no-descendants','--no-dns','--no-udp','--no-banner','--json','--interval-ms','30',
+                '--sqlite',str(database),'--db-flush-ms','10','--db-batch-size','1','--retry-threshold','1',
+                '--log-file',str(case/'file.jsonl'),'--log-format','json'],env=env,stdout=out,stderr=err)
+        def checkpoint(events,activity,failed=True):
+            count=probe.stat().st_size if probe.exists() else 0
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline and monitor.poll() is None:
+                if not failed or (probe.exists() and probe.stat().st_size>=count+4):
+                    try:
+                        with sqlite3.connect(database) as conn:
+                            rows=conn.execute('SELECT event,pid FROM events ORDER BY id').fetchall()
+                            poll=conn.execute('SELECT active_at_poll,poll_valid FROM sessions').fetchone()
+                        if rows==events and poll==(activity,int(not failed)):return
+                    except sqlite3.OperationalError:pass
+                time.sleep(.025)
+            raise AssertionError(f'{case}: expected {events}, activity={activity}, failed={failed}')
+        try:
+            initial=[('connect',primary.pid)]*2
+            checkpoint(initial,2,False)
+            active.write_text('deny only primary argv')
+            checkpoint(initial,2)
+            command(primary,'close');command(secondary,'proof')
+            assert not inventory(primary) and inventory(secondary)==inodes
+            switched=initial+[('connect',secondary.pid)]*2+[('close',primary.pid)]*2
+            checkpoint(initial if baseline else switched,2)
+            command(secondary,'close')
+            assert not inventory(secondary) and all(h.poll() is None for h in holders)
+            expected=initial if baseline else switched+[('close',secondary.pid)]*2
+            checkpoint(expected,2 if baseline else 0)
+        finally:
+            if monitor.poll() is None:monitor.send_signal(signal.SIGTERM)
+            try:monitor.wait(timeout=10)
+            except subprocess.TimeoutExpired:monitor.kill();monitor.wait(timeout=5)
+        live=list(map(json.loads,(case/'stdout.jsonl').read_text().splitlines()))
+        rows=[r for r in live if 'event' in r]
+        assert [(r['event'],r['pid']) for r in rows]==expected
+        assert [r for r in map(json.loads,(case/'file.jsonl').read_text().splitlines()) if 'event' in r]==rows
+        summary=next(r['summary'] for r in live if 'summary' in r)
+        assert monitor.returncode==1 and summary['observation_failed'] and summary['peak_active']==2
+        assert summary['sqlite']['observed']==summary['sqlite']['persisted']==len(expected)
+        assert summary['active']==(2 if baseline else 0)
+        with sqlite3.connect(database) as conn:
+            stored=conn.execute('SELECT event,pid,provider,ownership_json,retry_count FROM events ORDER BY id').fetchall()
+            assert [(r[0],r[1]) for r in stored]==expected
+            assert conn.execute('SELECT failed FROM session_observation_outcomes').fetchone()==(1,)
+        episodes={}
+        for r,(event,pid,provider,metadata,retry) in zip(rows,stored):
+            owner=json.loads(metadata)
+            assert owner==json.loads(r['ownership_json']) and owner['inode'] in inodes
+            assert provider==providers[pid]==r['provider'] and owner['provider_origin']['pid']==pid
+            if pid==primary.pid:assert retry is None
+            else:assert [p['pid'] for p in owner['owners']]==[secondary.pid]
+            episodes.setdefault((pid,owner['inode'],owner['observation_id']),[]).append(event)
+        assert len(episodes)==(2 if baseline else 4)
+        assert all(kinds==(['connect'] if baseline else ['connect','close']) for kinds in episodes.values())
+        print(f'  PASS {case.name}: '+('stale primary hid the transfer and final closes' if baseline else
+            'surviving provider acquired both endpoints and recorded both closes during primary argv loss'),flush=True)
+
+release_baseline=os.environ.get('RANO_SHARED_RELEASE_BASELINE')
+if release_baseline:shared_release(release_baseline,baseline=True)
+shared_release(binary)
+
 
 for kind in ('stat','cmdline','enumeration','shared-stat'):exercise(binary,kind)
 baseline=os.environ.get('RANO_SNAPSHOT_BASELINE')

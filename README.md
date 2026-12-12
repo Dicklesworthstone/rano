@@ -207,6 +207,13 @@ open. Only the later scan supplies socket observations, and the poll retains
 the earlier visibility failure. A socket seen only through an unverified task
 remains unreported.
 
+If a selected process's command line becomes unreadable, a complete
+descriptor scan still establishes when that process releases its last copy
+of a socket. A verified co-owner can take over immediately, even before the
+former primary's arguments become readable. An incomplete descriptor scan
+keeps the old ownership uncertain. The transfer alone cannot trigger a
+network retry, and the metadata failure stays visible in session health.
+
 The running observer always excludes its own PID from monitored targets, including explicit PID selection and descendant expansion. Its `--pattern` arguments and PTR lookup sockets therefore cannot create apparent AI traffic. Monitored parents, siblings and other descendants remain observable.
 
 | Command | Linux | macOS |
