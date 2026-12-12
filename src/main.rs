@@ -1565,6 +1565,9 @@ struct ProviderMatcher {
     anthropic: Vec<String>,
     openai: Vec<String>,
     google: Vec<String>,
+    // A user can deliberately match the installation path of a runtime,
+    // including by explicitly repeating one of the built-in markers.
+    explicit: HashMap<Provider, HashSet<String>>,
 }
 
 impl Default for ProviderMatcher {
@@ -1573,6 +1576,7 @@ impl Default for ProviderMatcher {
             anthropic: vec!["claude".to_string(), "anthropic".to_string()],
             openai: vec!["codex".to_string(), "openai".to_string()],
             google: vec!["gemini".to_string(), "google".to_string()],
+            explicit: HashMap::new(),
         }
     }
 }
@@ -6222,20 +6226,28 @@ fn apply_provider_config(
             anthropic: Vec::new(),
             openai: Vec::new(),
             google: Vec::new(),
+            explicit: HashMap::new(),
         };
     }
 
-    if let Some(patterns) = config.anthropic {
-        let normalized = normalize_patterns(patterns);
-        matcher.anthropic = merge_patterns(matcher.anthropic.clone(), normalized, mode);
-    }
-    if let Some(patterns) = config.openai {
-        let normalized = normalize_patterns(patterns);
-        matcher.openai = merge_patterns(matcher.openai.clone(), normalized, mode);
-    }
-    if let Some(patterns) = config.google {
-        let normalized = normalize_patterns(patterns);
-        matcher.google = merge_patterns(matcher.google.clone(), normalized, mode);
+    for (provider, patterns, target) in [
+        (
+            Provider::Anthropic,
+            config.anthropic,
+            &mut matcher.anthropic,
+        ),
+        (Provider::OpenAI, config.openai, &mut matcher.openai),
+        (Provider::Google, config.google, &mut matcher.google),
+    ] {
+        if let Some(patterns) = patterns {
+            let normalized = normalize_patterns(patterns);
+            matcher
+                .explicit
+                .entry(provider)
+                .or_default()
+                .extend(normalized.iter().cloned());
+            *target = merge_patterns(std::mem::take(target), normalized, mode);
+        }
     }
 
     Ok(())
@@ -10610,7 +10622,7 @@ fn record_process(
     let pid = stat.identity.pid;
     let comm = stat.comm.clone();
     let cmdline = argv.join(" ");
-    let provider = provider_from_text(&comm, &cmdline, matcher);
+    let provider = provider_from_text(&comm, &cmdline, argv.first().map(String::as_str), matcher);
     let provider_origin = (provider != Provider::Unknown).then_some(stat.identity);
     let parent = stat.ppid;
     snapshot.stat.insert(pid, stat);
@@ -10627,8 +10639,38 @@ fn record_process(
     parent
 }
 
-fn provider_from_text(comm: &str, cmdline: &str, matcher: &ProviderMatcher) -> Provider {
-    let text = format!("{} {}", comm.to_lowercase(), cmdline.to_lowercase());
+/// Only strip directories from a generic interpreter's argv[0]. A script
+/// path in a later argument or a provider's own executable remains evidence.
+/// Use the intact argument boundary even when directory names contain spaces.
+fn interpreter_prefix_len(argv0: &str) -> Option<usize> {
+    let (directory, name) = argv0.rsplit_once('/')?;
+    let python = name.strip_prefix("python").is_some_and(|version| {
+        version.is_empty()
+            || version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    (python
+        || matches!(
+            name,
+            "node" | "nodejs" | "bun" | "deno" | "sh" | "bash" | "dash" | "zsh"
+        ))
+    .then_some(directory.len() + 1)
+}
+
+fn provider_from_text(
+    comm: &str,
+    cmdline: &str,
+    argv0: Option<&str>,
+    matcher: &ProviderMatcher,
+) -> Provider {
+    let comm = comm.to_lowercase();
+    let runtime = argv0
+        .and_then(interpreter_prefix_len)
+        .and_then(|prefix| cmdline.get(prefix..));
+    let text = format!("{comm} {}", runtime.unwrap_or(cmdline).to_lowercase());
+    let full = (runtime.is_some() && !matcher.explicit.is_empty())
+        .then(|| format!("{comm} {}", cmdline.to_lowercase()));
     let matches: Vec<_> = [
         (Provider::Anthropic, &matcher.anthropic),
         (Provider::OpenAI, &matcher.openai),
@@ -10636,9 +10678,16 @@ fn provider_from_text(comm: &str, cmdline: &str, matcher: &ProviderMatcher) -> P
     ]
     .into_iter()
     .filter_map(|(provider, patterns)| {
+        let explicit = matcher.explicit.get(&provider);
         patterns
             .iter()
-            .any(|pattern| text.contains(pattern))
+            .any(|pattern| {
+                let input = full
+                    .as_ref()
+                    .filter(|_| explicit.is_some_and(|rules| rules.contains(pattern)))
+                    .unwrap_or(&text);
+                input.contains(pattern)
+            })
             .then_some(provider)
     })
     .collect();
@@ -21578,7 +21627,12 @@ mod tests {
             ["worker", "--provider=claude", "--password", "FAKE WORDS"]
         );
         assert_eq!(
-            provider_from_text("worker name", &argv.join(" "), &ProviderMatcher::default()),
+            provider_from_text(
+                "worker name",
+                &argv.join(" "),
+                argv.first().map(String::as_str),
+                &ProviderMatcher::default(),
+            ),
             Provider::Anthropic
         );
         // An ordinary live process can intentionally have an empty argv.
@@ -22133,13 +22187,19 @@ mod tests {
         let mut changed_provider = meta.argv.clone();
         changed_provider[2] = "codex".to_string();
         assert_eq!(
-            provider_from_text(&stat.comm, &meta.cmdline, &ProviderMatcher::default()),
+            provider_from_text(
+                &stat.comm,
+                &meta.cmdline,
+                meta.argv.first().map(String::as_str),
+                &ProviderMatcher::default(),
+            ),
             Provider::Anthropic
         );
         assert_eq!(
             provider_from_text(
                 &stat.comm,
                 &changed_provider.join(" "),
+                changed_provider.first().map(String::as_str),
                 &ProviderMatcher::default()
             ),
             Provider::OpenAI
@@ -23214,14 +23274,86 @@ mod tests {
     }
 
     #[test]
+    fn runtime_paths_do_not_override_provider_inheritance_or_direct_evidence() {
+        let matcher = ProviderMatcher::default();
+        let mut snapshot = topology_fixture(&[(10, 0, 1, "claude"), (20, 10, 2, "worker")]);
+        classify_fixture(&mut snapshot, &matcher);
+        let owner = snapshot.stat[&20].clone();
+        let roots = monitored_roots(&[10], false, &snapshot, &HashSet::new());
+        for (launcher, argument, expected) in [
+            (
+                "/opt/Codex SDK/bin/python3.13",
+                "helper.py",
+                Provider::Unknown,
+            ),
+            ("/opt/google/python", "helper.py", Provider::Unknown),
+            ("/opt/claude/node", "/pkg/codex/start.js", Provider::OpenAI),
+            ("/opt/openai/bash", "--agent=gemini", Provider::Google),
+            ("/opt/google/bin/worker", "helper.py", Provider::Google),
+            ("/opt/codex/bin/python-cli", "helper.py", Provider::OpenAI),
+            ("/usr/bin/claude", "helper.py", Provider::Anthropic),
+            (
+                "/usr/bin/node",
+                "/pkg/anthropic/codex.js",
+                Provider::Unknown,
+            ),
+        ] {
+            let argv = vec![launcher.to_string(), argument.to_string()];
+            record_process(owner.clone(), argv.clone(), &matcher, &mut snapshot);
+            assert_eq!(
+                snapshot.meta[&20].provider, expected,
+                "{launcher} {argument}"
+            );
+            let resolved = resolve_provider_meta(&roots, &snapshot);
+            let meta = &resolved[&20];
+            assert_eq!(meta.argv, argv);
+            assert_eq!(meta.cmdline, argv.join(" "));
+            if expected == Provider::Unknown {
+                assert_eq!(meta.provider, Provider::Anthropic);
+                assert_eq!(meta.provider_origin, Some(snapshot.stat[&10].identity));
+            } else {
+                assert_eq!(meta.provider_origin, Some(owner.identity));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_patterns_can_match_runtime_directories_even_when_deduplicated() {
+        let mut matcher = ProviderMatcher::default();
+        let launcher = "/opt/Codex SDK/bin/python3";
+        let classify = |matcher: &ProviderMatcher| {
+            provider_from_text("worker", launcher, Some(launcher), matcher)
+        };
+        assert_eq!(classify(&matcher), Provider::Unknown);
+        for (mode, marker, provider) in [
+            ("merge", "  CoDeX  ", Provider::OpenAI),
+            ("replace", "/opt/codex sdk/", Provider::Google),
+            ("merge", "codex", Provider::Unknown),
+        ] {
+            apply_provider_config(
+                &mut matcher,
+                ProvidersConfig {
+                    mode: Some(mode.to_string()),
+                    anthropic: None,
+                    openai: (mode == "merge").then(|| vec![marker.to_string()]),
+                    google: (mode == "replace").then(|| vec![marker.to_string()]),
+                },
+            )
+            .unwrap();
+            assert_eq!(classify(&matcher), provider, "{mode} {marker}");
+        }
+    }
+
+    #[test]
     fn provider_matcher_uses_custom_patterns() {
         let matcher = ProviderMatcher {
             anthropic: vec!["alpha".to_string()],
             openai: vec!["beta".to_string()],
             google: vec!["gamma".to_string()],
+            explicit: HashMap::new(),
         };
         assert_eq!(
-            provider_from_text("beta-runner", "", &matcher),
+            provider_from_text("beta-runner", "", None, &matcher),
             Provider::OpenAI
         );
     }
@@ -23277,7 +23409,12 @@ mod tests {
     fn provider_from_text_returns_unknown_for_no_match() {
         let matcher = ProviderMatcher::default();
         assert_eq!(
-            provider_from_text("random-process", "/usr/bin/random", &matcher),
+            provider_from_text(
+                "random-process",
+                "/usr/bin/random",
+                Some("/usr/bin/random"),
+                &matcher,
+            ),
             Provider::Unknown
         );
     }
@@ -23326,11 +23463,16 @@ mod tests {
     fn provider_from_text_matches_case_insensitive() {
         let matcher = ProviderMatcher::default();
         assert_eq!(
-            provider_from_text("CLAUDE", "/usr/bin/CLAUDE", &matcher),
+            provider_from_text(
+                "CLAUDE",
+                "/usr/bin/CLAUDE",
+                Some("/usr/bin/CLAUDE"),
+                &matcher,
+            ),
             Provider::Anthropic
         );
         assert_eq!(
-            provider_from_text("Codex", "/usr/bin/Codex", &matcher),
+            provider_from_text("Codex", "/usr/bin/Codex", Some("/usr/bin/Codex"), &matcher),
             Provider::OpenAI
         );
     }
@@ -30838,7 +30980,12 @@ mod tests {
 
     fn classify_fixture(snapshot: &mut ProcessSnapshot, matcher: &ProviderMatcher) {
         for (&pid, meta) in &mut snapshot.meta {
-            meta.provider = provider_from_text(&meta.comm, &meta.cmdline, matcher);
+            meta.provider = provider_from_text(
+                &meta.comm,
+                &meta.cmdline,
+                meta.argv.first().map(String::as_str),
+                matcher,
+            );
             meta.provider_origin =
                 (meta.provider != Provider::Unknown).then_some(snapshot.stat[&pid].identity);
         }
@@ -30921,6 +31068,7 @@ mod tests {
             anthropic: vec!["custom-root".to_string()],
             openai: vec!["open-marker".to_string()],
             google: vec!["other-marker".to_string()],
+            explicit: HashMap::new(),
         };
         let mut snapshot = topology_fixture(&[
             (1, 0, 1, "init"),
@@ -30937,7 +31085,12 @@ mod tests {
             Some(snapshot.stat[&2].identity)
         );
         assert_eq!(
-            provider_from_text("helper", "claude codex", &ProviderMatcher::default()),
+            provider_from_text(
+                "helper",
+                "claude codex",
+                Some("claude"),
+                &ProviderMatcher::default(),
+            ),
             Provider::Unknown
         );
     }
@@ -35348,7 +35501,7 @@ mod tests {
         let raw = "ANTHROPIC_API_KEY=sk-ant-api03-secret claude --model opus";
         let matcher = ProviderMatcher::default();
         assert_eq!(
-            provider_from_text("claude", raw, &matcher),
+            provider_from_text("claude", raw, raw.split_whitespace().next(), &matcher),
             Provider::Anthropic,
             "attribution must classify on the original argv"
         );

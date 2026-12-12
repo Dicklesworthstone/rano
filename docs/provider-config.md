@@ -66,6 +66,16 @@ ownership records preserve the provider-origin PID/start time and distinguish
 direct matching from ancestor inheritance. Patterns identify providers;
 they do not identify which holder initiated a shared socket.
 
+For built-in markers, Rano skips the directory portion of `argv[0]` for
+`python` (including dotted numeric versions), `node`, `nodejs`, `bun`,
+`deno`, `sh`, `bash`, `dash` and `zsh`. This prevents a shared interpreter
+installed in a provider's directory from overriding the monitored parent.
+Process names, later arguments such as script paths, and other executable
+paths remain eligible. An explicit TOML rule matches the full command
+line, including the interpreter directory. Repeating a built-in marker
+in merge mode opts that provider's marker into full path matching.
+Selection and exclusion patterns retain their original input.
+
 ## Examples
 
 Minimal merge override:

@@ -60,4 +60,55 @@ try:
 finally:
     if holder.poll() is None:holder.stdin.write('x');holder.stdin.flush();holder.wait(timeout=5)
     holder_error.close()
+
+# Use a real interpreter installed below a provider marker. Pass the launch
+# path over stdin so the parent has just one deliberate provider in its argv.
+launcher=root/'Codex SDK'/'bin'/'python3'
+launcher.parent.mkdir(parents=True)
+launcher.symlink_to(sys.executable)
+parent_code='''
+import subprocess,sys
+with subprocess.Popen([sys.stdin.readline().strip(),'-u','-c',sys.argv[1]],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as child:
+    print(child.stdout.readline().strip(),flush=True)
+    sys.stdin.read(1)
+'''
+with subprocess.Popen(['python3','-u','-c',parent_code,code,'claude'],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as parent:
+    print(launcher,file=parent.stdin,flush=True)
+    assert select.select([parent.stdout],[],[],10)[0],'runtime fixture never became ready'
+    leaf=json.loads(parent.stdout.readline())['pid']
+    def check_path(executable,label,target,provider,origin,extra):
+        db=root/(label+'.sqlite')
+        result=subprocess.run([executable,'--pid',str(target),'--once','--no-dns','--no-banner','--json',
+            '--sqlite',str(db),*extra],env=env,capture_output=True,text=True,timeout=20)
+        (root/(label+'.stdout')).write_text(result.stdout);(root/(label+'.stderr')).write_text(result.stderr)
+        assert result.returncode==0,result.stderr
+        events=[row for row in map(json.loads,result.stdout.splitlines()) if row.get('event')=='connect']
+        assert len(events)==2,label
+        with sqlite3.connect(db) as conn:
+            stored=conn.execute('SELECT pid,provider,cmdline,ownership_json FROM events ORDER BY id').fetchall()
+        assert len(stored)==2,label
+        for event,(pid,tag,argv,metadata) in zip(events,stored):
+            assert pid==event['pid']==leaf and tag==event['provider']==provider,label
+            assert argv.startswith(str(launcher)+' ') and event['cmdline']==argv,label
+            ownership=json.loads(metadata)
+            assert ownership==json.loads(event['ownership_json']) and ownership['root_pid']==target,label
+            actual=ownership['provider_origin']
+            if origin is None:assert actual is None,label
+            else:assert actual['pid']==origin and actual['kind']==('direct' if origin==leaf else 'ancestor'),label
+        return {json.loads(row[3])['inode'] for row in stored}
+    endpoints=check_path(binary,'inherited',parent.pid,'anthropic',parent.pid,['--no-config'])
+    assert len(endpoints)==2
+    assert check_path(binary,'unmarked',leaf,'unknown',None,['--no-config'])==endpoints
+    for mode,provider,pattern in [('merge','openai','CoDeX'),('replace','google','Codex SDK/bin')]:
+        policy=root/(mode+'.toml')
+        policy.write_text(f'[providers]\nmode = "{mode}"\n{provider} = ["{pattern}"]\n')
+        assert check_path(binary,mode,parent.pid,provider,leaf,
+            ['--config',str(empty_kv),'--config-toml',str(policy)])==endpoints
+    baseline=os.environ.get('RANO_RUNTIME_PATH_BASELINE')
+    if baseline:
+        assert check_path(baseline,'baseline',parent.pid,'openai',leaf,['--no-config'])==endpoints
+        print('PASS baseline: interpreter installation path incorrectly displaced the provider ancestor')
+    print('PASS interpreter path: inherited and unknown controls, explicit merge and replace, unchanged argv and inodes')
 PY

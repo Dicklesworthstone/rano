@@ -1823,6 +1823,13 @@ google = ["corp-gemini"]
 | openai | `codex`, `openai` |
 | google | `gemini`, `google` |
 
+Built-in provider rules ignore an interpreter's installation directory.
+For example, `/opt/codex/bin/python3 worker.py` can inherit its monitored
+Claude parent's provider. A script path such as `node /opt/codex/cli.js`
+still supplies a direct match. Explicit TOML patterns can match the full
+interpreter path, even when they repeat a built-in marker. Process selection
+and exclusions still see the entire command line.
+
 **Inspection:** Run with `--once` while the selected process owns a held socket to see provider attribution. A successful empty poll is not proof of attribution:
 
 ```bash
