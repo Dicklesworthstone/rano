@@ -623,13 +623,14 @@ try:
         }
         assert db.execute("SELECT observed, persisted FROM session_sqlite_outcomes").fetchone() == (8, 8)
 
-    def strict_readers(path):
+    def strict_readers(path, executable=binary):
         for command, flags in [
             ("report", ["--run-id", run_id, "--json"]),
             ("export", ["--run-id", run_id, "--format", "csv"]),
             ("diff", ["--old", run_id, "--new", run_id, "--json"]),
         ]:
-            yield command, invoke([command, "--strict", "--sqlite", str(path), *flags], command + "-" + path.stem)
+            yield command, invoke([command, "--strict", "--sqlite", str(path), *flags],
+                                  command + "-" + path.stem, executable)
 
     for command, result in strict_readers(mixed):
         assert result.returncode == 0 and result.stdout, (command, result.stderr)
@@ -645,6 +646,46 @@ try:
             assert result.returncode != 0 and not result.stdout, (command, original, result.stdout)
             assert run_id in result.stderr, result.stderr
     print("PASS: strict readers accept genuine local/endpoint closes and reject retyped endpoint events at equal row count")
+    # Duplicate an actual socket record in place of its peer, retaining IDs,
+    # event types, total rows and both final endpoint counts. Also try a
+    # reassigned close for which every observation ID still appears twice.
+    incumbent = os.environ.get("RANO_STRICT_EPISODE_BASELINE")
+    for damage in ("duplicate-connect", "duplicate-close", "different-peer", "different-owner"):
+        damaged = directory / f"{damage}.sqlite"
+        with sqlite3.connect(mixed) as source, sqlite3.connect(damaged) as db:
+            source.backup(db)
+            kind = "connect" if damage == "duplicate-connect" else "close"
+            (first, first_port), (second, second_port) = db.execute(
+                "SELECT id,remote_port FROM events WHERE event=? AND remote_port>0 ORDER BY id", (kind,)
+            ).fetchall()
+            assert first_port != second_port
+            if damage.startswith("duplicate-"):
+                fields = ",".join(row[1] for row in db.execute("PRAGMA table_info(events)") if row[1] != "id")
+                changed = db.execute(
+                    f"UPDATE events SET ({fields})=(SELECT {fields} FROM events WHERE id=?) WHERE id=?",
+                    (first, second))
+            elif damage == "different-peer":
+                changed = db.execute("UPDATE events SET remote_port=? WHERE id=?", (first_port, second))
+            else:
+                changed = db.execute(
+                    "UPDATE events SET ownership_json=json_set(ownership_json,'$.start_time','other') WHERE id=?",
+                    (second,))
+            assert changed.rowcount == 1
+            assert db.execute("""SELECT count(*),sum(event='connect'),sum(event='close' AND remote_port>0)
+                                 FROM events""").fetchone() == (8, 2, 2)
+        if incumbent:
+            for command, result in strict_readers(damaged, incumbent):
+                assert result.returncode == 0 and result.stdout, (command, damage, result.stderr)
+        for command, result in strict_readers(damaged):
+            assert result.returncode != 0 and not result.stdout, (command, damage, result.stdout)
+            assert run_id in result.stderr and "inconsistent socket observation" in result.stderr, result.stderr
+        destination = directory / f"{damage}.jsonl"
+        destination.write_bytes(b"earlier archive\n")
+        result = invoke(["export", "--sqlite", str(damaged), "--strict", "--format", "jsonl",
+                         "--provider", "google", "--output", str(destination)], damage + "-filtered")
+        assert result.returncode != 0 and not result.stdout and run_id in result.stderr, result
+        assert destination.read_bytes() == b"earlier archive\n"
+    print("PASS: strict readers detect duplicated socket rows and changed peers or owners despite equal counts")
     print(f"Retained quality fixtures: {directory}")
 finally:
     server.close()

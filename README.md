@@ -653,6 +653,15 @@ mismatch, a missing or failed final receipt, an unidentified event in the
 selection, or a selection with no sessions causes a nonzero exit before any
 pretty or JSON output. A finalized, lossless session with zero events passes.
 
+Strict report, export and diff also check socket identities when the ownership
+metadata contains an observation ID. Each ID within a run must have one opening
+and at most one close. The embedded ID must agree with the event column. A
+different peer, socket inode or process generation on the close invalidates
+the episode even when all counts still match. Changes to process names,
+arguments, co-owners, kernel state and hostname evidence are allowed. Extra
+alert rows can share the same ID. Archives without these identities retain the
+count checks. These checks cannot detect every consistent rewrite of history.
+
 Quality receipts cover full sessions overlapping the selection, even when
 event metrics use a narrower time window. Selection includes both contributing
 event identities and overlapping session metadata, including empty sessions.

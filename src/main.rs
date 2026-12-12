@@ -16948,7 +16948,77 @@ fn verify_archived_totals(
             ));
         }
     }
+    if row
+        .get::<_, bool>("inconsistent_episode")
+        .map_err(invalid)?
+    {
+        return Err(format!(
+            "--strict rejected session '{run_id}': inconsistent socket observation identity, \
+             opening or close. Omit --strict to inspect the retained rows."
+        ));
+    }
     Ok(())
+}
+
+/// Counts alone cannot distinguish two socket openings from one copied twice.
+/// Only the monitor's embedded observation ID establishes the episode contract.
+/// Older imports may reuse arbitrary IDs or omit socket metadata altogether.
+fn append_episode_check(conn: &Connection, sql: &mut String) -> Result<&'static str, String> {
+    for column in ["event", "observation_id", "ownership_json"] {
+        if !column_exists(conn, "events", column)? {
+            return Ok("0");
+        }
+    }
+    // Compare the immutable parts of ConnKey. A process can exec, a shared
+    // holder can leave, and the socket state and hostname can legitimately
+    // change. MIN/MAX ignore missing evidence in sparse imported rows.
+    let mut columns = String::new();
+    let mut conflicts = String::new();
+    for column in [
+        "pid",
+        "provider",
+        "proto",
+        "local_ip",
+        "local_port",
+        "remote_ip",
+        "remote_port",
+    ] {
+        if column_exists(conn, "events", column)? {
+            columns.push_str(&format!(",{column}"));
+            conflicts.push_str(&format!(
+                " OR MIN({column} COLLATE BINARY) IS NOT MAX({column} COLLATE BINARY)"
+            ));
+        }
+    }
+    if column_exists(conn, "events", "pid")? {
+        conflicts.push_str(" OR MAX(pid!=json_extract(owner,'$.pid'))");
+    }
+    // Group across the entire selected run, including rows outside a requested
+    // window. Dedicated alert rows can legitimately share a socket's ID.
+    // Extract the immutable ownership tuple as one typed JSON array so SQLite
+    // can compare it without validating the whole object for each field.
+    sql.push_str(&format!(
+        ", episode_rows AS (SELECT run_id,observation_id,event COLLATE BINARY AS kind, \
+          CASE WHEN json_valid(ownership_json) THEN ownership_json END AS owner{columns} \
+          FROM events WHERE run_id COLLATE BINARY IN (SELECT run_id FROM chosen) \
+          AND event COLLATE BINARY IN ('connect','listen','bind','close')), \
+         inconsistent AS (SELECT run_id FROM episode_rows \
+          GROUP BY run_id COLLATE BINARY,observation_id COLLATE BINARY \
+          HAVING COUNT(json_type(owner,'$.observation_id'))>0 AND (\
+             COUNT(*) FILTER (WHERE kind!='close')!=1 \
+             OR COUNT(*) FILTER (WHERE kind='close')>1 \
+             OR MAX(json_type(owner,'$.observation_id') IS NOT NULL AND (\
+                 json_type(owner,'$.observation_id')!='text' OR observation_id='' COLLATE BINARY \
+                 OR observation_id IS NOT json_extract(owner,'$.observation_id') COLLATE BINARY)) \
+             OR MAX(json_extract(owner,'$.socket_kind')!=CASE kind \
+                 WHEN 'connect' THEN 'endpoint' WHEN 'listen' THEN 'listener' WHEN 'bind' THEN 'bound_udp' END)\
+             OR MAX(kind!='close' AND json_extract(owner,'$.remote_present')!=(kind='connect'))\
+             OR COUNT(DISTINCT json_extract(owner,'$.inode','$.pid','$.start_time','$.root_pid',\
+                 '$.root_start_time','$.provider_origin.pid','$.provider_origin.start_time',\
+                 '$.socket_kind','$.remote_present')) FILTER (WHERE json_type(owner,'$.observation_id') IS NOT NULL)>1\
+             {conflicts}))"
+    ));
+    Ok("chosen.run_id COLLATE BINARY IN (SELECT run_id FROM inconsistent)")
 }
 
 /// Count all rows of each selected session, including those outside the report
@@ -17140,7 +17210,9 @@ fn query_session_quality_with_alerts(
     let mut sql =
         format!("WITH selected AS ({selected}), chosen AS (SELECT DISTINCT run_id FROM selected)");
     let retained_counts = if verify_retained_rows {
-        append_retained_totals(conn, has_sessions, &mut sql)?
+        let counts = append_retained_totals(conn, has_sessions, &mut sql)?;
+        let inconsistent = append_episode_check(conn, &mut sql)?;
+        format!("{counts},{inconsistent} AS inconsistent_episode")
     } else {
         String::new()
     };
@@ -25614,6 +25686,109 @@ mod tests {
                 .unwrap_err()
                 .contains("archive contains 1")
         );
+    }
+
+    #[test]
+    fn strict_socket_identity_check_covers_unselected_rows_and_allows_live_metadata_changes() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            r#"INSERT INTO sessions(run_id,start_ts,end_ts,connects,closes) VALUES
+               ('a','2026-01-01','2026-01-03',2,1);
+               INSERT INTO session_sqlite_outcomes VALUES ('a',4,4,0,0,0,0);
+               INSERT INTO session_observation_outcomes VALUES ('a',2,0,0,0,NULL,NULL);
+               INSERT INTO events(ts,run_id,event,provider,comm,pid,proto,remote_ip,remote_port,observation_id,ownership_json) VALUES
+               ('2026-01-01','a','connect','openai','before',1,'tcp','192.0.2.1',443,'one',
+                '{"observation_id":"one","pid":1,"inode":"11","start_time":"1","socket_kind":"endpoint","owners":[1,2]}'),
+               ('2026-01-01','a','alert','openai','before',1,'tcp','192.0.2.1',443,'one',
+                '{"observation_id":"one","pid":1}'),
+               ('2026-01-02','a','close','openai','after',1,'tcp','192.0.2.1',443,'one',
+                '{"observation_id":"one","pid":1,"inode":"11","start_time":"1","socket_kind":"endpoint","owners":[1]}'),
+               ('2026-01-02','a','connect','openai','after',1,'tcp','192.0.2.2',443,'two',
+                '{"observation_id":"two","pid":1,"inode":"12","socket_kind":"endpoint"}'),
+               ('2026-01-02','b','close','openai','elsewhere',1,'tcp','192.0.2.3',443,'one',
+                '{"observation_id":"one","pid":1}');"#,
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: Some("a".into()),
+            since: Some("2026-01-02".into()),
+            until: None,
+        };
+        query_session_quality(&conn, &filter, true)
+            .unwrap()
+            .require_clean("report")
+            .unwrap();
+        for change in [
+            "remote_ip='192.0.2.9'",
+            "remote_port=8443",
+            "proto='udp'",
+            "provider='anthropic'",
+            "pid=2",
+            "ownership_json=json_set(ownership_json,'$.pid',2)",
+            "ownership_json=json_set(ownership_json,'$.inode','12')",
+            "ownership_json=json_set(ownership_json,'$.start_time','99')",
+            "ownership_json=json_set(ownership_json,'$.observation_id','ONE')",
+            "observation_id=NULL",
+            "observation_id='two',ownership_json=json_set(ownership_json,'$.observation_id','two')",
+        ] {
+            conn.execute_batch("SAVEPOINT damaged").unwrap();
+            conn.execute(
+                &format!(
+                    "UPDATE events SET {change} WHERE event='connect' AND observation_id='one'"
+                ),
+                [],
+            )
+            .unwrap();
+            let err = query_session_quality(&conn, &filter, true).unwrap_err();
+            assert!(
+                err.contains("inconsistent socket observation"),
+                "{change}: {err}"
+            );
+            query_session_quality(&conn, &filter, false).unwrap();
+            conn.execute_batch("ROLLBACK TO damaged; RELEASE damaged")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn strict_episode_checks_sparse_schemas_with_binary_identity_and_no_endpoint_totals() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE events(run_id TEXT COLLATE NOCASE,event TEXT,
+                 observation_id TEXT COLLATE NOCASE,ownership_json TEXT);
+               CREATE TABLE sessions(run_id TEXT,end_ts TEXT);
+               CREATE TABLE session_sqlite_outcomes(run_id TEXT,observed INTEGER,persisted INTEGER,
+                 queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+               INSERT INTO sessions VALUES('a','2026-01-01');
+               INSERT INTO session_sqlite_outcomes VALUES('a',3,3,0,0,0,0);
+               INSERT INTO events VALUES
+                 ('a','connect','X','{"observation_id":"X"}'),
+                 ('a','connect','x','{"observation_id":"x"}'),
+                 ('a','close','X','{"observation_id":"X"}'),
+                 ('A','connect','X','{"observation_id":"X"}');"#,
+        )
+        .unwrap();
+        let filter = ReportFilter {
+            run_id: Some("a".into()),
+            since: None,
+            until: None,
+        };
+        query_session_quality(&conn, &filter, true).unwrap();
+        for change in [
+            "observation_id='x'",
+            "observation_id='y',ownership_json=json_set(ownership_json,'$.observation_id','y')",
+        ] {
+            conn.execute(
+                &format!("UPDATE events SET {change} WHERE event='close'"),
+                [],
+            )
+            .unwrap();
+            assert!(
+                query_session_quality(&conn, &filter, true)
+                    .unwrap_err()
+                    .contains("inconsistent socket observation")
+            );
+        }
     }
 
     #[test]
