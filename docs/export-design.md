@@ -58,6 +58,8 @@ rano export --format jsonl -o /tmp/events.jsonl
 | `--domain <pattern>` | Filter by domain glob pattern (repeatable) | all |
 | `--fields <list>` | Comma-separated field list | all fields |
 | `--no-header` | Omit header row (CSV only) | false |
+| `--alerts` | Select emitted alerts by alert time | false |
+| `--strict` | Require clean finalized receipts and verified retained observations | false |
 | `--output <path>` / `-o` | Output file path; replaces an existing destination | stdout |
 
 ### Time Filter Formats
@@ -82,6 +84,33 @@ Provider filtering is case-insensitive. `--provider unknown` includes imported
 rows whose provider is SQL `NULL`, as well as the literal `unknown` label.
 Selected fields retain their stored values: a NULL provider remains omitted in
 JSONL or empty in CSV. Empty and custom labels do not match the unknown filter.
+
+### Alert export
+
+The optional `--fields` columns `alert_ts`, `alert_kind`, `alert_severity`,
+`alert_domain` and `alert_baseline_run_id` expose text from flagged alert
+receipts. Non-text, absent or malformed receipt data leaves the corresponding
+column empty. The optional `observation_id` field reads the stored event
+identity. Missing columns on legacy databases yield unavailable values.
+The default field list remains unchanged.
+
+`rano export --alerts --format jsonl --since 24h` selects rows with
+`alert=1`, including openings, closes and dedicated alert rows. The filter
+and chronological order use the same normalized receipt timestamp as
+`report --alerts`, falling back to the event timestamp for missing or
+unusable receipt times. Event ID breaks ties. An older table without an ID
+uses SQLite rowid. An archive without alert flags returns an error.
+
+The exported fields retain their stored values. A corrected connection may
+have an earlier `ts` and a different `domain` from the values recorded in
+`alert_json`. A domain filter uses the hostname in the emitted receipt.
+An alert with no such hostname matches `unknown`. If the receipt is absent,
+malformed or of another type, the filter uses the stored event domain.
+
+Strict mode verifies the entire run and time selection, including sessions
+whose only matching record is an alert emitted after the opening. Provider
+and domain filters cannot hide failed accounting. File publication uses the
+ordinary export path.
 
 ### Interrupted Exports
 

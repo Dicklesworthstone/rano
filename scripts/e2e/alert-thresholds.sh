@@ -1083,6 +1083,17 @@ assert {g["remote_port"]:g["openings"] for g in ranked["groups"]}=={
     s.getsockname()[1]:n for s,n in zip(peers,[1,2,1])}
 assert all(g["proto"]=="udp" and g["remote_ip"]=="127.0.0.1" for g in ranked["groups"])
 assert {(g["provider"],g["comm"]) for g in ranked["groups"]}=={(r["provider"],r["comm"]) for r in hits}
+exported=subprocess.check_output([sys.argv[1],"export","--sqlite",str(db),"--run-id",current,
+    "--alerts","--strict","--format","jsonl","--fields",
+    "observation_id,alert_json,alert_kind,alert_ts,alert_severity,alert_baseline_run_id"],text=True)
+alert_rows=list(map(json.loads,exported.splitlines()))
+assert [json.loads(row["alert_json"]) for row in alert_rows]==sorted(hits,key=lambda hit:hit["ts"])
+assert all(row["observation_id"]==json.loads(row["alert_json"])["observation_id"] for row in alert_rows)
+for row in alert_rows:
+    original=json.loads(row["alert_json"])
+    assert (row["alert_ts"],row["alert_kind"],row["alert_severity"])==(
+        original["ts"],original["kind"],original["severity"])
+    assert row.get("alert_baseline_run_id")==original.get("baseline_run_id")
 assert run("silent","--no-alerts","--alert-new-peer","no-such-run","--no-sqlite")[0]==[]
 assert len(run("read-only",*opts,"--no-sqlite")[0])==2
 with sqlite3.connect(db) as c:

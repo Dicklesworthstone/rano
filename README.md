@@ -1390,6 +1390,13 @@ rano export --format csv --provider anthropic > anthropic.csv
 # Filter by domain pattern
 rano export --format csv --domain "*.openai.com" > openai.csv
 
+# Recover alerts emitted in the last day, including late hostname matches
+rano export --alerts --since 24h --strict --format jsonl --output alerts.jsonl
+
+# Inspect each alert alongside the affected peer without parsing nested JSON
+rano export --alerts --format csv \
+  --fields alert_ts,alert_kind,alert_severity,provider,comm,remote_ip,remote_port,observation_id
+
 # Custom SQLite file
 rano export --format csv --sqlite /path/to/observer.sqlite > export.csv
 ```
@@ -1407,8 +1414,19 @@ rano export --format csv --sqlite /path/to/observer.sqlite > export.csv
 | `--domain <pattern>` | Filter by domain glob pattern (repeatable) |
 | `--fields <list>` | Override default field list (comma-separated) |
 | `--no-header` | Omit CSV header row |
+| `--alerts` | Export emitted alerts in chronological order using the alert timestamp |
 | `--strict` | Require finalized observation and SQLite receipts with no recorded failures for all sessions selected by run ID and time |
 | `--output <path>` / `-o <path>` | Write to a file instead of stdout; replaces an existing destination |
+
+With `--alerts`, each flagged row contributes once. This includes alerts
+attached to a connection opening or close and separate threshold alerts.
+Suppressed alerts have no flag. A hostname match can arrive hours after its
+connection opened. The alert timestamp determines window membership and sort
+order, with the event time as fallback. The original `ts`, `domain` and
+`alert_json` fields stay intact. Decode `alert_json` to inspect the emitted
+values. The `--domain` filter matches the receipt's hostname or `unknown`
+when it has none. Legacy rows without a usable receipt use the event domain.
+An archive without alert flags cannot supply this export.
 
 File exports protect the input SQLite database and its WAL, shared-memory, and
 rollback-journal files, including symbolic-link and hard-link aliases. Choose a
@@ -1480,6 +1498,14 @@ Both CSV and JSONL include these fields (in order for CSV):
 | `alert_json` | string | Original emitted alert as encoded JSON; includes its reason and trigger values; decode separately |
 | `retry_count` | integer | Connections-in-window at retry-warning trigger time (close events only) |
 | `ownership_json` | string | Encoded JSON with observation/owner/root identity, socket kind, peer presence, direction and hostname evidence; decode separately |
+
+Use `--fields` to select additional columns without changing the default
+export layout. `observation_id` links an opening, associated alerts and its
+close within a run. `alert_ts`, `alert_kind`, `alert_severity`, `alert_domain`
+and `alert_baseline_run_id` read the corresponding text from the original
+alert receipt. A missing value is empty in CSV and omitted from JSONL.
+These columns preserve what was recorded even when the filter falls back
+to the event time or the connection's current hostname has changed.
 
 ### Format Notes
 

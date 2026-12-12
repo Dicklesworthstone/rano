@@ -248,6 +248,75 @@ if [ "${JSONL_EMPTY_LINES}" -ne 0 ]; then
 fi
 e2e_info "PASS: Empty JSONL produces no output"
 
+e2e_section "Test 12b: Export emitted alerts by receipt time"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "alert receipt export failed"
+import csv
+import io
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+binary = sys.argv[1]
+folder = Path(tempfile.mkdtemp(prefix="alert-export-", dir=sys.argv[2]))
+db = folder / "history.sqlite"
+out = folder / "alerts.jsonl"
+late = json.dumps({"type": "alert", "kind": "domain_match", "domain": "first.test",
+                   "ts": "2026-01-02T01:00:01+01:00", "pattern": "first.*, \"alert\""})
+with sqlite3.connect(db) as conn:
+    conn.executescript("""
+        CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,
+                            provider TEXT,domain TEXT,alert INTEGER,alert_json TEXT);
+        CREATE TABLE sessions(run_id TEXT,start_ts TEXT,end_ts TEXT);
+        CREATE TABLE session_sqlite_outcomes(run_id TEXT,observed INTEGER,persisted INTEGER,
+              queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+        CREATE TABLE session_observation_outcomes(run_id TEXT,polls INTEGER,incomplete_polls INTEGER,
+              observation_errors INTEGER,failed INTEGER,pcap_json TEXT,ptr_json TEXT);
+        INSERT INTO sessions VALUES ('late','2026-01-01','2026-01-01T23:59:59Z'),
+                                    ('now','2026-01-02','2026-01-03');
+        INSERT INTO session_sqlite_outcomes VALUES ('late',1,1,0,0,0,0),('now',4,4,0,0,0,0);
+        INSERT INTO session_observation_outcomes VALUES ('late',1,0,0,0,NULL,NULL),('now',1,0,0,0,NULL,NULL);
+    """)
+    conn.executemany("INSERT INTO events VALUES(?,?,?,?,?,?,?,?)", [
+        (1,"2026-01-01","late","connect","openai","corrected.test",1,late),
+        (2,"2026-01-02","now","alert","openai",None,1,'{"type":"alert","kind":"max_connections"}'),
+        (3,"2026-01-02","now","connect","openai","suppressed.test",0,None),
+        (4,"2026-01-02","now","connect","openai","future.test",1,'{"type":"alert","ts":"2026-01-03"}'),
+        (5,"2026-01-02T00:00:02Z","now","close","google","legacy.test",1,None),
+    ])
+
+def export(fmt, *flags):
+    return subprocess.run([binary, "export", "--sqlite", str(db), "--format", fmt, "--strict",
+                           "--since", "2026-01-02", "--until", "2026-01-03",
+                           "--fields", "ts,run_id,event,domain,alert_json", *flags],
+                          text=True, capture_output=True, timeout=10)
+
+ordinary = export("jsonl")
+assert ordinary.returncode == 0 and len(ordinary.stdout.splitlines()) == 4, ordinary
+result = export("jsonl", "--alerts", "--output", str(out))
+assert result.returncode == 0 and not result.stdout, result
+rows = [json.loads(line) for line in out.read_text().splitlines()]
+assert [row["event"] for row in rows] == ["alert", "connect", "close"], rows
+assert rows[1] == dict(ts="2026-01-01", run_id="late", event="connect",
+                       domain="corrected.test", alert_json=late), rows
+result = export("csv", "--alerts", "--domain", "first.*", "--provider", "openai")
+assert result.returncode == 0 and list(csv.DictReader(io.StringIO(result.stdout))) == [rows[1]], result
+prior = out.read_bytes()
+with sqlite3.connect(db) as conn:
+    conn.execute("UPDATE session_sqlite_outcomes SET observed=2,write_lost=1,failed=1 WHERE run_id='late'")
+for flags in [[], ["--provider", "google", "--output", str(out)]]:
+    result = export("csv", "--alerts", *flags)
+    assert result.returncode != 0 and not result.stdout and "degraded" in result.stderr, result
+    assert out.read_bytes() == prior
+with sqlite3.connect(db) as conn:
+    conn.execute("ALTER TABLE events DROP COLUMN alert")
+result = export("jsonl", "--alerts", "--output", str(out))
+assert result.returncode != 0 and "no alert flags" in result.stderr and out.read_bytes() == prior, result
+print("PASS: receipt-time CSV and JSONL, unchanged ordinary export and strict rejection before output")
+PY
+
 # Test 13: Cancel an export only after real records reach a deliberately
 # backpressured pipe. A zero exit would falsely certify an incomplete archive.
 e2e_section "Test 13: Interrupted exports fail with explicit partial-output diagnostics"

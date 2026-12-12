@@ -1296,6 +1296,7 @@ struct ExportArgs {
     fields: Option<Vec<String>>,
     no_header: bool,
     strict: bool,
+    alerts: bool,
     output: Option<PathBuf>,
 }
 
@@ -1312,6 +1313,7 @@ impl Default for ExportArgs {
             fields: None,
             no_header: false,
             strict: false,
+            alerts: false,
             output: None,
         }
     }
@@ -5511,6 +5513,10 @@ fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
                 args.no_header = true;
                 i += 1;
             }
+            "--alerts" => {
+                args.alerts = true;
+                i += 1;
+            }
             "--strict" => {
                 args.strict = true;
                 i += 1;
@@ -6418,7 +6424,11 @@ OPTIONS:\n\
   --provider <name> Filter by provider (repeatable)\n\
   --domain <glob>   Filter by domain glob pattern (repeatable)\n\
   --fields <list>   Comma-separated field list override\n\
+                    Optional: observation_id,alert_ts,alert_kind,alert_severity,\n\
+                    alert_domain,alert_baseline_run_id\n\
   --no-header       Omit header row (CSV only)\n\
+  --alerts          Only emitted alerts, ordered and filtered by alert time\n\
+                    Match receipt domains and keep the original event fields\n\
   --strict          Require clean final receipts for sessions in the run/time selection\n\
   --output <path>   Output file (default: stdout)\n\
   -o <path>         Shorthand for --output\n\
@@ -6427,6 +6437,7 @@ OPTIONS:\n\
 EXAMPLES:\n\
   rano export --format csv\n\
   rano export --format jsonl --since 24h\n\
+  rano export --alerts --format jsonl --since 24h --strict\n\
   rano export --format csv --fields ts,provider,remote_ip,domain\n"
     );
 }
@@ -12758,7 +12769,7 @@ mod darwin_backend {
 // Export Subcommand
 // ============================================================================
 
-const EXPORT_FIELDS: &[&str] = &[
+const DEFAULT_EXPORT_FIELDS: &[&str] = &[
     "ts",
     "run_id",
     "event",
@@ -12779,6 +12790,16 @@ const EXPORT_FIELDS: &[&str] = &[
     "alert_json",
     "retry_count",
     "ownership_json",
+];
+
+// Optional projections leave the default CSV and JSONL schemas unchanged.
+// Only these literal paths can enter an export query.
+const ALERT_EXPORT_FIELDS: &[(&str, &str)] = &[
+    ("alert_ts", "ts"),
+    ("alert_kind", "kind"),
+    ("alert_severity", "severity"),
+    ("alert_domain", "domain"),
+    ("alert_baseline_run_id", "baseline_run_id"),
 ];
 
 const PROVIDER_LABELS: &[&str] = &["anthropic", "openai", "google", "unknown"];
@@ -13206,10 +13227,14 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         domain_patterns,
     };
 
+    if args.alerts && !column_exists(conn, "events", "alert")? {
+        return Err("Cannot export alerts: archive has no alert flags".to_string());
+    }
+    let receipt_times = args.alerts && column_exists(conn, "events", "alert_json")?;
     if args.strict {
         // A lost event has no surviving provider or domain to filter on.
         // Qualify every session in scope before opening a file or emitting a header.
-        let quality = query_session_quality(
+        let quality = query_session_quality_with_alerts(
             conn,
             &ReportFilter {
                 run_id: filter.run_id.clone(),
@@ -13217,13 +13242,18 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
                 until: filter.until.clone(),
             },
             true,
+            receipt_times,
         );
         ensure_export_running(&RUNNING)?;
         quality?.require_clean("export")?;
     }
 
     let projection = export_projection(conn, &fields)?;
-    let (sql, params) = build_export_query(&filter, &projection);
+    let (sql, params) = if args.alerts {
+        build_alert_export_query(conn, &filter, &projection, receipt_times)?
+    } else {
+        build_export_query(&filter, &projection)
+    };
 
     ensure_export_running(&RUNNING)?;
 
@@ -13335,7 +13365,10 @@ fn write_export_rows(
 }
 
 fn default_export_fields() -> Vec<String> {
-    EXPORT_FIELDS.iter().map(|f| f.to_string()).collect()
+    DEFAULT_EXPORT_FIELDS
+        .iter()
+        .map(|f| f.to_string())
+        .collect()
 }
 
 /// Preserve the usual missing-value representation for old archives without
@@ -13343,9 +13376,23 @@ fn default_export_fields() -> Vec<String> {
 fn export_projection(conn: &Connection, fields: &[String]) -> Result<Vec<String>, String> {
     let mut projection = fields.to_vec();
     for field in &mut projection {
-        if matches!(
+        if let Some((_, key)) = ALERT_EXPORT_FIELDS.iter().find(|(name, _)| field == name) {
+            *field = if column_exists(conn, "events", "alert_json")?
+                && column_exists(conn, "events", "alert")?
+            {
+                format!(
+                    "CASE WHEN alert=1 AND json_valid(alert_json) THEN CASE \
+                     WHEN json_extract(alert_json,'$.type')='alert' \
+                     AND json_type(alert_json,'$.{key}')='text' \
+                     THEN json_extract(alert_json,'$.{key}') END END"
+                )
+            } else {
+                "NULL".to_string()
+            };
+        } else if matches!(
             field.as_str(),
             "run_id"
+                | "observation_id"
                 | "domain_source"
                 | "retry_count"
                 | "alert"
@@ -13366,11 +13413,17 @@ fn validate_fields(fields: &[String]) -> Result<(), String> {
         return Err("At least one field must be selected".to_string());
     }
     for field in fields {
-        if !EXPORT_FIELDS.contains(&field.as_str()) {
+        if !DEFAULT_EXPORT_FIELDS.contains(&field.as_str())
+            && field != "observation_id"
+            && !ALERT_EXPORT_FIELDS.iter().any(|(name, _)| field == name)
+        {
+            let mut supported = DEFAULT_EXPORT_FIELDS.to_vec();
+            supported.push("observation_id");
+            supported.extend(ALERT_EXPORT_FIELDS.iter().map(|(name, _)| name));
             return Err(format!(
                 "Unknown field '{}'. Valid fields: {}",
                 field,
-                EXPORT_FIELDS.join(", ")
+                supported.join(", ")
             ));
         }
     }
@@ -13515,6 +13568,53 @@ fn format_jsonl_row(values: &[(String, FieldValue)]) -> String {
 fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<String>) {
     let field_list = fields.join(", ");
     let mut sql = format!("SELECT {} FROM events WHERE 1=1", field_list);
+    let params = append_export_filters(&mut sql, filter, "domain", EVENT_FILTER_TIME);
+    sql.push_str(" ORDER BY rano_utc(ts) ASC, id ASC");
+    (sql, params)
+}
+
+/// The first alert can live on an earlier opening, including one whose
+/// hostname was subsequently corrected. Use the immutable receipt to select
+/// rows, leaving every exported field exactly as it was stored.
+fn build_alert_export_query(
+    conn: &Connection,
+    filter: &ExportFilter,
+    fields: &[String],
+    has_receipts: bool,
+) -> Result<(String, Vec<String>), String> {
+    let mut sql = format!("SELECT {} FROM events WHERE alert=1", fields.join(", "));
+    let mut timestamp = EVENT_FILTER_TIME.to_string();
+    let mut domain = if column_exists(conn, "events", "domain")? {
+        "domain"
+    } else {
+        "NULL"
+    }
+    .to_string();
+    if has_receipts {
+        timestamp = format!("COALESCE({ALERT_RECEIPT_TIME},{EVENT_FILTER_TIME})");
+        domain = format!(
+            "COALESCE(CASE WHEN json_valid(alert_json) THEN CASE \
+             WHEN json_extract(alert_json,'$.type')='alert' THEN CASE \
+             WHEN json_type(alert_json,'$.domain')='text' THEN json_extract(alert_json,'$.domain') \
+             ELSE 'unknown' END END END,{domain})"
+        );
+    }
+    let sequence = if column_exists(conn, "events", "id")? {
+        "id"
+    } else {
+        "rowid"
+    };
+    let params = append_export_filters(&mut sql, filter, &domain, &timestamp);
+    sql.push_str(&format!(" ORDER BY {timestamp} ASC, {sequence} ASC"));
+    Ok((sql, params))
+}
+
+fn append_export_filters(
+    sql: &mut String,
+    filter: &ExportFilter,
+    domain: &str,
+    timestamp: &str,
+) -> Vec<String> {
     let mut params: Vec<String> = Vec::new();
 
     if let Some(run_id) = &filter.run_id {
@@ -13537,7 +13637,7 @@ fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<
         let conditions: Vec<String> = filter
             .domain_patterns
             .iter()
-            .map(|_| "LOWER(domain) LIKE ? ESCAPE '\\'".to_string())
+            .map(|_| format!("LOWER({domain}) LIKE ? ESCAPE '\\'"))
             .collect();
         sql.push_str(&format!(" AND ({})", conditions.join(" OR ")));
         for pattern in &filter.domain_patterns {
@@ -13545,15 +13645,8 @@ fn build_export_query(filter: &ExportFilter, fields: &[String]) -> (String, Vec<
         }
     }
 
-    append_time_bounds(
-        &mut sql,
-        &mut params,
-        &filter.since,
-        &filter.until,
-        EVENT_FILTER_TIME,
-    );
-    sql.push_str(" ORDER BY rano_utc(ts) ASC, id ASC");
-    (sql, params)
+    append_time_bounds(sql, &mut params, &filter.since, &filter.until, timestamp);
+    params
 }
 
 fn glob_to_sql_like(pattern: &str) -> String {
@@ -35795,6 +35888,104 @@ mod tests {
     }
 
     #[test]
+    fn alert_export_columns_preserve_original_receipt_values_and_default_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE events(observation_id TEXT,alert INTEGER,alert_json TEXT);
+               INSERT INTO events VALUES
+               ('run:1',1,'{"type":"alert","ts":"2026-01-02","kind":"new_peer","severity":"warning","baseline_run_id":"first"}'),
+               ('run:2',1,'{"type":"alert","domain":"prior.test","severity":42}'),
+               ('run:3',0,'{"type":"alert","kind":"unknown_domain"}'),
+               (NULL,1,'broken');"#,
+        )
+        .unwrap();
+        let mut fields = vec!["observation_id".to_string()];
+        fields.extend(ALERT_EXPORT_FIELDS.iter().map(|(name, _)| name.to_string()));
+        validate_fields(&fields).unwrap();
+        assert!(fields.iter().all(|k| !default_export_fields().contains(k)));
+        let values = |conn: &Connection| {
+            let sql = format!(
+                "SELECT {} FROM events ORDER BY rowid",
+                export_projection(conn, &fields).unwrap().join(",")
+            );
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map([], |row| row_to_values(row, &fields))
+                .unwrap()
+                .map(|row| format_jsonl_row(&row.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let rows = values(&conn);
+        assert_eq!(
+            rows[0].trim(),
+            r#"{"alert_baseline_run_id":"first","alert_kind":"new_peer","alert_severity":"warning","alert_ts":"2026-01-02","observation_id":"run:1"}"#
+        );
+        assert_eq!(
+            rows[1].trim(),
+            r#"{"alert_domain":"prior.test","observation_id":"run:2"}"#
+        );
+        assert_eq!(rows[2].trim(), r#"{"observation_id":"run:3"}"#);
+        assert_eq!(rows[3].trim(), "{}");
+        conn.execute_batch("ALTER TABLE events DROP COLUMN alert_json")
+            .unwrap();
+        assert_eq!(values(&conn)[0].trim(), r#"{"observation_id":"run:1"}"#);
+    }
+
+    #[test]
+    fn alert_exports_preserve_rows_while_filtering_and_sorting_by_receipt() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE events(ts TEXT,provider TEXT,domain TEXT,alert INTEGER,alert_json TEXT);
+               INSERT INTO events VALUES
+               ('2026-01-01','openai','corrected.test',1,
+                '{"type":"alert","ts":"2026-01-02T01:00:00.001+01:00","domain":"first.test"}'),
+               ('2026-01-02','openai','fallback.test',1,'bad'),
+               ('2026-01-02','openai','resolved.test',1,
+                '{"type":"alert","kind":"unknown_domain","ts":"bad"}'),
+               ('2026-01-02','openai','excluded.test',1,
+                '{"type":"alert","ts":"2026-01-03"}'),
+               ('2026-01-02','openai','suppressed.test',0,'{"type":"alert","ts":"2026-01-02"}'),
+               ('2026-01-02','google','other.test',1,NULL);"#,
+        )
+        .unwrap();
+        let mut filter = ExportFilter {
+            run_id: None,
+            since: Some("2026-01-02".into()),
+            until: Some("2026-01-03".into()),
+            providers: vec!["openai".into()],
+            domain_patterns: vec![],
+        };
+        let read = |f: &ExportFilter, receipts| {
+            let (sql, params) =
+                build_alert_export_query(&conn, f, &["domain".into()], receipts).unwrap();
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            read(&filter, true),
+            ["fallback.test", "resolved.test", "corrected.test"]
+        );
+        filter.domain_patterns = vec!["first.*".into(), "unknown".into()];
+        assert_eq!(read(&filter, true), ["resolved.test", "corrected.test"]);
+        filter.domain_patterns = vec!["corrected.test".into()];
+        assert!(read(&filter, true).is_empty());
+        conn.execute_batch("ALTER TABLE events DROP COLUMN alert_json")
+            .unwrap();
+        filter.domain_patterns.clear();
+        assert_eq!(
+            read(&filter, false),
+            ["fallback.test", "resolved.test", "excluded.test"]
+        );
+    }
+
+    #[test]
     fn test_parse_export_args_flags() {
         let args = parse_export_args(&[
             "--format".to_string(),
@@ -35816,11 +36007,14 @@ mod tests {
             "--fields".to_string(),
             "ts,provider,domain".to_string(),
             "--no-header".to_string(),
+            "--alerts".to_string(),
             "-o".to_string(),
             "/tmp/out.csv".to_string(),
         ])
         .expect("should parse export args");
 
+        assert!(args.alerts);
+        assert!(!ExportArgs::default().alerts);
         assert_eq!(args.format, ExportFormat::Csv);
         assert_eq!(args.sqlite_path, "/tmp/custom-export.sqlite");
         assert_eq!(args.since.as_deref(), Some("1h"));
