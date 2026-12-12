@@ -607,7 +607,15 @@ rano report --latest --color always
   before the global `--top` limit. Its `groups` list is ranked by openings.
   Missing peer or process columns produce `available: false`.
 - **Hourly Activity**: UTC hour bins with event counts per provider
-- **Stored alerts** (`--alerts`): counts by kind and severity. Time filters use the alert's emission timestamp, which can be later than the opening event when a hostname resolves. Older flags without a usable receipt use the event timestamp and report the number of fallbacks. An archive without alert flags reports alert history as unavailable.
+- **Stored alerts** (`--alerts`) count emissions by kind and severity within the
+  requested window. A hostname can resolve after the opening, so the alert
+  timestamp determines which window contains the match. Older flags without a
+  usable receipt fall back to event time and report the number of fallbacks.
+  An archive without alert flags reports stored alert history as unavailable.
+  JSON `alerts.session_totals` also shows how many alerts the monitor emitted
+  and how many it suppressed during cooldown across the full selected sessions.
+  Check `accounted_sessions` and `unavailable_sessions` for coverage. Missing
+  measurements yield null totals when no session supplied counters.
 
 All report sections use one database read snapshot. JSON schema `meta.version = "2.0"` labels filtered metrics separately from full-session metadata. Durations include only nonnegative integer `duration_ms` values on close rows; absent samples produce `null`, while a measured zero remains zero. Domain/IP counts exclude unknown domains and absent peer addresses. Count ties sort by name, and an IP with several known domains uses the alphabetically first as its display representative.
 
@@ -670,6 +678,13 @@ the episode even when all counts still match. Changes to process names,
 arguments, co-owners, kernel state and hostname evidence are allowed. Extra
 alert rows can share the same ID. Archives without these identities retain the
 count checks. These checks cannot detect every consistent rewrite of history.
+
+New sessions record their emitted and suppressed alert counts when monitoring
+ends. Strict readers compare the emitted count with the number of flagged rows
+and check the stored alert timestamps, kinds, severities and observation IDs.
+An opening that lost its alert can still leave the right number of events.
+That session now fails strict checks, even if the missing alert falls outside
+the requested window. Older sessions without alert counters remain readable.
 
 Quality receipts cover full sessions overlapping the selection, even when
 event metrics use a narrower time window. Selection includes both contributing

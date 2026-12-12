@@ -1094,6 +1094,62 @@ for row in alert_rows:
     assert (row["alert_ts"],row["alert_kind"],row["alert_severity"])==(
         original["ts"],original["kind"],original["severity"])
     assert row.get("alert_baseline_run_id")==original.get("baseline_run_id")
+
+# Erasing an opening's alert need not remove or retype any socket row.
+# Verify that the independent final totals still expose this loss.
+for selection,expected in [
+    (["--run-id","changed"],(1,0,2,1)),
+    (["--run-id",current],(1,0,7,0)),
+    ([],(4,0,9,1)),
+]:
+    alerts=json.loads(subprocess.check_output([sys.argv[1],"report","--sqlite",str(db),
+        "--strict","--alerts","--json",*selection],text=True))["alerts"]
+    counts=alerts["session_totals"]
+    assert counts["scope"] and alerts["total"]==expected[2],alerts
+    assert (counts["accounted_sessions"],counts["unavailable_sessions"],
+            counts["emitted"],counts["suppressed"])==expected,counts
+damaged=root/"missing-alert.sqlite"
+with sqlite3.connect(db) as source, sqlite3.connect(damaged) as c:
+    source.backup(c)
+    totals=dict((name,(emitted,suppressed)) for name,emitted,suppressed in c.execute(
+        "SELECT session_name,alerts_emitted,alerts_suppressed FROM sessions"))
+    assert totals=={"known":(0,0),"same":(0,0),"changed":(2,1),"combined":(7,0)},totals
+    changed=c.execute("""UPDATE events SET alert=0,alert_json=NULL WHERE id=(
+        SELECT MIN(id) FROM events WHERE run_id=? AND event='connect' AND alert=1)""",(current,))
+    assert changed.rowcount==1
+    persisted=summary["sqlite"]["persisted"]  # Includes any local UDP binds.
+    assert c.execute("""SELECT COUNT(*),SUM(event='connect'),SUM(alert),COUNT(alert_json)
+        FROM events WHERE run_id=?""",(current,)).fetchone()==(persisted,4,6,6)
+    assert c.execute("""SELECT persisted,alerts_emitted,alerts_suppressed
+        FROM sessions JOIN session_sqlite_outcomes USING(run_id) WHERE run_id=?""",(current,)).fetchone()==(persisted,7,0)
+
+def read_history(binary,command,*flags):
+    return subprocess.run([binary,command,"--sqlite",str(damaged),*flags],
+                          text=True,capture_output=True,timeout=12)
+
+inspect=read_history(sys.argv[1],"export","--alerts","--format","jsonl","--run-id",current)
+assert inspect.returncode==0 and len(inspect.stdout.splitlines())==6,inspect
+previous=root/"previous.jsonl"
+previous.write_bytes(b"earlier archive\n")
+hidden=["--alerts","--format","jsonl","--run-id",current,"--provider","google"]
+incumbent=os.environ.get("RANO_ALERT_COUNT_BASELINE")
+if incumbent:
+    original=read_history(incumbent,"export","--strict","--alerts","--format","jsonl","--run-id",current)
+    assert original.returncode==0 and len(original.stdout.splitlines())==6,original
+    filtered=read_history(incumbent,"export","--strict",*hidden)
+    assert filtered.returncode==0 and not filtered.stdout,filtered
+for command,flags in [
+    ("report",["--run-id",current,"--alerts","--json"]),
+    ("diff",["--old",reference,"--new",current,"--json"]),
+    ("export",["--run-id",current,"--alerts","--format","csv"]),
+    ("export",[*hidden,"--output",str(previous)]),
+]:
+    result=read_history(sys.argv[1],command,"--strict",*flags)
+    assert result.returncode!=0 and not result.stdout,(command,result)
+    assert current in result.stderr and "alert" in result.stderr.lower(),result.stderr
+    assert previous.read_bytes()==b"earlier archive\n"
+print("PASS: strict readers detect a missing alert at equal event counts before filtering or replacing a file")
+
 assert run("silent","--no-alerts","--alert-new-peer","no-such-run","--no-sqlite")[0]==[]
 assert len(run("read-only",*opts,"--no-sqlite")[0])==2
 with sqlite3.connect(db) as c:

@@ -412,7 +412,24 @@ JSON `alerts` contains `available`, `total`, `event_time_fallbacks` and
 receipt field is shown as `unclassified`. An unusable emission timestamp
 falls back to the stored event time and increments `event_time_fallbacks`.
 An archive without the alert flag column reports `available: false` and
-null counts. Suppressed alerts have no stored emission to count.
+null stored counts. Suppressed alerts have no stored emission to count.
+
+The separate `alerts.session_totals` object sums the monitor's final
+`emitted` and `suppressed` counters over entire overlapping sessions.
+It reports `accounted_sessions` and `unavailable_sessions`. Both totals
+are null if none of the sessions supplied measurements. For example,
+a session that emitted two alerts before midnight and suppressed one
+repeat can contribute zero stored alerts to a window starting at midnight
+while still contributing two emissions and one suppression to session totals.
+
+The monitor writes `sessions.alerts_emitted` and `sessions.alerts_suppressed`
+in the same transaction as its final observation and SQLite outcomes.
+Migration leaves both columns null for older sessions. Strict history
+readers compare independently recorded emissions to all flagged rows for
+each measured session. A damaged receipt or an observation ID mismatch
+also fails verification. The check permits a later hostname and emission
+time on an earlier opening and an absent observation ID on a threshold
+alert. The counters alone cannot detect every substitution.
 
 Session `diff` domain changes compare only attributed endpoint events. Missing,
 empty and `unknown` hostnames, local socket lifetimes and synthesized threshold

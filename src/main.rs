@@ -2715,6 +2715,12 @@ struct SqliteOutcome {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AlertTotals {
+    emitted: u64,
+    suppressed: u64,
+}
+
 /// Final observation quality, independent of whether SQLite retained every
 /// accepted row. Capture/PTR objects use the same payloads as the live summary.
 #[derive(Clone, Debug, Default)]
@@ -2723,6 +2729,7 @@ struct ObservationOutcome {
     incomplete_polls: u64,
     observation_errors: u64,
     sampled_peak_active: Option<u64>,
+    alerts: Option<AlertTotals>,
     failed: bool,
     pcap: Option<String>,
     ptr: Option<String>,
@@ -2736,6 +2743,7 @@ impl ObservationOutcome {
             observation_errors: stats.observation_errors,
             sampled_peak_active: (stats.polls > stats.incomplete_polls)
                 .then_some(stats.peak_active),
+            alerts: None,
             failed: stats.incomplete_polls > 0
                 || stats.observation_errors > 0
                 || stats
@@ -4663,7 +4671,13 @@ fn main() {
         log_writer.as_ref(),
         sqlite_writer.as_ref(),
     );
-    let observation = ObservationOutcome::from_stats(&stats);
+    // The writer can lose a late alert without losing the opening row.
+    // Record the monitor's own counts after the last hostname updates.
+    let mut observation = ObservationOutcome::from_stats(&stats);
+    observation.alerts = Some(AlertTotals {
+        emitted: alert_state.alert_count,
+        suppressed: alert_state.suppressed_count,
+    });
     let observation_failed = observation.failed;
     if let Some(writer) = sqlite_writer {
         stats.sqlite_outcome = writer.shutdown(
@@ -15765,7 +15779,7 @@ fn format_report_json(
     out.push_str(&format!("  \"quality\": {},\n", quality.json()));
 
     if let Some(alerts) = &sections.alerts {
-        out.push_str(&format!("  \"alerts\": {},\n", alerts.json()));
+        out.push_str(&format!("  \"alerts\": {},\n", alerts.json(quality)));
     }
     if let Some(peers) = &sections.peers {
         out.push_str(&format!("  \"peers\": {},\n", peers.json()));
@@ -16037,7 +16051,7 @@ fn output_report_pretty(
     );
     print!("{}", quality.pretty());
     if let Some(alerts) = &sections.alerts {
-        print!("{}", alerts.pretty());
+        print!("{}", alerts.pretty(quality));
     }
     if let Some(peers) = &sections.peers {
         print!("{}", peers.pretty());
@@ -16595,10 +16609,20 @@ struct ReportAlerts {
 }
 
 impl ReportAlerts {
-    fn json(&self) -> String {
+    fn json(&self, quality: &ReportQuality) -> String {
+        let (emitted, suppressed) = quality.observation.alerts.map_or_else(
+            || ("null".to_string(), "null".to_string()),
+            |a| (a.emitted.to_string(), a.suppressed.to_string()),
+        );
+        let totals = format!(
+            r#"{{"scope":"full_sessions_overlapping_selection","accounted_sessions":{},"unavailable_sessions":{},"emitted":{emitted},"suppressed":{suppressed}}}"#,
+            quality.alert_sessions,
+            quality.sessions - quality.alert_sessions
+        );
         if !self.has_flags {
-            return r#"{"available":false,"total":null,"event_time_fallbacks":null,"groups":[]}"#
-                .to_string();
+            return format!(
+                r#"{{"available":false,"total":null,"event_time_fallbacks":null,"groups":[],"session_totals":{totals}}}"#
+            );
         }
         let groups = self
             .groups
@@ -16613,16 +16637,25 @@ impl ReportAlerts {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"available":true,"total":{},"event_time_fallbacks":{},"groups":[{groups}]}}"#,
+            r#"{{"available":true,"total":{},"event_time_fallbacks":{},"groups":[{groups}],"session_totals":{totals}}}"#,
             self.total, self.event_time_fallbacks
         )
     }
 
-    fn pretty(&self) -> String {
-        if !self.has_flags {
-            return "\nStored alerts unavailable (archive has no alert flags)\n".to_string();
+    fn pretty(&self, quality: &ReportQuality) -> String {
+        let mut text = if self.has_flags {
+            format!("\nStored alerts: {}\n", self.total)
+        } else {
+            "\nStored alerts unavailable (archive has no alert flags)\n".to_string()
+        };
+        if let Some(totals) = quality.observation.alerts {
+            text.push_str(&format!(
+                "  Full sessions ({}/{} measured): {} emitted, {} suppressed by cooldown\n",
+                quality.alert_sessions, quality.sessions, totals.emitted, totals.suppressed
+            ));
+        } else {
+            text.push_str("  Full-session alert counters unavailable\n");
         }
-        let mut text = format!("\nStored alerts: {}\n", self.total);
         for (kind, severity, count) in &self.groups {
             text.push_str(&format!(
                 "  {} [{}]: {count}\n",
@@ -16990,7 +17023,22 @@ fn read_observation_outcome(
         return Err(rusqlite::Error::IntegralValueOutOfRange(first + 3, failed));
     }
     let peak_column = row.as_ref().column_index("sampled_peak_active")?;
+    let emitted = row.as_ref().column_index("alerts_emitted")?;
+    let suppressed = row.as_ref().column_index("alerts_suppressed")?;
+    // Both counters arrive in the same final transaction. A lone value
+    // cannot stand in for a complete alert measurement.
+    let alerts = if row.get::<_, Option<i64>>(emitted)?.is_none()
+        && row.get::<_, Option<i64>>(suppressed)?.is_none()
+    {
+        None
+    } else {
+        Some(AlertTotals {
+            emitted: decode_sqlite_count(emitted, row.get(emitted)?)?,
+            suppressed: decode_sqlite_count(suppressed, row.get(suppressed)?)?,
+        })
+    };
     Ok(ObservationOutcome {
+        alerts,
         polls: count(0)?,
         incomplete_polls: count(1)?,
         observation_errors: count(2)?,
@@ -17135,25 +17183,29 @@ fn validate_observation_health_json(
     Ok(declared_failure)
 }
 
-// Legacy catalogs have no measurement. Even a reconstructed zero cannot
-// establish which endpoint count a complete poll actually sampled.
-fn sampled_peak_column(conn: &Connection) -> Result<&'static str, String> {
-    Ok(if column_exists(conn, "sessions", "sampled_peak_active")? {
-        "s.sampled_peak_active"
-    } else {
-        "NULL"
-    })
+// Migration leaves earlier runs unmeasured. A reconstructed zero cannot
+// establish what the monitor sampled, emitted or suppressed.
+fn session_measurements(conn: &Connection) -> Result<String, String> {
+    let mut columns = Vec::new();
+    for name in ["sampled_peak_active", "alerts_emitted", "alerts_suppressed"] {
+        columns.push(if column_exists(conn, "sessions", name)? {
+            format!("s.{name}")
+        } else {
+            format!("NULL AS {name}")
+        });
+    }
+    Ok(columns.join(","))
 }
 
 fn query_observation_outcome(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Option<ObservationOutcome>, String> {
-    let peak = sampled_peak_column(conn)?;
+    let measurements = session_measurements(conn)?;
     let outcome = conn
         .query_row(
             &format!("SELECT o.polls,o.incomplete_polls,o.observation_errors,o.failed,o.pcap_json,o.ptr_json, \
-             {peak} AS sampled_peak_active FROM session_observation_outcomes o \
+             {measurements} FROM session_observation_outcomes o \
              JOIN sessions s ON s.run_id = o.run_id COLLATE BINARY WHERE o.run_id = ? COLLATE BINARY"),
             [run_id],
             |row| read_observation_outcome(row, 0),
@@ -17275,6 +17327,7 @@ struct ReportQuality {
     sqlite: SqliteOutcome,
     observation_accounted: u64,
     sampled_peak_sessions: u64,
+    alert_sessions: u64,
     observation_failed: u64,
     observation: ObservationOutcome,
 }
@@ -17408,6 +17461,26 @@ fn verify_archived_totals(
     if outcome.failed {
         return Ok(());
     }
+    if let Some(expected) = row
+        .get::<_, Option<i64>>("alerts_emitted")
+        .map_err(invalid)?
+    {
+        let retained = row
+            .get::<_, Option<i64>>("retained_alerts")
+            .map_err(invalid)?;
+        let invalid_receipts = row.get::<_, bool>("invalid_alerts").map_err(invalid)?;
+        if retained != Some(expected) || invalid_receipts {
+            let detail = match retained {
+                None => "missing alert columns".to_string(),
+                Some(n) if n != expected => format!("{n} flagged rows"),
+                _ => "inconsistent alert receipts".to_string(),
+            };
+            return Err(format!(
+                "--strict rejected session '{run_id}': monitor emitted {expected} alerts, \
+                 archive has {detail}. Omit --strict to inspect the retained rows."
+            ));
+        }
+    }
     for (name, column, uncertain) in [("connects", 18, 0), ("closes", 20, count(22)?)] {
         let Some(recorded) = row.get::<_, Option<i64>>(column).map_err(invalid)? else {
             continue;
@@ -17437,6 +17510,35 @@ fn verify_archived_totals(
         ));
     }
     Ok(())
+}
+
+/// Count actual emissions independently of socket row counts. The first
+/// alert is usually attached to an opening. The row can survive intact
+/// after loss of its receipt, even when its close and endpoint totals agree.
+fn append_alert_check(conn: &Connection, sql: &mut String) -> Result<bool, String> {
+    if !column_exists(conn, "sessions", "alerts_emitted")? {
+        return Ok(false);
+    }
+    for name in ["alert", "alert_json", "observation_id", "event"] {
+        if !column_exists(conn, "events", name)? {
+            return Ok(false);
+        }
+    }
+    // Synthetic thresholds have no observation ID on either side. A late
+    // hostname match can have a different timestamp, domain and process name
+    // from the opening. Only compare the stable observation ID.
+    sql.push_str(&format!(
+        ", alert_evidence AS (SELECT run_id,COUNT(*) FILTER (WHERE alert=1) AS flagged, \
+           MAX(CASE WHEN alert IS NOT 1 OR {ALERT_RECEIPT_TIME} IS NULL THEN 1 \
+                    WHEN json_type(alert_json,'$.kind') IS NOT 'text' \
+                      OR json_type(alert_json,'$.severity') IS NOT 'text' \
+                      OR observation_id IS NOT json_extract(alert_json,'$.observation_id') COLLATE BINARY \
+                    THEN 1 ELSE 0 END) AS invalid \
+         FROM events WHERE run_id COLLATE BINARY IN (SELECT run_id FROM chosen) \
+           AND (alert=1 OR alert_json IS NOT NULL OR event='alert') \
+         GROUP BY run_id COLLATE BINARY)"
+    ));
+    Ok(true)
 }
 
 /// Counts alone cannot distinguish two socket openings from one copied twice.
@@ -17688,19 +17790,28 @@ fn query_session_quality_with_alerts(
     // resulting rows so the Rust side retains only fixed-size aggregate counts.
     let mut sql =
         format!("WITH selected AS ({selected}), chosen AS (SELECT DISTINCT run_id FROM selected)");
+    let check_alerts = verify_retained_rows && append_alert_check(conn, &mut sql)?;
     let retained_counts = if verify_retained_rows {
         let counts = append_retained_totals(conn, has_sessions, &mut sql)?;
         let inconsistent = append_episode_check(conn, &mut sql)?;
-        format!("{counts},{inconsistent} AS inconsistent_episode")
+        let alerts = if check_alerts {
+            "COALESCE(a.flagged,0) AS retained_alerts,COALESCE(a.invalid,0) AS invalid_alerts"
+        } else {
+            "NULL AS retained_alerts,0 AS invalid_alerts"
+        };
+        format!("{counts},{inconsistent} AS inconsistent_episode,{alerts}")
     } else {
         String::new()
     };
-    let peak = sampled_peak_column(conn)?;
+    let measurements = session_measurements(conn)?;
     sql.push_str(&format!(
-        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_counts},{peak} AS sampled_peak_active FROM chosen"
+        " SELECT chosen.run_id,{metadata},{sqlite},{observation}{retained_counts},{measurements} FROM chosen"
     ));
     if verify_retained_rows {
         sql.push_str(" LEFT JOIN retained ON retained.run_id=chosen.run_id COLLATE BINARY");
+    }
+    if check_alerts {
+        sql.push_str(" LEFT JOIN alert_evidence a ON a.run_id=chosen.run_id COLLATE BINARY");
     }
     if has_sessions {
         sql.push_str(" LEFT JOIN sessions s ON s.run_id=chosen.run_id COLLATE BINARY");
@@ -17789,6 +17900,12 @@ fn query_session_quality_with_alerts(
                 format!("Invalid quality accounting for session '{run_id}': {error}")
             })?;
             add_quality_count(&mut quality.observation_accounted, 1)?;
+            if let Some(alerts) = outcome.alerts {
+                add_quality_count(&mut quality.alert_sessions, 1)?;
+                let totals = quality.observation.alerts.get_or_insert_default();
+                add_quality_count(&mut totals.emitted, alerts.emitted)?;
+                add_quality_count(&mut totals.suppressed, alerts.suppressed)?;
+            }
             if let Some(peak) = outcome.sampled_peak_active {
                 add_quality_count(&mut quality.sampled_peak_sessions, 1)?;
                 quality.observation.sampled_peak_active =
@@ -18223,6 +18340,8 @@ fn init_sqlite(conn: &mut Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "sessions", "last_poll_ts", "TEXT")?;
     ensure_column(conn, "sessions", "active_at_poll", "INTEGER")?;
     ensure_column(conn, "sessions", "sampled_peak_active", "INTEGER")?;
+    ensure_column(conn, "sessions", "alerts_emitted", "INTEGER")?;
+    ensure_column(conn, "sessions", "alerts_suppressed", "INTEGER")?;
     ensure_column(conn, "sessions", "poll_valid", "INTEGER")?;
     let endpoint = endpoint_event_predicate(true, true, true);
     let unknown = unclassified_close_predicate(true, true, true);
@@ -18386,8 +18505,24 @@ fn finalize_session(
     let end_ts = now_rfc3339();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE OR ABORT sessions SET end_ts = ?1, connects = ?2, closes = ?3, sampled_peak_active = ?5 WHERE run_id = ?4 COLLATE BINARY",
-        params![end_ts, count(connects)?, count(closes)?, run_id, observation.sampled_peak_active.map(count).transpose()?],
+        "UPDATE OR ABORT sessions SET end_ts = ?1, connects = ?2, closes = ?3, \
+         sampled_peak_active = ?5, alerts_emitted = ?6, alerts_suppressed = ?7 \
+         WHERE run_id = ?4 COLLATE BINARY",
+        params![
+            end_ts,
+            count(connects)?,
+            count(closes)?,
+            run_id,
+            observation.sampled_peak_active.map(count).transpose()?,
+            observation
+                .alerts
+                .map(|totals| count(totals.emitted))
+                .transpose()?,
+            observation
+                .alerts
+                .map(|totals| count(totals.suppressed))
+                .transpose()?,
+        ],
     )?;
     expect_single_row(changed)?;
     let changed = tx.execute(
@@ -35842,6 +35977,94 @@ mod tests {
     }
 
     #[test]
+    fn alert_totals_cover_full_sessions_and_verify_receipts_outside_the_window() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            r#"INSERT INTO sessions(run_id,start_ts,end_ts,connects,closes,alerts_emitted,alerts_suppressed)
+               VALUES ('current','2026-01-01','2026-01-03',1,0,2,5),
+                      ('older','2026-01-01','2026-01-03',0,0,NULL,NULL),
+                      ('empty','2026-01-01','2026-01-03',0,0,0,0);
+               INSERT INTO session_sqlite_outcomes VALUES
+                   ('current',2,2,0,0,0,0),('older',0,0,0,0,0,0),('empty',0,0,0,0,0,0);
+               INSERT INTO session_observation_outcomes
+                   SELECT run_id,1,0,0,0,NULL,NULL FROM sessions;
+               INSERT INTO events(ts,run_id,event,provider,observation_id,alert,alert_json)
+                   VALUES ('2026-01-01','current','connect','openai','one',1,
+                    '{"type":"alert","ts":"2026-01-01","kind":"unknown_domain","observation_id":"one","severity":"warning"}'),
+                   ('2026-01-02','current','alert','unknown',NULL,1,
+                    '{"type":"alert","ts":"2026-01-02","kind":"max_connections","severity":"warning"}');"#,
+        ).unwrap();
+        let filter = ReportFilter {
+            run_id: None,
+            since: Some("2026-01-02".into()),
+            until: None,
+        };
+        let quality = query_session_quality_with_alerts(&conn, &filter, true, true).unwrap();
+        quality.require_clean("report").unwrap();
+        let report = query_report_alerts(&conn, &filter).unwrap();
+        assert_eq!(report.total, 1);
+        assert_eq!((quality.alert_sessions, quality.sessions), (2, 3));
+        assert!(report.pretty(&quality).contains("2 emitted, 5 suppressed"));
+        let totals: String = conn
+            .query_row(
+                "SELECT json_extract(?,'$.session_totals')",
+                [report.json(&quality)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(totals.contains(
+            r#""accounted_sessions":2,"unavailable_sessions":1,"emitted":2,"suppressed":5"#
+        ));
+        for damage in [
+            "alert=0,alert_json=NULL",
+            "alert=0",
+            "alert_json=NULL",
+            "alert_json='truncated'",
+            "alert_json=json_set(alert_json,'$.observation_id','One')",
+            "alert_json=json_set(alert_json,'$.ts','unusable')",
+            "alert_json=json_remove(alert_json,'$.kind')",
+            "alert_json=json_set(alert_json,'$.severity',5)",
+        ] {
+            conn.execute_batch("SAVEPOINT damaged").unwrap();
+            conn.execute(
+                &format!("UPDATE events SET {damage} WHERE observation_id='one'"),
+                [],
+            )
+            .unwrap();
+            let err = query_session_quality_with_alerts(&conn, &filter, true, true).unwrap_err();
+            assert!(
+                err.contains("current") && err.contains("alert"),
+                "{damage}: {err}"
+            );
+            query_session_quality_with_alerts(&conn, &filter, false, true).unwrap();
+            conn.execute_batch("ROLLBACK TO damaged; RELEASE damaged")
+                .unwrap();
+        }
+        for damage in [
+            "alerts_emitted=NULL",
+            "alerts_suppressed=-1",
+            "alerts_suppressed=NULL",
+        ] {
+            conn.execute_batch("SAVEPOINT damaged").unwrap();
+            conn.execute(
+                &format!("UPDATE sessions SET {damage} WHERE run_id='current'"),
+                [],
+            )
+            .unwrap();
+            assert!(
+                query_session_quality(&conn, &filter, true).is_err(),
+                "{damage}"
+            );
+            conn.execute_batch("ROLLBACK TO damaged; RELEASE damaged")
+                .unwrap();
+        }
+        conn.execute_batch("ALTER TABLE events DROP COLUMN alert_json")
+            .unwrap();
+        let err = query_session_quality(&conn, &filter, true).unwrap_err();
+        assert!(err.contains("missing alert columns"), "{err}");
+    }
+
+    #[test]
     fn report_alerts_filter_by_emission_and_include_legacy_flags_and_quality() {
         let conn = Connection::open_in_memory().unwrap();
         configure_query_connection(&conn).unwrap();
@@ -35862,15 +36085,26 @@ mod tests {
         let summary = query_report_alerts(&conn, &filter).unwrap();
         assert_eq!((summary.total, summary.event_time_fallbacks), (3, 1));
         assert_eq!(summary.groups[0], ("domain_match".into(), "warn".into(), 1));
-        assert!(summary.pretty().contains("unclassified [unclassified]: 1"));
-        let json_count: i64 = conn
-            .query_row("SELECT json_extract(?,'$.total')", [summary.json()], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(json_count, 3);
         let quality =
             query_session_quality_with_alerts(&conn, &filter, false, summary.has_receipts).unwrap();
+        assert!(
+            summary
+                .pretty(&quality)
+                .contains("unclassified [unclassified]: 1")
+        );
+        let json_count: i64 = conn
+            .query_row(
+                "SELECT json_extract(?,'$.total')",
+                [summary.json(&quality)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(json_count, 3);
+        assert!(
+            summary
+                .json(&quality)
+                .contains(r#""unavailable_sessions":4,"emitted":null,"suppressed":null"#)
+        );
         assert_eq!((quality.sessions, quality.unidentified_events), (4, 1));
         assert!(quality.require_clean("report").is_err());
         filter.run_id = Some("later".into());
