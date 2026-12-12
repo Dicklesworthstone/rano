@@ -1255,6 +1255,7 @@ struct ReportArgs {
     json: bool,
     strict: bool,
     alerts: bool,
+    peers: bool,
     top: usize,
     color: ColorMode,
 }
@@ -1270,6 +1271,7 @@ impl Default for ReportArgs {
             json: false,
             strict: false,
             alerts: false,
+            peers: false,
             top: 10,
             color: ColorMode::Auto,
         }
@@ -5293,6 +5295,10 @@ fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
                 args.alerts = true;
                 i += 1;
             }
+            "--peers" => {
+                args.peers = true;
+                i += 1;
+            }
             "--strict" => {
                 args.strict = true;
                 i += 1;
@@ -6381,6 +6387,7 @@ OPTIONS:\n\
   --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
   --latest          Report on most recent session\n\
   --alerts          Summarize stored emitted alerts by kind and severity\n\
+  --peers           Rank TCP/UDP peer openings by provider and process name\n\
   --run-id <id>     Report on a session by run ID or name\n\
   --since <ts>      Start of time range (RFC3339, date, or relative like 1h/24h/7d)\n\
   --until <ts>      End of time range (RFC3339, exclusive)\n\
@@ -14017,16 +14024,8 @@ fn compute_session_diff(
     let old_id = resolve_session_reference(conn, old_id)?;
     let new_id = resolve_session_reference(conn, new_id)?;
     let session_quality = |side: &str, run_id: &str| {
-        query_session_quality(
-            conn,
-            &ReportFilter {
-                run_id: Some(run_id.to_string()),
-                since: None,
-                until: None,
-            },
-            verify_retained_rows,
-        )
-        .map_err(|error| format!("Failed to validate {side} session '{run_id}': {error}"))
+        query_session_quality(conn, &ReportFilter::session(run_id), verify_retained_rows)
+            .map_err(|error| format!("Failed to validate {side} session '{run_id}': {error}"))
     };
     let old_quality = session_quality("old", &old_id)?;
     let new_quality = session_quality("new", &new_id)?;
@@ -14200,15 +14199,8 @@ impl PeerBaseline {
         let mut conn = open_history(path)?;
         let snapshot = conn.transaction().map_err(|error| error.to_string())?;
         let run_id = resolve_session_reference(&snapshot, reference)?;
-        let quality = query_session_quality(
-            &snapshot,
-            &ReportFilter {
-                run_id: Some(run_id.clone()),
-                since: None,
-                until: None,
-            },
-            true,
-        )?;
+        let filter = ReportFilter::session(&run_id);
+        let quality = query_session_quality(&snapshot, &filter, true)?;
         if !clean_single_session(&quality) {
             return Err(format!(
                 "baseline session '{run_id}' has quality={}. Select a finalized session with \
@@ -14217,10 +14209,10 @@ impl PeerBaseline {
             ));
         }
         let mut peers = HashSet::new();
-        let excluded = visit_peer_openings(&snapshot, &run_id, |key, _| {
+        let excluded = visit_peer_openings(&snapshot, &filter, |key, _| {
             peers.insert(key);
         })?
-        .ok_or_else(|| "baseline lacks protocol, IP or port columns".to_string())?;
+        .ok_or_else(|| "baseline lacks peer or attribution columns".to_string())?;
         if excluded != 0 {
             return Err(format!(
                 "baseline session '{run_id}' contains {excluded} openings without a usable peer"
@@ -14230,14 +14222,14 @@ impl PeerBaseline {
     }
 }
 
-/// A shared definition of an attributed opening for live alerts and diff.
+/// A shared definition of an attributed opening for live alerts, report and diff.
 /// Return the number of unusable openings, or None for a legacy schema.
 fn visit_peer_openings(
     conn: &Connection,
-    run_id: &str,
+    filter: &ReportFilter,
     mut visit: impl FnMut(AttributedPeer, i64),
 ) -> Result<Option<i64>, String> {
-    for column in ["proto", "remote_ip", "remote_port"] {
+    for column in ["proto", "remote_ip", "remote_port", "provider", "comm"] {
         if !column_exists(conn, "events", column)? {
             return Ok(None);
         }
@@ -14247,16 +14239,22 @@ fn visit_peer_openings(
     // Group by stored labels because PIDs can change on every invocation.
     // Two providers can trade peers without changing any individual total.
     // Merge equivalent IP spellings and transport case after the SQL grouping.
-    let sql = format!(
+    let mut sql = format!(
         "SELECT proto,remote_ip,remote_port,COALESCE(({endpoint}),0),\
          COALESCE(provider,'unknown') COLLATE BINARY,\
          COALESCE(NULLIF(comm COLLATE BINARY,''),'unknown') COLLATE BINARY,COUNT(*) FROM events \
-         WHERE run_id = ? COLLATE BINARY AND event = 'connect' COLLATE BINARY \
-         GROUP BY proto COLLATE BINARY,remote_ip COLLATE BINARY,remote_port COLLATE BINARY,4,5,6"
+         WHERE event = 'connect' COLLATE BINARY"
     );
-    let read_error = |error| format!("Failed to read remote endpoints for '{run_id}': {error}");
+    let mut params = Vec::new();
+    append_report_filter(&mut sql, &mut params, filter);
+    sql.push_str(
+        " GROUP BY proto COLLATE BINARY,remote_ip COLLATE BINARY,remote_port COLLATE BINARY,4,5,6",
+    );
+    let read_error = |error| format!("Failed to read remote endpoints: {error}");
     let mut stmt = conn.prepare_cached(&sql).map_err(read_error)?;
-    let mut rows = stmt.query([run_id]).map_err(read_error)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params))
+        .map_err(read_error)?;
     let mut excluded = 0;
     while let Some(row) = rows.next().map_err(read_error)? {
         let count: i64 = row.get(6).map_err(read_error)?;
@@ -14297,7 +14295,8 @@ fn compare_remote_endpoints(
     let mut attributed = BTreeMap::new();
     let mut diff = EndpointDiff::default();
     for (side, run_id) in [old_id, new_id].into_iter().enumerate() {
-        let Some(excluded) = visit_peer_openings(conn, run_id, |key, count| {
+        let filter = ReportFilter::session(run_id);
+        let Some(excluded) = visit_peer_openings(conn, &filter, |key, count| {
             counts.entry((key.proto, key.peer)).or_insert([0_i64; 2])[side] += count;
             attributed.entry(key).or_insert([0_i64; 2])[side] += count;
         })?
@@ -15176,6 +15175,13 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
     if args.strict {
         quality.require_clean("report")?;
     }
+    let sections = ReportSections {
+        alerts,
+        peers: args
+            .peers
+            .then(|| ReportPeers::query(conn, &filter, args.top))
+            .transpose()?,
+    };
 
     if args.json {
         print!(
@@ -15187,7 +15193,7 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
                 has_sessions,
                 has_ancestry,
                 &quality,
-                alerts.as_ref()
+                &sections
             )?
         );
     } else {
@@ -15199,7 +15205,7 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
             has_ancestry,
             color_enabled,
             &quality,
-            alerts.as_ref(),
+            &sections,
         )?;
     }
 
@@ -15210,6 +15216,22 @@ struct ReportFilter {
     run_id: Option<String>,
     since: Option<String>,
     until: Option<String>,
+}
+
+impl ReportFilter {
+    fn session(run_id: &str) -> Self {
+        Self {
+            run_id: Some(run_id.to_string()),
+            since: None,
+            until: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReportSections {
+    alerts: Option<ReportAlerts>,
+    peers: Option<ReportPeers>,
 }
 
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
@@ -15552,7 +15574,7 @@ fn format_report_json(
     has_sessions: bool,
     has_ancestry: bool,
     quality: &ReportQuality,
-    alerts: Option<&ReportAlerts>,
+    sections: &ReportSections,
 ) -> Result<String, String> {
     let mut out = String::from("{\n");
 
@@ -15649,8 +15671,11 @@ fn format_report_json(
 
     out.push_str(&format!("  \"quality\": {},\n", quality.json()));
 
-    if let Some(alerts) = alerts {
+    if let Some(alerts) = &sections.alerts {
         out.push_str(&format!("  \"alerts\": {},\n", alerts.json()));
+    }
+    if let Some(peers) = &sections.peers {
+        out.push_str(&format!("  \"peers\": {},\n", peers.json()));
     }
 
     // Summary statistics
@@ -15805,7 +15830,7 @@ fn output_report_pretty(
     has_ancestry: bool,
     color: bool,
     quality: &ReportQuality,
-    alerts: Option<&ReportAlerts>,
+    sections: &ReportSections,
 ) -> Result<(), String> {
     // Title
     println!(
@@ -15918,8 +15943,11 @@ fn output_report_pretty(
         }
     );
     print!("{}", quality.pretty());
-    if let Some(alerts) = alerts {
+    if let Some(alerts) = &sections.alerts {
         print!("{}", alerts.pretty());
+    }
+    if let Some(peers) = &sections.peers {
+        print!("{}", peers.pretty());
     }
 
     // Summary
@@ -16363,6 +16391,99 @@ fn append_time_bounds(
     if let Some(until) = until {
         sql.push_str(&format!(" AND {timestamp} < rano_utc(?)"));
         params.push(until.clone());
+    }
+}
+
+/// One opening per recorded connect, aggregated across the selected runs.
+/// Keep the denominators before limiting the ranked groups for display.
+#[derive(Default)]
+struct ReportPeers {
+    available: bool,
+    classified: i64,
+    unclassified: i64,
+    distinct_groups: usize,
+    groups: Vec<(Reverse<i64>, AttributedPeer)>,
+}
+
+impl ReportPeers {
+    fn query(conn: &Connection, filter: &ReportFilter, top: usize) -> Result<Self, String> {
+        let mut counts = HashMap::new();
+        let mut classified = 0;
+        let Some(unclassified) = visit_peer_openings(conn, filter, |peer, count| {
+            *counts.entry(peer).or_insert(0_i64) += count;
+            classified += count;
+        })?
+        else {
+            return Ok(Self::default());
+        };
+        // An IP can have multiple valid spellings in imported archives. Apply
+        // the limit only after merging them, including mapped IPv4 addresses.
+        let distinct_groups = counts.len();
+        let mut groups: Vec<_> = counts
+            .into_iter()
+            .map(|(peer, count)| (Reverse(count), peer))
+            .collect();
+        if top < groups.len() {
+            groups.select_nth_unstable(top);
+            groups.truncate(top);
+            groups.shrink_to_fit();
+        }
+        groups.sort_unstable();
+        Ok(Self {
+            available: true,
+            classified,
+            unclassified,
+            distinct_groups,
+            groups,
+        })
+    }
+
+    fn json(&self) -> String {
+        if !self.available {
+            return r#"{"available":false,"classified":null,"unclassified":null,"distinct_groups":null,"groups":[]}"#.to_string();
+        }
+        let mut out = format!(
+            r#"{{"available":true,"classified":{},"unclassified":{},"distinct_groups":{},"groups":["#,
+            self.classified, self.unclassified, self.distinct_groups
+        );
+        for (index, (Reverse(count), key)) in self.groups.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                r#"{{"provider":"{}","comm":"{}","proto":"{}","remote_ip":"{}","remote_port":{},"openings":{count}}}"#,
+                escape_json(&key.provider),
+                escape_json(&key.comm),
+                key.proto,
+                key.peer.ip(),
+                key.peer.port(),
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    fn pretty(&self) -> String {
+        if !self.available {
+            return "\nRemote peer openings unavailable (missing peer or process columns)\n".into();
+        }
+        let mut text = format!(
+            "\nRemote peer openings by provider and process\n  {} classified, {} unclassified. Showing {} of {} groups.\n",
+            self.classified,
+            self.unclassified,
+            self.groups.len(),
+            self.distinct_groups
+        );
+        for (Reverse(count), key) in &self.groups {
+            text.push_str(&format!(
+                "  {count:>6}  {} {}  provider={} comm={}\n",
+                key.proto,
+                key.peer,
+                display_text(&key.provider),
+                display_text(&key.comm),
+            ));
+        }
+        text
     }
 }
 
@@ -18437,7 +18558,7 @@ mod tests {
             has_sessions,
             has_ancestry,
             &quality,
-            None,
+            &ReportSections::default(),
         )
     }
 
@@ -35554,6 +35675,7 @@ mod tests {
             "/tmp/custom-report.sqlite".to_string(),
             "--latest".to_string(),
             "--alerts".to_string(),
+            "--peers".to_string(),
             "--since".to_string(),
             "2026-01-01".to_string(),
             "--until".to_string(),
@@ -35568,6 +35690,7 @@ mod tests {
         assert_eq!(args.sqlite_path, "/tmp/custom-report.sqlite");
         assert!(args.latest);
         assert!(args.alerts);
+        assert!(args.peers);
         assert_eq!(args.since.as_deref(), Some("2026-01-01"));
         assert_eq!(args.until.as_deref(), Some("2026-01-02"));
         assert!(args.json);
@@ -35582,6 +35705,47 @@ mod tests {
         ])
         .expect_err("should reject mutually exclusive latest and run-id");
         assert!(err.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn peer_report_ranks_normalized_openings_before_limiting_and_distinguishes_missing_data() {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            "INSERT INTO events(ts,run_id,event,provider,comm,proto,remote_ip,remote_port) VALUES
+             ('2026-01-01','a','connect','openai','Agent','tcp','192.0.2.1',443),
+             ('2026-01-01','a','connect','openai','Agent','TCP','::ffff:192.0.2.1',443),
+             ('2026-01-01','a','connect','openai','agent','tcp','192.0.2.1',443),
+             ('2026-01-01','a','connect','openai','Agent','udp','192.0.2.1',443),
+             ('2026-01-01','a','connect','openai','Agent','tcp','invalid',443),
+             ('2026-01-01','a','alert','openai','Agent','tcp','192.0.2.1',443),
+             ('2026-01-01','a','close','openai','Agent','tcp','192.0.2.1',443),
+             ('2026-01-01','a','bind','openai','Agent','udp','0.0.0.0',0),
+             ('2026-01-01','b','connect','openai','Agent','tcp','192.0.2.1',443);",
+        )
+        .unwrap();
+        let filter = ReportFilter::session("a");
+        let peers = ReportPeers::query(&conn, &filter, 2).unwrap();
+        assert!(peers.available);
+        assert_eq!((peers.classified, peers.unclassified), (4, 1));
+        assert_eq!(peers.distinct_groups, 3);
+        assert_eq!(peers.groups.len(), 2);
+        let (Reverse(n), key) = &peers.groups[0];
+        assert_eq!(*n, 2);
+        assert_eq!(key.peer.to_string(), "192.0.2.1:443");
+        assert_eq!(key.comm, "Agent");
+        assert_eq!(peers.groups[1].1.comm, "agent");
+        let none = ReportPeers::query(&conn, &filter, 0).unwrap();
+        assert_eq!(none.distinct_groups, 3);
+        assert!(none.groups.is_empty());
+        let empty = ReportPeers::query(&conn, &ReportFilter::session("empty"), 10).unwrap();
+        assert!(empty.available && empty.classified == 0);
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute("CREATE TABLE events(run_id TEXT)", [])
+            .unwrap();
+        let unavailable = ReportPeers::query(&legacy, &filter, 10).unwrap();
+        assert!(!unavailable.available);
+        assert!(unavailable.json().contains(r#""classified":null"#));
     }
 
     #[test]

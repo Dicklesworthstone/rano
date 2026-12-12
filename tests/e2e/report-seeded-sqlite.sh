@@ -209,6 +209,7 @@ assert quality['sqlite'] == {
 assert quality['observation'] == {
     'accounted_sessions': 3, 'unavailable_sessions': 3, 'failed_sessions': 1,
     'polls': 11, 'incomplete_polls': 2, 'observation_errors': 3,
+    'sampled_peak_sessions': 0, 'max_sampled_peak_active': None,
 }, 'observation failures were hidden by aggregate selection'
 all_quality = json.loads(run('all').stdout)['quality']
 assert (all_quality['sessions'], all_quality['degraded_sessions'], all_quality['sqlite']['observed']) == (7, 2, 106)
@@ -636,6 +637,38 @@ with sqlite3.connect(broken) as conn:conn.execute('CREATE TABLE events(id INTEGE
 run('schema-error-status',['status'],False,broken)
 run('schema-error-report',['report','--json'],False,broken)
 print('PASS UTC offsets/nanoseconds/order, missing/empty/named/ambiguous sessions, legacy fallback, Unicode, malformed/range/nonfinite/schema negatives',flush=True)
+
+peers_db = root / 'report-peers.sqlite'
+with sqlite3.connect(peers_db) as conn:
+    conn.executescript(schema)
+    conn.executemany(
+        "INSERT INTO events(ts,run_id,event,provider,comm,proto,remote_ip,remote_port) VALUES(?,?,?,?,?,?,?,?)",
+        [
+            ('2026-01-01T23:59:59Z','a','connect','openai','worker','tcp','192.0.2.1',443),
+            ('2026-01-02T01:00:00+01:00','a','connect','openai','worker','tcp','192.0.2.1',443),
+            ('2026-01-02','a','connect','openai','worker','TCP','::ffff:192.0.2.1',443),
+            ('2026-01-02','a','close','openai','worker','tcp','192.0.2.1',443),
+            ('2026-01-02','a','alert','openai','worker','tcp','192.0.2.1',443),
+            ('2026-01-02','a','connect','openai','helper\n"','udp','2001:db8::1',53),
+            ('2026-01-02','a','connect','openai','worker','udp','broken',53),
+            ('2026-01-02','b','connect','openai','worker','tcp','192.0.2.1',443),
+            ('2026-01-03','a','connect','openai','worker','tcp','192.0.2.1',443),
+        ])
+window = ['report','--since','2026-01-02','--until','2026-01-03']
+assert 'peers' not in json.loads(run('peers-default', [*window,'--json'], db=peers_db).stdout)
+with_peers = [*window,'--peers','--alerts']
+limited = json.loads(run('peers-top', [*with_peers,'--run-id','a','--top','1','--json'], db=peers_db).stdout)
+assert limited['peers'] == {
+    'available':True,'classified':3,'unclassified':1,'distinct_groups':2,
+    'groups':[{'provider':'openai','comm':'worker','proto':'tcp','remote_ip':'192.0.2.1','remote_port':443,'openings':2}]
+},limited
+assert limited['alerts']['total'] == 0
+combined = json.loads(run('peers-combined', [*with_peers,'--json'], db=peers_db).stdout)['peers']
+assert combined['classified'] == 4 and combined['groups'][0]['openings'] == 3,combined
+assert combined['groups'][1]['comm'] == 'helper\n"'
+pretty = run('peers-pretty', [*with_peers,'--no-color'], db=peers_db).stdout
+assert 'udp [2001:db8::1]:53' in pretty and 'comm=helper\\n"' in pretty,pretty
+print('PASS peer ranking, mapped addresses, time filters, aggregation, excluded rows and literal labels')
 
 alerts_db = root / 'report-alerts.sqlite'
 with sqlite3.connect(alerts_db) as conn:

@@ -581,6 +581,7 @@ rano report --since 2026-01-17 --until 2026-01-18
 # Output options
 rano report --latest --json                # JSON output
 rano report --latest --strict --json       # Verify the archive before reporting
+rano report --latest --peers --top 30      # Rank peer openings by provider and process
 rano report --since 24h --alerts --json    # Count stored alert emissions by kind and severity
 rano report --latest --top 5               # Top 5 domains/IPs
 rano report --sqlite /path/to/rano.sqlite  # Custom database
@@ -597,6 +598,14 @@ rano report --latest --color always
 - **Providers**: event/connect/close counts and distinct observed domains and peer IPs per provider
 - **Top Domains**: most observed domain/provider groups, including unresolved `unknown` groups
 - **Top IPs**: most observed peer IPs with a stored representative domain when available
+- **Remote peer openings** (`--peers`) show which provider and process name
+  used each TCP or UDP peer, including IP and port, even without DNS.
+  Use this section to review a baseline before enabling `--alert-new-peer`.
+  It counts each stored `connect` once and excludes closes, alerts and
+  local-only sockets. Accepted TCP clients can also appear. JSON `peers`
+  includes `classified` and `unclassified` opening counts and `distinct_groups`
+  before the global `--top` limit. Its `groups` list is ranked by openings.
+  Missing peer or process columns produce `available: false`.
 - **Hourly Activity**: UTC hour bins with event counts per provider
 - **Stored alerts** (`--alerts`): counts by kind and severity. Time filters use the alert's emission timestamp, which can be later than the opening event when a hostname resolves. Older flags without a usable receipt use the event timestamp and report the number of fallbacks. An archive without alert flags reports alert history as unavailable.
 

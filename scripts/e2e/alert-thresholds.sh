@@ -1073,6 +1073,16 @@ with sqlite3.connect(db) as c:
     assert c.execute("SELECT COUNT(*) FROM events WHERE run_id=?",(current,)).fetchone()==(summary["sqlite"]["persisted"],)
 report=json.loads(subprocess.check_output([sys.argv[1],"report","--sqlite",str(db),"--run-id",current,"--strict","--alerts","--json"],text=True))
 assert report["alerts"]["total"]==7 and report["summary"]["connects"]==4,report
+inventory=json.loads(subprocess.check_output([sys.argv[1],"report","--sqlite",str(db),"--run-id",current,
+    "--strict","--peers","--alerts","--json"],text=True))
+assert "peers" not in report and inventory["alerts"]==report["alerts"]
+ranked=inventory["peers"]
+assert (ranked["classified"],ranked["unclassified"],ranked["distinct_groups"])==(4,0,3),ranked
+assert ranked["groups"][0]["openings"]==2
+assert {g["remote_port"]:g["openings"] for g in ranked["groups"]}=={
+    s.getsockname()[1]:n for s,n in zip(peers,[1,2,1])}
+assert all(g["proto"]=="udp" and g["remote_ip"]=="127.0.0.1" for g in ranked["groups"])
+assert {(g["provider"],g["comm"]) for g in ranked["groups"]}=={(r["provider"],r["comm"]) for r in hits}
 assert run("silent","--no-alerts","--alert-new-peer","no-such-run","--no-sqlite")[0]==[]
 assert len(run("read-only",*opts,"--no-sqlite")[0])==2
 with sqlite3.connect(db) as c:

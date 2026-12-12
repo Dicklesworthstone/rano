@@ -34,6 +34,7 @@ rano report --sqlite /path/to/rano.sqlite --latest
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--latest` | Report on most recent session | - |
+| `--peers` | Rank attributed TCP and UDP peer openings in the selected window | false |
 | `--run-id <id>` | Report on specific session | - |
 | `--since <ts>` | Start of time range (UTC or relative) | - |
 | `--until <ts>` | End of time range (UTC, exclusive) | no upper bound |
@@ -427,6 +428,23 @@ example, a process switching from one peer to another can appear in
 switch and `remote_endpoints.changes` is empty. Unknown labels stay visible
 as `unknown`. Different executables can share the same labels. The counts
 can include accepted connections.
+
+### Peer inventory
+
+The optional `peers` section uses the same opening query as session comparison
+and live peer alerts. It applies the report's run and UTC filters to the time
+of each opening. An opening before the window contributes nothing even if its
+close or a related alert falls inside the window. Aggregate reports combine
+matching groups across selected runs. Each recorded opening contributes once.
+
+`classified` counts openings with usable TCP or UDP peer evidence and
+`unclassified` counts excluded connect rows. `distinct_groups` counts the
+provider, process name, transport, canonical IP and port combinations. The
+global `--top` limit applies after merging equivalent addresses. Counts are
+descending with ties ordered by protocol, socket address, provider and process
+name. An available empty result has zero counts. Without the required columns,
+`available` is false, counts are null and `groups` is empty. The optional
+query retains counts proportional to the number of distinct groups.
 
 ## Error Cases
 
