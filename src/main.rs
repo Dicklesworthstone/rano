@@ -753,6 +753,7 @@ fn apply_config_value(key: &str, value: &str, args: &mut MonitorArgs) -> Result<
             "theme" => args.theme = parse_theme(value)?,
             "redact_cmdline" => args.redact_cmdline = parse_redact_mode(value)?,
             "alert_domain" => push_list_value(&mut args.alert.domain_patterns, value),
+            "alert_new_peer" => args.alert.new_peer_session = Some(value.to_string()),
             "alert_max_connections" => {
                 let n = parse_u64(value, "alert_max_connections")?;
                 if n == 0 {
@@ -902,6 +903,8 @@ struct MonitorArgs {
 /// Enables active monitoring with thresholds and pattern matching.
 #[derive(Clone, Debug)]
 struct AlertConfig {
+    /// Compare each observed peer opening with a finalized session.
+    new_peer_session: Option<String>,
     /// Glob patterns for domain matching (case-insensitive)
     domain_patterns: Vec<String>,
     /// Alert when total active connections exceed this
@@ -923,6 +926,7 @@ struct AlertConfig {
 impl Default for AlertConfig {
     fn default() -> Self {
         Self {
+            new_peer_session: None,
             domain_patterns: Vec::new(),
             max_connections: None,
             max_per_provider: None,
@@ -936,11 +940,16 @@ impl Default for AlertConfig {
 }
 
 impl AlertConfig {
+    fn peer_reference(&self) -> Option<&str> {
+        self.new_peer_session.as_deref().filter(|_| !self.no_alerts)
+    }
+
     fn is_enabled(&self) -> bool {
         if self.no_alerts {
             return false;
         }
         !self.domain_patterns.is_empty()
+            || self.new_peer_session.is_some()
             || self.max_connections.is_some()
             || self.max_per_provider.is_some()
             || self.duration_threshold_ms.is_some()
@@ -951,6 +960,10 @@ impl AlertConfig {
 /// Types of alerts that can be triggered.
 #[derive(Clone, Debug)]
 enum AlertKind {
+    NewPeer {
+        baseline_run_id: String,
+        peer: std::net::SocketAddr,
+    },
     /// Domain matched a pattern
     DomainMatch { domain: String, pattern: String },
     /// Total connections exceeded threshold
@@ -986,6 +999,7 @@ impl AlertSeverity {
 /// Unique signature for deduplication (cooldown).
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum AlertSignature {
+    NewPeer(AttributedPeer),
     DomainMatch { domain: String, pattern: String },
     MaxConnections,
     MaxPerProvider { provider: Provider },
@@ -3689,6 +3703,22 @@ fn main() {
         }
         std::process::exit(1);
     }
+    let peer_baseline = args
+        .alert
+        .peer_reference()
+        .map(|reference| PeerBaseline::load(Path::new(&args.sqlite_path), reference))
+        .transpose()
+        .unwrap_or_else(|error| {
+            let message = format!("--alert-new-peer: {error}");
+            monitor_eprintln!("error: {}", display_text(&message));
+            if args.json {
+                monitor_println!(
+                    "{{\"type\":\"error\",\"message\":\"{}\"}}",
+                    escape_json(&message)
+                );
+            }
+            std::process::exit(1);
+        });
     let (network_namespace, mut present_ipv6) = args
         .pid_netns
         .then(|| enter_pid_network_namespace(args.pids[0]))
@@ -4216,11 +4246,11 @@ fn main() {
                     *stats.per_domain.entry(name).or_insert(0) += 1;
                 }
 
-                // Single decision point for connection-level alerts: consults
-                // AlertState cooldowns so suppressed alerts never flag the row.
-                let conn_alert = match active.get_mut(&key) {
+                // Domain and peer rules are independent. The opening can hold
+                // one receipt, so preserve simultaneous alerts on separate rows.
+                let (conn_alert, additional) = match active.get_mut(&key) {
                     Some(conn_info) if kind == SocketKind::Connection => {
-                        let receipt = check_connection_alerts(
+                        let domain_alert = check_connection_alerts(
                             &args.alert,
                             &mut alert_state,
                             &key,
@@ -4229,14 +4259,30 @@ fn main() {
                             style,
                             log_writer.as_ref(),
                         );
-                        conn_info.alert_recorded = receipt.is_some();
-                        receipt
+                        let peer_alert = peer_baseline.as_ref().and_then(|baseline| {
+                            baseline.check_opening(
+                                &args,
+                                &mut alert_state,
+                                &key,
+                                conn_info,
+                                style,
+                                log_writer.as_ref(),
+                            )
+                        });
+                        conn_info.alert_recorded = domain_alert.is_some() || peer_alert.is_some();
+                        match (domain_alert, peer_alert) {
+                            (Some(first), Some(second)) => (
+                                Some(first),
+                                Some(socket_alert_row(&run_ctx.run_id, &key, conn_info, second)),
+                            ),
+                            (domain, peer) => (domain.or(peer), None),
+                        }
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
 
                 if stats.sqlite_enabled {
-                    stats.sqlite_outcome.observed += 1;
+                    stats.sqlite_outcome.observed += 1 + u64::from(additional.is_some());
                 }
 
                 if let Some(writer) = sqlite_writer.as_ref() {
@@ -4259,6 +4305,9 @@ fn main() {
                         ownership_json: Some(ownership_json),
                         observation_id: Some(observation_id),
                     });
+                    if let Some(row) = additional {
+                        writer.enqueue(row);
+                    }
                 }
             } else if let Some(info) = active.get_mut(&key) {
                 info.last_seen = now;
@@ -5001,6 +5050,12 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
                 i += 1;
                 let value = require_value(argv, i, "--alert-domain")?;
                 apply_config_value("alert_domain", value, &mut args)?;
+                i += 1;
+            }
+            "--alert-new-peer" => {
+                i += 1;
+                let value = require_value(argv, i, "--alert-new-peer")?;
+                apply_config_value("alert_new_peer", value, &mut args)?;
                 i += 1;
             }
             "--alert-max-connections" => {
@@ -6266,6 +6321,7 @@ OPTIONS:\n\
   --no-banner               Suppress startup banner\n\n\
 ALERT OPTIONS:\n\
   --alert-domain <pattern>       Alert on domains matching glob pattern (repeatable)\n\
+  --alert-new-peer <session>     Warn on peers absent for this provider and process in a finalized session\n\
   --alert-max-connections <n>    Alert when total active connections reach N\n\
   --alert-max-per-provider <n>   Alert when any provider reaches N connections\n\
   --alert-duration-ms <ms>       Alert on connections lasting longer than N ms\n\
@@ -6861,6 +6917,18 @@ fn format_json_alert(
     ];
 
     let (kind_str, extra) = match kind {
+        AlertKind::NewPeer {
+            baseline_run_id,
+            peer,
+        } => (
+            "new_peer",
+            format!(
+                r#","baseline_run_id":"{}","remote_ip":"{}","remote_port":{}"#,
+                escape_json(baseline_run_id),
+                peer.ip(),
+                peer.port()
+            ),
+        ),
         AlertKind::DomainMatch { domain, pattern } => (
             "domain_match",
             format!(
@@ -6965,6 +7033,15 @@ fn format_pretty_alert(
     };
 
     let kind_str = match kind {
+        AlertKind::NewPeer {
+            baseline_run_id,
+            peer,
+        } => format!(
+            "new_peer | {} absent for provider={} and this process name in session {}",
+            peer,
+            conn_info.map_or("unknown", |info| info.provider.label()),
+            display_text(baseline_run_id)
+        ),
         AlertKind::DomainMatch { domain, pattern } => {
             format!(
                 "domain_match | {} matched {}",
@@ -7226,6 +7303,33 @@ fn synthesized_alert_event(run_id: &str, provider: Provider, receipt: AlertRecei
     }
 }
 
+fn socket_alert_row(
+    run_id: &str,
+    key: &ConnKey,
+    info: &ConnInfo,
+    receipt: AlertReceipt,
+) -> SqliteEvent {
+    SqliteEvent {
+        ts: receipt.ts,
+        run_id: run_id.to_string(),
+        event: "alert".to_string(),
+        key: key.clone(),
+        pid: Some(info.pid),
+        comm: info.comm.clone(),
+        cmdline: Arc::clone(&info.cmdline.durable),
+        provider: info.provider,
+        domain: info.domain.clone(),
+        domain_source: info.domain_source.clone(),
+        ancestry_path: info.ancestry_path.clone(),
+        duration_ms: None,
+        alert: true,
+        alert_json: Some(receipt.json),
+        retry_count: None,
+        ownership_json: Some(info.ownership_json.clone()),
+        observation_id: Some(info.observation_id.clone()),
+    }
+}
+
 /// Attach the first late alert to the original opening row. A later alert for
 /// the same observation gets its own associated row, preserving the earlier
 /// receipt even as the connection's current hostname changes.
@@ -7245,25 +7349,7 @@ fn domain_update_with_alert(
     };
     let additional = receipt.and_then(|receipt| {
         if info.alert_recorded {
-            Some(SqliteEvent {
-                ts: receipt.ts,
-                run_id: run_id.to_string(),
-                event: "alert".to_string(),
-                key: key.clone(),
-                pid: Some(info.pid),
-                comm: info.comm.clone(),
-                cmdline: Arc::clone(&info.cmdline.durable),
-                provider: info.provider,
-                domain: info.domain.clone(),
-                domain_source: info.domain_source.clone(),
-                ancestry_path: info.ancestry_path.clone(),
-                duration_ms: None,
-                alert: true,
-                alert_json: Some(receipt.json),
-                retry_count: None,
-                ownership_json: Some(info.ownership_json.clone()),
-                observation_id: Some(info.observation_id.clone()),
-            })
+            Some(socket_alert_row(run_id, key, info, receipt))
         } else {
             info.alert_recorded = true;
             update.alert_json = Some(receipt.json);
@@ -8401,7 +8487,10 @@ fn validate_monitor_log_destination(
             .map_err(|error| format!("cannot identify offline pcap input: {error}"))?;
         validate_monitor_log_paths(args, path, opened, &[input], "offline pcap input")?;
     }
-    if args.no_sqlite || args.sqlite_path.is_empty() || args.sqlite_path == ":memory:" {
+    if (args.no_sqlite && args.alert.peer_reference().is_none())
+        || args.sqlite_path.is_empty()
+        || args.sqlite_path == ":memory:"
+    {
         return Ok(());
     }
     // rusqlite enables SQLITE_OPEN_URI. A URI may select a VFS or an escaped
@@ -8449,7 +8538,10 @@ fn sqlite_artifact_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
 /// Opening a SQLite archive can truncate or unlink its journal files even if
 /// the capture is already open for reading. Check before starting either sink.
 fn validate_capture_database(args: &MonitorArgs, input: &Path) -> Result<(), String> {
-    if args.no_sqlite || args.sqlite_path.is_empty() || args.sqlite_path == ":memory:" {
+    if (args.no_sqlite && args.alert.peer_reference().is_none())
+        || args.sqlite_path.is_empty()
+        || args.sqlite_path == ":memory:"
+    {
         return Ok(());
     }
     if args.sqlite_path.starts_with("file:") {
@@ -12789,6 +12881,10 @@ fn effective_config_values(args: &MonitorArgs) -> BTreeMap<&'static str, String>
         ),
         ("session_name", optional(args.session_name.clone())),
         (
+            "alert_new_peer",
+            optional(args.alert.new_peer_session.clone()),
+        ),
+        (
             "alert_domain",
             config_json_list(&args.alert.domain_patterns),
         ),
@@ -13983,15 +14079,115 @@ fn significant_count_change(old: i64, new: i64, threshold_pct: f64) -> bool {
         && (old == 0 || new == 0 || old.abs_diff(new) as f64 * 100.0 >= old as f64 * threshold_pct)
 }
 
-/// Count one observation per opening, independent of DNS and of whether the
-/// observer stayed alive long enough to record a matching close. A peer is
-/// directional only in the socket-table sense: accepted connections count too.
-fn compare_remote_endpoints(
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AttributedPeer {
+    proto: &'static str,
+    peer: std::net::SocketAddr,
+    provider: String,
+    comm: String,
+}
+
+struct PeerBaseline {
+    run_id: String,
+    peers: HashSet<AttributedPeer>,
+}
+
+impl PeerBaseline {
+    fn check_opening(
+        &self,
+        args: &MonitorArgs,
+        state: &mut AlertState,
+        key: &ConnKey,
+        info: &ConnInfo,
+        style: OutputStyle,
+        log_writer: Option<&Arc<LogWriter>>,
+    ) -> Option<AlertReceipt> {
+        let ip = key.remote_ip.to_canonical();
+        if key.socket_kind != SocketKind::Connection || ip.is_unspecified() || key.remote_port == 0
+        {
+            return None;
+        }
+        let peer = std::net::SocketAddr::new(ip, key.remote_port);
+        let opening = AttributedPeer {
+            proto: match key.proto {
+                Proto::Tcp => "tcp",
+                Proto::Udp => "udp",
+            },
+            peer,
+            provider: info.provider.label().to_string(),
+            comm: if info.comm.is_empty() {
+                "unknown".to_string()
+            } else {
+                info.comm.clone()
+            },
+        };
+        if self.peers.contains(&opening)
+            || !should_emit_alert(
+                state,
+                &AlertSignature::NewPeer(opening),
+                args.alert.cooldown_ms,
+            )
+        {
+            return None;
+        }
+        Some(emit_alert(
+            &AlertKind::NewPeer {
+                baseline_run_id: self.run_id.clone(),
+                peer,
+            },
+            AlertSeverity::Warning,
+            Some(key),
+            Some(info),
+            args.alert.bell,
+            args.json,
+            style,
+            log_writer,
+        ))
+    }
+
+    /// Resolve and validate before opening the current run. The read transaction
+    /// ends here so no monitor poll reads the database or pins its WAL.
+    fn load(path: &Path, reference: &str) -> Result<Self, String> {
+        let mut conn = open_history(path)?;
+        let snapshot = conn.transaction().map_err(|error| error.to_string())?;
+        let run_id = resolve_session_reference(&snapshot, reference)?;
+        let quality = query_session_quality(
+            &snapshot,
+            &ReportFilter {
+                run_id: Some(run_id.clone()),
+                since: None,
+                until: None,
+            },
+            true,
+        )?;
+        if !clean_single_session(&quality) {
+            return Err(format!(
+                "baseline session '{run_id}' has quality={}. Select a finalized session with \
+                 both observation and SQLite receipts and no recorded failures",
+                quality.state()
+            ));
+        }
+        let mut peers = HashSet::new();
+        let excluded = visit_peer_openings(&snapshot, &run_id, |key, _| {
+            peers.insert(key);
+        })?
+        .ok_or_else(|| "baseline lacks protocol, IP or port columns".to_string())?;
+        if excluded != 0 {
+            return Err(format!(
+                "baseline session '{run_id}' contains {excluded} openings without a usable peer"
+            ));
+        }
+        Ok(Self { run_id, peers })
+    }
+}
+
+/// A shared definition of an attributed opening for live alerts and diff.
+/// Return the number of unusable openings, or None for a legacy schema.
+fn visit_peer_openings(
     conn: &Connection,
-    old_id: &str,
-    new_id: &str,
-    threshold_pct: f64,
-) -> Result<Option<EndpointDiff>, String> {
+    run_id: &str,
+    mut visit: impl FnMut(AttributedPeer, i64),
+) -> Result<Option<i64>, String> {
     for column in ["proto", "remote_ip", "remote_port"] {
         if !column_exists(conn, "events", column)? {
             return Ok(None);
@@ -14009,40 +14205,57 @@ fn compare_remote_endpoints(
          WHERE run_id = ? COLLATE BINARY AND event = 'connect' COLLATE BINARY \
          GROUP BY proto COLLATE BINARY,remote_ip COLLATE BINARY,remote_port COLLATE BINARY,4,5,6"
     );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|error| format!("Failed to prepare remote endpoint comparison: {error}"))?;
+    let read_error = |error| format!("Failed to read remote endpoints for '{run_id}': {error}");
+    let mut stmt = conn.prepare_cached(&sql).map_err(read_error)?;
+    let mut rows = stmt.query([run_id]).map_err(read_error)?;
+    let mut excluded = 0;
+    while let Some(row) = rows.next().map_err(read_error)? {
+        let count: i64 = row.get(6).map_err(read_error)?;
+        let key = remote_endpoint_key(
+            row.get_ref(0).map_err(read_error)?,
+            row.get_ref(1).map_err(read_error)?,
+            row.get_ref(2).map_err(read_error)?,
+        );
+        if let Some((proto, peer)) = key
+            && row.get::<_, bool>(3).map_err(read_error)?
+        {
+            visit(
+                AttributedPeer {
+                    proto,
+                    peer,
+                    provider: row.get(4).map_err(read_error)?,
+                    comm: row.get(5).map_err(read_error)?,
+                },
+                count,
+            );
+        } else {
+            excluded += count;
+        }
+    }
+    Ok(Some(excluded))
+}
+
+/// Count one observation per opening, independent of DNS and of whether the
+/// observer stayed alive long enough to record a matching close. A peer is
+/// directional only in the socket-table sense: accepted connections count too.
+fn compare_remote_endpoints(
+    conn: &Connection,
+    old_id: &str,
+    new_id: &str,
+    threshold_pct: f64,
+) -> Result<Option<EndpointDiff>, String> {
     let mut counts = BTreeMap::new();
     let mut attributed = BTreeMap::new();
     let mut diff = EndpointDiff::default();
     for (side, run_id) in [old_id, new_id].into_iter().enumerate() {
-        let read_error = |error| format!("Failed to read remote endpoints for '{run_id}': {error}");
-        let rows = stmt
-            .query_map([run_id], |row| {
-                let key = if row.get::<_, bool>(3)? {
-                    remote_endpoint_key(row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?)
-                } else {
-                    None
-                };
-                Ok((
-                    key,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .map_err(read_error)?;
-        for row in rows {
-            let (key, provider, comm, count) = row.map_err(read_error)?;
-            if let Some(key) = key {
-                counts.entry(key).or_insert([0_i64; 2])[side] += count;
-                attributed
-                    .entry((key, provider, comm))
-                    .or_insert([0_i64; 2])[side] += count;
-            } else {
-                diff.unclassified[side] += count;
-            }
-        }
+        let Some(excluded) = visit_peer_openings(conn, run_id, |key, count| {
+            counts.entry((key.proto, key.peer)).or_insert([0_i64; 2])[side] += count;
+            attributed.entry(key).or_insert([0_i64; 2])[side] += count;
+        })?
+        else {
+            return Ok(None);
+        };
+        diff.unclassified[side] = excluded;
     }
     for ((proto, peer), [old_count, new_count]) in counts {
         if significant_count_change(old_count, new_count, threshold_pct) {
@@ -14054,14 +14267,14 @@ fn compare_remote_endpoints(
             });
         }
     }
-    for (((proto, peer), provider, comm), [old_count, new_count]) in attributed {
+    for (key, [old_count, new_count]) in attributed {
         if significant_count_change(old_count, new_count, threshold_pct) {
             diff.attribution_changes.push(AttributedEndpointChange {
-                provider,
-                comm,
+                provider: key.provider,
+                comm: key.comm,
                 opening: EndpointChange {
-                    proto,
-                    peer,
+                    proto: key.proto,
+                    peer: key.peer,
                     old_count,
                     new_count,
                 },
@@ -14089,16 +14302,19 @@ fn remote_endpoint_key(
     (!ip.is_unspecified() && port != 0).then_some((proto, std::net::SocketAddr::new(ip, port)))
 }
 
+fn clean_single_session(quality: &ReportQuality) -> bool {
+    quality.state() == "no_recorded_failures"
+        && quality.sessions == 1
+        && quality.sqlite_accounted == 1
+        && quality.observation_accounted == 1
+}
+
 fn require_strict_diff_quality(result: &DiffResult) -> Result<(), String> {
     for (side, run_id, quality) in [
         ("old", &result.old_run_id, &result.old_quality),
         ("new", &result.new_run_id, &result.new_quality),
     ] {
-        if quality.state() == "no_recorded_failures"
-            && quality.sessions == 1
-            && quality.sqlite_accounted == 1
-            && quality.observation_accounted == 1
-        {
+        if clean_single_session(quality) {
             continue;
         }
         return Err(format!(
@@ -28792,6 +29008,7 @@ mod tests {
     fn alert_config_is_enabled() {
         // Empty config should be disabled
         let empty_config = AlertConfig {
+            new_peer_session: None,
             domain_patterns: vec![],
             max_connections: None,
             max_per_provider: None,
@@ -28805,6 +29022,7 @@ mod tests {
 
         // Config with domain pattern should be enabled
         let domain_config = AlertConfig {
+            new_peer_session: None,
             domain_patterns: vec!["*.evil.com".to_string()],
             max_connections: None,
             max_per_provider: None,
@@ -28818,6 +29036,7 @@ mod tests {
 
         // Config with max_connections should be enabled
         let conn_config = AlertConfig {
+            new_peer_session: None,
             domain_patterns: vec![],
             max_connections: Some(100),
             max_per_provider: None,
@@ -28831,6 +29050,7 @@ mod tests {
 
         // Config with no_alerts should be disabled regardless of other settings
         let disabled_config = AlertConfig {
+            new_peer_session: Some("baseline".to_string()),
             domain_patterns: vec!["*.evil.com".to_string()],
             max_connections: Some(100),
             max_per_provider: None,
@@ -28903,6 +29123,92 @@ mod tests {
             alert_recorded: false,
         };
         (opening, info)
+    }
+
+    #[test]
+    fn peer_baseline_normalizes_labels_and_shares_rules_with_diff() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let mut conn = Connection::open(database.path()).unwrap();
+        init_sqlite(&mut conn).unwrap();
+        let ctx = RunContext::new(&MonitorArgs::default(), "disabled", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let (mut event, mut info) = alert_test_connection();
+        event.run_id.clone_from(&ctx.run_id);
+        event.key.remote_ip = "::ffff:8.8.8.8".parse().unwrap();
+        write_sqlite_batch(&mut conn, &[event.clone()]).unwrap();
+        assert!(PeerBaseline::load(database.path(), &ctx.run_id).is_err());
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            1,
+            0,
+            &SqliteOutcome {
+                observed: 1,
+                persisted: 1,
+                ..Default::default()
+            },
+            &ObservationOutcome {
+                polls: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let baseline = PeerBaseline::load(database.path(), &ctx.session_name).unwrap();
+        assert_eq!(baseline.run_id, ctx.run_id);
+        assert_eq!(baseline.peers.len(), 1);
+        let args = MonitorArgs::default();
+        let style = OutputStyle {
+            color: false,
+            theme: args.theme,
+        };
+        let mut state = AlertState::default();
+        let mut check = |key: &ConnKey, info: &ConnInfo| {
+            baseline.check_opening(&args, &mut state, key, info, style, None)
+        };
+        // Same label and normalized peer across a different process generation.
+        let mut key = event.key;
+        key.remote_ip = "8.8.8.8".parse().unwrap();
+        key.process.start_time += 1;
+        info.pid += 1;
+        assert!(check(&key, &info).is_none());
+        info.provider = Provider::OpenAI;
+        let receipt = check(&key, &info).unwrap();
+        assert!(receipt.json.contains(r#""kind":"new_peer""#));
+        assert!(check(&key, &info).is_none());
+        info.comm = "another process".into();
+        assert!(check(&key, &info).is_some());
+        key.proto = Proto::Udp;
+        assert!(check(&key, &info).is_some());
+        key.remote_port += 1;
+        assert!(check(&key, &info).is_some());
+        key.remote_port += 1;
+        key.socket_kind = SocketKind::BoundUdp;
+        assert!(check(&key, &info).is_none());
+        assert_eq!((state.alert_count, state.suppressed_count), (4, 1));
+        conn.execute("UPDATE events SET remote_ip='invalid'", [])
+            .unwrap();
+        assert!(PeerBaseline::load(database.path(), &ctx.run_id).is_err());
+        conn.execute("DELETE FROM events", []).unwrap();
+        assert!(PeerBaseline::load(database.path(), &ctx.run_id).is_err());
+        assert_eq!(baseline.peers.len(), 1);
+    }
+
+    #[test]
+    fn peer_rule_uses_cli_precedence_and_does_not_open_a_disabled_baseline() {
+        let mut args = MonitorArgs::default();
+        apply_config_value("alert_new_peer", "saved", &mut args).unwrap();
+        assert_eq!(args.alert.peer_reference(), Some("saved"));
+        assert!(args.alert.is_enabled());
+        assert!(apply_config_value("alert_new_peer", "  ", &mut args).is_err());
+        let args = apply_monitor_cli(&["--alert-new-peer".into(), "chosen".into()], args).unwrap();
+        assert_eq!(args.alert.peer_reference(), Some("chosen"));
+        assert_eq!(
+            effective_config_values(&args)["alert_new_peer"],
+            "\"chosen\""
+        );
+        let disabled = apply_monitor_cli(&["--no-alerts".into()], args).unwrap();
+        assert!(disabled.alert.peer_reference().is_none());
+        assert!(!disabled.alert.is_enabled());
     }
 
     #[test]
@@ -29542,6 +29848,7 @@ mod tests {
     #[test]
     fn alert_would_trigger_duration_alert() {
         let config = AlertConfig {
+            new_peer_session: None,
             domain_patterns: vec![],
             max_connections: None,
             max_per_provider: None,

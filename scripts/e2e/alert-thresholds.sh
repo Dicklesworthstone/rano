@@ -44,6 +44,7 @@ e2e_assert_last_contains "--alert-domain"
 e2e_assert_last_contains "--alert-max-connections"
 e2e_assert_last_contains "--alert-duration-ms"
 e2e_assert_last_contains "--alert-unknown-domain"
+e2e_assert_last_contains "--alert-new-peer"
 e2e_assert_last_contains "--alert-bell"
 e2e_assert_last_contains "--alert-cooldown-ms"
 e2e_info "PASS: All alert flags present in help"
@@ -1011,6 +1012,89 @@ for shift, name in [(86_400, 'forward'), (-86_400, 'backward')]:
     exercise(binary, f'candidate-{name}', shift)
 PY
 # END WALL_CLOCK_REGRESSION
+
+# BEGIN PEER_BASELINE_REGRESSION
+e2e_section "Live per-process peer alerts from a finalized history"
+e2e_run "DNS-free known and new UDP peers, combined alert receipts and invalid baselines" \
+  python3 - "${RANO}" claude <<'PY'
+import json,os,socket,sqlite3,subprocess,sys,tempfile
+from pathlib import Path
+root=Path(tempfile.mkdtemp(prefix="peer-watch-"))
+print(root)
+db=root/"sessions.sqlite"
+def run(session, *options, success=True):
+    args=[sys.argv[1],"--no-config","--no-banner","--no-dns","--json","--once","--pid",str(os.getpid()),"--no-descendants","--include-udp","--sqlite",str(db),"--session-name",session,"--log-file",str(root/(session+".jsonl")),"--log-format","json",*options]
+    p=subprocess.run(args,text=True,capture_output=True,timeout=12)
+    (root/(session+".stdout")).write_text(p.stdout)
+    (root/(session+".stderr")).write_text(p.stderr)
+    assert (p.returncode==0)==success,(p.returncode,p.stderr,p.stdout)
+    rows=[json.loads(r) for r in p.stdout.splitlines()]
+    if not success:
+        assert len(rows)==1 and rows[0]["type"]=="error" and "--alert-new-peer" in rows[0]["message"],rows
+        assert not (root/(session+".jsonl")).exists()
+        return
+    alerts=[r for r in rows if r.get("type")=="alert"]
+    assert alerts==[r for r in map(json.loads,(root/(session+".jsonl")).read_text().splitlines()) if r.get("type")=="alert"]
+    return alerts,rows[-1]["summary"]
+peers=[socket.socket(socket.AF_INET,socket.SOCK_DGRAM) for _ in range(3)]
+clients=[]
+for s in peers:
+    s.bind(("127.0.0.1",0))
+    s.settimeout(3)
+def open_client(i):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    s.connect(peers[i].getsockname())
+    clients.append(s)
+    s.send(b"peer")
+    assert peers[i].recvfrom(32)==(b"peer",s.getsockname())
+open_client(0)
+run("missing","--alert-new-peer","absent",success=False)
+assert not db.exists()
+assert run("known")[0]==[]
+with sqlite3.connect(db) as c:
+    reference=c.execute("SELECT run_id FROM sessions WHERE session_name='known'").fetchone()[0]
+    assert c.execute("SELECT COUNT(*) FROM events WHERE event='connect'").fetchone()==(1,)
+opts=["--alert-new-peer","known"]
+assert run("same",*opts)[0]==[]
+for i in [1,1,2]:
+    open_client(i)
+hits,summary=run("changed",*opts)
+assert summary["alerts"]==2 and summary["alerts_suppressed"]==1 and summary["connects"]==4,summary
+assert sorted(r["remote_port"] for r in hits)==sorted(p.getsockname()[1] for p in peers[1:])
+assert all(r["kind"]=="new_peer" and r["baseline_run_id"]==reference and r["remote_ip"]=="127.0.0.1" and r["proto"]=="udp" for r in hits)
+hits,summary=run("combined","--alert-new-peer",reference,"--alert-unknown-domain","--alert-cooldown-ms","0")
+assert len(hits)==7 and summary["alerts"]==7 and summary["alerts_suppressed"]==0
+with sqlite3.connect(db) as c:
+    current=c.execute("SELECT run_id FROM sessions WHERE session_name='combined'").fetchone()[0]
+    stored=c.execute("SELECT observation_id,alert_json FROM events WHERE run_id=? AND alert=1 ORDER BY id",(current,)).fetchall()
+    assert [json.loads(row) for _,row in stored]==hits
+    assert all(json.loads(row)["observation_id"]==oid for oid,row in stored)
+    assert c.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND event='alert'",(current,)).fetchone()==(3,)
+    assert c.execute("SELECT COUNT(*) FROM events WHERE run_id=?",(current,)).fetchone()==(summary["sqlite"]["persisted"],)
+report=json.loads(subprocess.check_output([sys.argv[1],"report","--sqlite",str(db),"--run-id",current,"--strict","--alerts","--json"],text=True))
+assert report["alerts"]["total"]==7 and report["summary"]["connects"]==4,report
+assert run("silent","--no-alerts","--alert-new-peer","no-such-run","--no-sqlite")[0]==[]
+assert len(run("read-only",*opts,"--no-sqlite")[0])==2
+with sqlite3.connect(db) as c:
+    assert c.execute("SELECT COUNT(*) FROM sessions").fetchone()==(4,)
+    c.execute("UPDATE sessions SET end_ts=NULL WHERE run_id=?",(reference,))
+run("unfinished",*opts,success=False)
+with sqlite3.connect(db) as c:
+    c.execute("UPDATE sessions SET end_ts=start_ts WHERE run_id=?",(reference,))
+    c.execute("UPDATE session_observation_outcomes SET failed=1 WHERE run_id=?",(reference,))
+run("degraded",*opts,success=False)
+with sqlite3.connect(db) as c:
+    c.execute("UPDATE session_observation_outcomes SET failed=0 WHERE run_id=?",(reference,))
+    c.execute("UPDATE events SET remote_ip='unusable' WHERE event='connect' AND run_id=?",(reference,))
+run("unclassified",*opts,success=False)
+with sqlite3.connect(db) as c:
+    assert c.execute("SELECT COUNT(*) FROM sessions").fetchone()==(4,)
+for s in peers+clients:
+    s.close()
+print("PASS: new peers, known and duplicate controls, independent domain receipts, strict report and baseline failures")
+PY
+e2e_assert_last_status 0
+# END PEER_BASELINE_REGRESSION
 
 # Summary
 e2e_section "Summary"

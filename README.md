@@ -851,6 +851,10 @@ rano can alert when observed endpoint episodes match domain patterns or reach co
 # Watch for connections to suspicious domains
 rano --alert-domain "*.evil.com" --alert-domain "*.malware.org"
 
+# Save a normal run, stop it with Ctrl-C, then watch for new peers
+rano --sqlite team.sqlite --session-name approved-run
+rano --sqlite team.sqlite --alert-new-peer approved-run
+
 # Alert when concurrently observed endpoints reach 100
 rano --alert-max-connections 100
 
@@ -875,6 +879,7 @@ rano --alert-domain "*.suspicious.com" \
 | Flag | Description |
 |------|-------------|
 | `--alert-domain <pattern>` | Glob pattern for domains to watch (repeatable) |
+| `--alert-new-peer <session>` | Warn on an opening absent for this provider and process name in a finalized run ID or unambiguous session name |
 | `--alert-max-connections <N>` | Alert when total active connections reach N (fires at >= N) |
 | `--alert-max-per-provider <N>` | Alert when any provider reaches N concurrently observed connections (fires at >= N) |
 | `--alert-duration-ms <N>` | Alert when an endpoint closes with duration greater than N ms |
@@ -894,6 +899,33 @@ alert again after the configured cooldown; `per_provider` retains lifetime
 totals, while `active_per_provider` in the final JSON summary reports retained
 endpoint counts. Peak activity is sampled only at valid poll boundaries;
 `observation_errors` identifies a run that encountered incomplete observations.
+
+### Watching for new peers
+
+`--alert-new-peer` compares each observed TCP or connected UDP opening
+with a fixed baseline from the `--sqlite` archive. It uses the same provider,
+process name, protocol, IP and port grouping as `rano diff`. A helper using a
+peer previously seen only under another provider therefore triggers an alert.
+The rule works with `--no-dns`. Process restarts and local port changes alone
+do not trigger it. Listeners and bound UDP sockets have no peer and are skipped.
+
+The baseline is read once before monitoring starts. Rano checks the full
+session using the strict history checks and rejects any opening without a
+usable peer. A healthy empty baseline makes every observed peer new. With
+`--no-sqlite`, Rano reads the baseline and skips recording the new run.
+`--no-alerts` disables the baseline lookup entirely. In configuration files
+and presets use `alert_new_peer=approved-run`.
+
+The cooldown applies separately to each provider, process name and peer.
+A later opening can alert again after cooldown. The baseline stays fixed
+throughout the run. JSON alerts have `kind="new_peer"`, the resolved
+`baseline_run_id`, `remote_ip` and `remote_port` alongside the process and
+observation ID. A domain alert on the same opening gets its own receipt.
+
+Use comparable monitoring scopes. Polling can miss connections and accepted
+TCP clients can appear as peers. Different applications may share a process
+name, and different addresses can serve the same hostname. A warning
+describes a difference from recorded history and does not block traffic.
 
 ### Alert Output Format
 

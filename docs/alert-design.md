@@ -18,6 +18,23 @@
 > and compiled CLI define the implemented contract. Task .11's independent
 > verification and whole-project qualification remain open.
 
+## Live peer comparison
+
+`--alert-new-peer <session>` or `alert_new_peer` resolves a run ID or
+unambiguous name before opening a new session. The monitor validates
+receipts and retained observations, then reads peer openings in the same
+read-only transaction. The snapshot closes before polling. A set holds
+one key per distinct provider, process name, protocol and canonical remote
+address with port. Both the baseline and the session comparison use the
+same query. Matching excludes local-only sockets and is independent of
+DNS, local port and PID. Memory scales with distinct baseline keys.
+
+Each unseen opening can emit a `new_peer` warning. Cooldown uses the entire
+key. The first alert is stored on the opening, and a simultaneous additional
+alert uses a separate row with the same observation ID. The additional row
+counts toward SQLite delivery and report alert totals without counting as
+another opening. A later hostname correction preserves all prior receipts.
+
 # Alert System Design
 
 Status: design for bead bd-1jj (parent: bd-2iu)

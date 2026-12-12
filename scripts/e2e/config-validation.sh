@@ -298,7 +298,7 @@ schema={
  'color':'never','sqlite':str(root/'schema.sqlite'),'no_sqlite':True,'db_batch_size':3,'db_flush_ms':7,
  'db_queue_max':11,'pcap_interface':'lo','pcap_cache_max':100,'stats_interval_ms':0,'stats_width':19,
  'stats_top':2,'stats_view':['provider','process'],'stats_cycle_ms':0,'no_banner':True,'theme':'mono',
- 'session_name':'schema','alert_domain':['one.test','two.test'],'alert_max_connections':2,
+ 'session_name':'schema','alert_domain':['one.test','two.test'],'alert_new_peer':'baseline','alert_max_connections':2,
  'alert_max_per_provider':1,'alert_duration_ms':3,'alert_unknown_domain':True,'alert_bell':False,
  'alert_cooldown_ms':0,'no_alerts':True,'redact_cmdline':'all','retry_threshold':2,'retry_window_ms':3,
 }
