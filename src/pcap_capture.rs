@@ -313,16 +313,45 @@ struct DnsCandidates {
     incomplete: Option<DnsExpiry>,
 }
 
+#[derive(Clone, Copy)]
+struct DnsRevision {
+    captured_at: SystemTime,
+    ttl: Duration,
+    offline: bool,
+}
+
+impl DnsRevision {
+    fn from_mapping(mapping: &DomainMapping) -> Self {
+        Self {
+            captured_at: mapping.captured_at,
+            ttl: mapping.ttl,
+            offline: mapping.offline,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match self.captured_at.cmp(&other.captured_at) {
+            std::cmp::Ordering::Less => other,
+            std::cmp::Ordering::Greater => self,
+            std::cmp::Ordering::Equal => Self {
+                captured_at: self.captured_at,
+                ttl: self.ttl.min(other.ttl),
+                offline: self.offline || other.offline,
+            },
+        }
+    }
+}
+
 pub struct DomainCache {
     by_flow: HashMap<FlowKey, FlowMapping>,
     by_ip: HashMap<IpAddr, DnsCandidates>,
     dns_entries: usize,
     // A withdrawal or a short-lived refresh still supersedes older packets
     // after it ceases to be a live candidate. Spend unused cache slots on
-    // exact version times, collapsing discarded guards to one conservative
-    // watermark when the shared budget fills.
-    dns_removed: BTreeMap<(IpAddr, String), SystemTime>,
-    dns_removed_floor: Option<SystemTime>,
+    // exact revisions, including the shortest equal-time lifetime, collapsing
+    // discarded guards to one conservative revision when the budget fills.
+    dns_removed: BTreeMap<(IpAddr, String), DnsRevision>,
+    dns_removed_floor: Option<DnsRevision>,
     // Exactly one age entry per retained DNS candidate or flow. Eager removal
     // on refresh/expiry keeps these indexes bounded even for a long-lived flow
     // or a name that is refreshed every poll. Choosing an eviction must not
@@ -623,25 +652,42 @@ impl DomainCache {
             .by_ip
             .get(&ip)
             .and_then(|group| group.names.get(&hostname))
-            .map(|old| old.captured_at)
+            .map(DnsRevision::from_mapping)
             .or_else(|| self.dns_removed.get(&key).copied());
         if let Some(revision) = known_revision
-            && captured_at < revision
+            && captured_at < revision.captured_at
         {
             // A delayed positive could have been valid before the revision.
             // Retrospective lookups cannot use a different alias as proof
             // of uniqueness in that interval.
             if !ttl.is_zero() {
                 self.forget_dns_history_through(
-                    captured_at.checked_add(ttl).unwrap_or(now).min(revision),
+                    captured_at
+                        .checked_add(ttl)
+                        .unwrap_or(now)
+                        .min(revision.captured_at),
                 );
             }
             return;
         }
+        let mut revision = DnsRevision {
+            captured_at,
+            ttl,
+            offline,
+        };
+        if let Some(previous) = known_revision
+            && captured_at == previous.captured_at
+        {
+            // Timestamp resolution cannot order these observations. A replay
+            // or longer TTL cannot replace equally dated, weaker evidence.
+            if ttl != previous.ttl || offline != previous.offline {
+                self.forget_dns_history_through(captured_at);
+            }
+            revision = revision.merge(previous);
+        }
         if known_revision.is_none()
-            && self
-                .dns_removed_floor
-                .is_some_and(|floor| captured_at < floor)
+            && let Some(floor) = self.dns_removed_floor
+            && captured_at <= floor.captured_at
         {
             // The missing version could have belonged to this name. Neither
             // publishing it nor treating another retained alias as unique
@@ -658,10 +704,18 @@ impl DomainCache {
                     }
                 }
             }
-            return;
+            if captured_at < floor.captured_at {
+                return;
+            }
+            // At the same timestamp every forgotten revision has at least
+            // this lifetime. A live evicted answer may remain a candidate,
+            // with incomplete history; expiry or withdrawal cannot be undone.
+            revision = revision.merge(floor);
         }
+        let ttl = revision.ttl;
+        let offline = revision.offline;
         if age >= ttl {
-            self.dns_removed.insert(key, captured_at);
+            self.dns_removed.insert(key, revision);
             let mut removed = false;
             if let Some(group) = self.by_ip.get_mut(&ip) {
                 if let Some(old) = group.names.remove(&hostname) {
@@ -793,7 +847,7 @@ impl DomainCache {
                         self.dns_age
                             .remove(&(mapping.captured_at, *ip, name.clone()));
                         self.dns_removed
-                            .insert((*ip, name.clone()), mapping.captured_at);
+                            .insert((*ip, name.clone()), DnsRevision::from_mapping(mapping));
                     }
                     retain
                 });
@@ -833,7 +887,7 @@ impl DomainCache {
                 .expect("excess DNS version guard");
             self.dns_removed_floor = Some(
                 self.dns_removed_floor
-                    .map_or(revision, |floor| floor.max(revision)),
+                    .map_or(revision, |floor| floor.merge(revision)),
             );
         }
         debug_assert_eq!(self.dns_age.len(), self.dns_entries);
@@ -857,7 +911,7 @@ impl DomainCache {
                         self.dns_age
                             .remove(&(mapping.captured_at, ip, name.clone()));
                         self.dns_removed
-                            .insert((ip, name.clone()), mapping.captured_at);
+                            .insert((ip, name.clone()), DnsRevision::from_mapping(mapping));
                     }
                     let now = SystemTime::now();
                     self.forget_dns_history_through(now);
@@ -5018,12 +5072,12 @@ mod tests {
         cache.apply_msg(mapping(shared, "long-lived.test", 20, 40));
         cache.apply_msg(mapping(shared, "short-lived.test", 10, 15));
         cache.apply_msg(mapping(retained, "retained.test", 1, 300));
-        cache.apply_msg(mapping(shared, "replacement.test", 0, 300));
+        cache.apply_msg(mapping(shared, "replacement.test", 1, 300));
         assert!(cache.lookup_dns(shared).dns_incomplete);
 
         // Removing the sole retained alias does not prove the discarded names
-        // disappeared. Nor do a refresh or an expired incoming answer.
-        cache.apply_msg(mapping(shared, "replacement.test", 0, 0));
+        // disappeared. Nor do a strictly later refresh or an expired answer.
+        cache.apply_msg(mapping(shared, "replacement.test", 1, 0));
         assert!(!cache.by_ip.contains_key(&shared));
         cache.apply_msg(mapping(shared, "replacement.test", 0, 300));
         cache.apply_msg(mapping(shared, "replacement.test", 600, 300));
@@ -5539,6 +5593,184 @@ mod tests {
     }
 
     #[test]
+    fn equal_time_dns_revisions_keep_shortest_ttl_and_replay_provenance() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let captured_at = now - Duration::from_secs(10);
+        for (updates, expected_offline, history_lost) in [
+            ([(120, false), (60, true)], true, true),
+            ([(60, true), (120, false)], true, true),
+            ([(60, false), (60, false)], false, false),
+            ([(60, false), (60, true)], true, true),
+            ([(60, true), (60, false)], true, true),
+        ] {
+            let mut cache = DomainCache::with_max_entries(8);
+            for (address, (ttl_seconds, offline)) in [ip, mapped].into_iter().zip(updates) {
+                cache.apply_msg(PcapMsg::DnsMapping {
+                    ip: address,
+                    hostname: "Equal.Test".into(),
+                    captured_at,
+                    ttl_seconds,
+                    offline,
+                });
+            }
+            let record = &cache.by_ip[&ip].names["equal.test"];
+            assert_eq!(record.ttl, Duration::from_secs(60));
+            assert_eq!(record.offline, expected_offline);
+            assert_eq!(record.captured_at, captured_at);
+            let valid = cache.dns_evidence(ip, captured_at + Duration::from_secs(59));
+            assert_eq!(valid.hostname.as_deref(), Some("equal.test"));
+            assert_eq!(valid.offline, expected_offline);
+            let expired = cache.dns_evidence(mapped, captured_at + Duration::from_secs(60));
+            assert_eq!(expired.dns_candidate_count, 0);
+            assert!(expired.hostname.is_none());
+            assert_eq!(
+                cache.lookup_dns_observed(ip, captured_at).dns_incomplete,
+                history_lost
+            );
+            assert_eq!(cache.dns_entries, 1);
+            assert_eq!(cache.dns_age.len(), 1);
+            assert!(
+                cache
+                    .dns_age
+                    .contains(&(captured_at, ip, "equal.test".into()))
+            );
+            assert!(cache.dns_removed.is_empty());
+
+            let fresh = now - Duration::from_secs(1);
+            cache.insert_dns(ip, "equal.test".into(), fresh, 90, false);
+            let current = cache.lookup_dns(mapped);
+            assert_eq!(current.hostname.as_deref(), Some("equal.test"));
+            assert_eq!(current.captured_at, Some(fresh));
+            assert!(!current.offline && !current.dns_incomplete);
+            assert_eq!(
+                cache.by_ip[&ip].names["equal.test"].ttl,
+                Duration::from_secs(90)
+            );
+            assert_eq!(cache.dns_age.len(), 1);
+            assert!(cache.dns_age.contains(&(fresh, ip, "equal.test".into())));
+        }
+    }
+
+    #[test]
+    fn equal_time_dns_withdrawals_and_expired_revisions_cannot_be_revived() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let captured_at = now - Duration::from_secs(10);
+        for short_ttl in [0, 5] {
+            for updates in [[short_ttl, 300], [300, short_ttl]] {
+                let mut cache = DomainCache::with_max_entries(8);
+                cache.insert_dns(ip, "retained.test".into(), captured_at, 300, false);
+                for (address, ttl) in [ip, mapped].into_iter().zip(updates) {
+                    cache.insert_dns(address, "Revision.Test".into(), captured_at, ttl, false);
+                }
+                // A further duplicate must not revive the discarded revision,
+                // whether the shorter answer was withdrawn or already expired.
+                cache.insert_dns(mapped, "revision.test".into(), captured_at, 300, false);
+                let current = cache.lookup_dns(ip);
+                assert_eq!(current.hostname.as_deref(), Some("retained.test"));
+                assert_eq!(current.dns_candidate_count, 1);
+                assert!(!current.dns_incomplete);
+                let historical = cache.lookup_dns_observed(mapped, captured_at);
+                assert!(historical.dns_incomplete && historical.hostname.is_none());
+                assert_eq!(
+                    cache
+                        .dns_removed
+                        .get(&(ip, "revision.test".into()))
+                        .map(|guard| guard.captured_at),
+                    Some(captured_at)
+                );
+                assert_eq!(cache.dns_entries, 1);
+                assert_eq!(cache.dns_age.len(), 1);
+
+                let fresh = now - Duration::from_secs(1);
+                cache.insert_dns(ip, "revision.test".into(), fresh, 300, false);
+                cache.insert_dns(ip, "revision.test".into(), captured_at, 0, false);
+                let current = cache.lookup_dns(mapped);
+                assert_eq!(current.dns_candidates, ["retained.test", "revision.test"]);
+                assert!(!current.dns_incomplete);
+                assert_eq!(cache.by_ip[&ip].names["revision.test"].captured_at, fresh);
+                assert!(cache.dns_removed.is_empty());
+                assert_eq!(cache.dns_entries, 2);
+                assert_eq!(cache.dns_age.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_time_dns_revision_guard_remains_effective_after_budget_collapse() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let captured_at = now - Duration::from_secs(10);
+        let mut cache = DomainCache::with_max_entries(1);
+        cache.insert_dns(ip, "withdrawn.test".into(), captured_at, 0, false);
+        cache.insert_dns(ip, "retained.test".into(), now, 300, false);
+        assert!(cache.dns_removed.is_empty());
+        assert_eq!(
+            cache.dns_removed_floor.map(|guard| guard.captured_at),
+            Some(captured_at)
+        );
+        cache.insert_dns(ip, "withdrawn.test".into(), captured_at, 300, false);
+        let current = cache.lookup_dns(ip);
+        assert_eq!(current.dns_candidates, ["retained.test"]);
+        assert_eq!(current.dns_candidate_count, 1);
+        assert!(current.dns_incomplete && current.hostname.is_none());
+        assert!(cache.lookup_dns_observed(ip, captured_at).dns_incomplete);
+        assert_eq!(cache.dns_age.len(), 1);
+        assert_eq!(
+            cache.dns_entries + cache.by_flow.len() + cache.dns_removed.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn equal_time_dns_eviction_recovery_keeps_bounded_lifetimes_and_indexes() {
+        let now = SystemTime::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let other = "192.0.2.20".parse().unwrap();
+        let captured_at = now - Duration::from_secs(10);
+        for restored in ["a-evicted.test", "z-evicted.test"] {
+            let mut cache = DomainCache::with_max_entries(3);
+            for hostname in ["a-evicted.test", "z-evicted.test"] {
+                cache.insert_dns(ip, hostname.into(), captured_at, 60, true);
+            }
+            cache.insert_dns(other, "pressure.test".into(), now, 300, false);
+            cache.insert_dns(other, "more-pressure.test".into(), now, 300, false);
+            assert!(!cache.by_ip.contains_key(&ip));
+            assert!(
+                !cache
+                    .dns_removed
+                    .contains_key(&(ip, "a-evicted.test".into()))
+            );
+            assert!(
+                cache
+                    .dns_removed
+                    .contains_key(&(ip, "z-evicted.test".into()))
+            );
+            cache.insert_dns(ip, restored.into(), captured_at, 120, false);
+            // Same-time live eviction may recover as incomplete evidence. It
+            // cannot extend the original sixty-second lifetime or claim live
+            // provenance, even if its exact guard was collapsed by pressure.
+            let record = &cache.by_ip[&ip].names[restored];
+            assert_eq!(record.ttl, Duration::from_secs(60));
+            assert!(record.offline);
+            let current = cache.lookup_dns(ip);
+            assert_eq!(current.dns_candidates, [restored]);
+            assert!(current.dns_incomplete && current.hostname.is_none());
+            assert_eq!(
+                cache
+                    .dns_evidence(ip, captured_at + Duration::from_secs(60))
+                    .dns_candidate_count,
+                0
+            );
+            assert_eq!(cache.dns_age.len(), cache.dns_entries);
+            assert!(cache.dns_entries + cache.by_flow.len() + cache.dns_removed.len() <= 3);
+        }
+    }
+
+    #[test]
     fn forgotten_dns_revision_cannot_restore_a_stale_candidate_under_pressure() {
         let now = SystemTime::now();
         let ip = "192.0.2.10".parse().unwrap();
@@ -5552,7 +5784,10 @@ mod tests {
             Some("retained.test")
         );
         assert!(cache.dns_removed.is_empty());
-        assert_eq!(cache.dns_removed_floor, Some(revision));
+        assert_eq!(
+            cache.dns_removed_floor.map(|guard| guard.captured_at),
+            Some(revision)
+        );
         cache.insert_dns(ip, "withdrawn.test".into(), earlier, 300, false);
         let current = cache.lookup_dns(ip);
         assert_eq!(current.dns_candidates, ["retained.test"]);
