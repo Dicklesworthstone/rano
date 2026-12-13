@@ -16,6 +16,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Warn while positively observed TCP and connected UDP endpoints remain open
+  beyond `--alert-active-duration-ms`, with monotonic timing, per-episode
+  cooldowns and durable receipts. The live rule is independent of close-duration
+  alerts and skips listeners, bound sockets and unobserved retained episodes.
+
 - Reassemble out-of-order DNS and TLS segments in a tuple's first observed TCP
   epoch. Up to 32 pending ranges within 256 KiB share the existing 4 MiB payload
   budget, preserve original capture timestamps and validate overlaps before

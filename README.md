@@ -888,6 +888,9 @@ rano --alert-max-per-provider 50
 # Alert when an endpoint closes after more than 30 seconds
 rano --alert-duration-ms 30000
 
+# Alert while an observed endpoint remains open beyond 30 seconds
+rano --alert-active-duration-ms 30000
+
 # Alert on endpoints without resolved hostname evidence
 rano --alert-unknown-domain
 
@@ -907,6 +910,7 @@ rano --alert-domain "*.suspicious.com" \
 | `--alert-max-connections <N>` | Alert when total active connections reach N (fires at >= N) |
 | `--alert-max-per-provider <N>` | Alert when any provider reaches N concurrently observed connections (fires at >= N) |
 | `--alert-duration-ms <N>` | Alert when an endpoint closes with duration greater than N ms |
+| `--alert-active-duration-ms <N>` | Alert while a positively observed endpoint remains open for more than N ms |
 | `--alert-unknown-domain` | Alert on connections to unresolved IPs |
 | `--alert-bell` | Ring terminal bell on alert |
 | `--alert-cooldown-ms <N>` | Suppress duplicate alerts within N ms (default: 10000) |
@@ -923,6 +927,22 @@ alert again after the configured cooldown; `per_provider` retains lifetime
 totals, while `active_per_provider` in the final JSON summary reports retained
 endpoint counts. Peak activity is sampled only at valid poll boundaries;
 `observation_errors` identifies a run that encountered incomplete observations.
+
+Live duration alerts use monotonic elapsed time from the episode's first
+observation. Each TCP or connected UDP endpoint can emit `active_duration`
+when a poll positively observes it still open beyond the configured threshold.
+Listeners, bound UDP sockets and earlier observations merely retained through
+a visibility gap cannot trigger this rule. An independently observed endpoint
+can still warn when an unrelated process makes the overall poll incomplete.
+Polling does not establish the socket's original creation time or continuous
+visibility between samples.
+
+The live rule can warn again after `--alert-cooldown-ms`; its cooldown applies
+separately to each endpoint episode. It is independent of the close-only
+`--alert-duration-ms` rule, so both can use different thresholds and produce
+their own receipts. In config files and presets, use
+`alert_active_duration_ms=30000`. The value must be at least one millisecond,
+and `--no-alerts` disables both duration rules.
 
 ### Watching for new peers
 
@@ -979,7 +999,10 @@ The first connection alert uses its opening row; a duration alert uses its close
 row. Later hostname evidence can trigger additional alerts for the same held
 connection. Each additional emission gets a connection-associated `event='alert'`
 row, preserving the original receipt while the opening row's hostname is
-corrected. Threshold alerts (`--alert-max-connections`,
+corrected. Each live duration warning also uses a separate associated alert row.
+Its receipt contains the sampled `duration_ms` and `threshold_ms`; it does not
+change the opening receipt, connect/close counts or measured close-duration
+statistics. Threshold alerts (`--alert-max-connections`,
 `--alert-max-per-provider`) also use dedicated `event='alert'` rows, with NULL
 `pid`. Alert rows do not increase connect/close counts. Historical databases may
 have `alert=1` without a receipt; their missing details remain unavailable.

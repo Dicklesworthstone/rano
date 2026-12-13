@@ -55,6 +55,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "alert_max_connections",
     "alert_max_per_provider",
     "alert_duration_ms",
+    "alert_active_duration_ms",
     "alert_unknown_domain",
     "alert_bell",
     "alert_cooldown_ms",

@@ -43,6 +43,7 @@ e2e_assert_last_status 0
 e2e_assert_last_contains "--alert-domain"
 e2e_assert_last_contains "--alert-max-connections"
 e2e_assert_last_contains "--alert-duration-ms"
+e2e_assert_last_contains "--alert-active-duration-ms"
 e2e_assert_last_contains "--alert-unknown-domain"
 e2e_assert_last_contains "--alert-new-peer"
 e2e_assert_last_contains "--alert-bell"
@@ -1173,6 +1174,233 @@ PY
 e2e_assert_last_status 0
 # END PEER_BASELINE_REGRESSION
 
+# BEGIN ACTIVE_DURATION_REGRESSION
+e2e_section "Duration alerts on held endpoints and independent close receipts"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "active-duration regression failed; inspect retained captures"
+import json
+import select
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='active-duration-', dir=sys.argv[2]))
+print(f'  retained active-duration fixtures={root}', flush=True)
+holder_code = '''import json,socket,sys
+proto=sys.argv[2]
+current=socket.socket(socket.AF_INET,socket.SOCK_STREAM if proto=='tcp' else socket.SOCK_DGRAM)
+current.connect(('127.0.0.1',int(sys.argv[1])))
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+bound=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);bound.bind(('127.0.0.1',0))
+if proto=='udp':current.send(b'duration-ready')
+print(json.dumps({'ready':True,'local':current.getsockname(),'remote':current.getpeername(),
+ 'listener':listener.getsockname(),'bound':bound.getsockname()}),flush=True)
+for line in sys.stdin:
+ if line.strip()=='close':
+  current.close();current=None
+  print(json.dumps({'closed':True}),flush=True)
+ elif line.strip()=='quit':break
+'''
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines(keepends=True)
+            if line.endswith('\n')]
+
+def receive(holder):
+    assert select.select([holder.stdout], [], [], 10)[0], 'socket holder did not acknowledge readiness'
+    line = holder.stdout.readline()
+    assert line, 'socket holder exited before acknowledging the operation'
+    return json.loads(line)
+
+def until(check, monitor, description):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if check():
+            return
+        assert monitor.poll() is None, f'monitor exited before {description}'
+        time.sleep(0.02)
+    raise AssertionError(f'timed out waiting for {description}; captures retained')
+
+def healthy_polls(db, monitor, active, minimum_seconds=0):
+    # Negative assertions need new observations, not a sleep during a stall.
+    started = time.monotonic()
+    seen = set()
+    def progressed():
+        if not db.exists():
+            return False
+        try:
+            with sqlite3.connect(db, timeout=0.05) as conn:
+                poll = conn.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+        except sqlite3.OperationalError:
+            return False
+        if poll and poll[0] is not None:
+            assert poll[2] == 1, f'incomplete fixture observation: {poll}'
+            if poll[1] == active:
+                seen.add(poll[0])
+        return len(seen) >= 4 and time.monotonic() - started >= minimum_seconds
+    until(progressed, monitor, f'four advancing healthy polls with {active} endpoint(s)')
+    return sorted(seen)
+
+cases = [
+    # Closing must still alert during the separate live alert's cooldown.
+    ('tcp-cooldown-close', 'tcp', 60000, False, True, False),
+    # Exercise config loading and nonzero cooldown expiry on a held socket.
+    ('udp-repeat-config', 'udp', 120, False, False, True),
+    ('tcp-repeat-zero', 'tcp', 0, False, False, False),
+    ('tcp-disabled', 'tcp', 0, True, False, False),
+]
+for name, proto, cooldown, disabled, close_endpoint, from_config in cases:
+    case = root / name; case.mkdir()
+    db = case / 'events.sqlite'
+    peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM)
+    peer.bind(('127.0.0.1', 0)); peer.settimeout(10)
+    if proto == 'tcp':
+        peer.listen()
+    holder = subprocess.Popen(['python3', '-u', '-c', holder_code,
+        str(peer.getsockname()[1]), proto, 'claude'], executable=sys.executable,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    accepted = None
+    monitor = None
+    try:
+        if proto == 'tcp':
+            accepted = peer.accept()[0]
+        else:
+            payload, sender = peer.recvfrom(64)
+            assert payload == b'duration-ready'
+        ready = receive(holder)
+        assert ready['ready'] and ready['remote'] == list(peer.getsockname()), ready
+        if proto == 'udp':
+            assert ready['local'] == list(sender), 'UDP fixture did not reach its connected peer'
+        (case / 'fixture.json').write_text(json.dumps(ready, indent=2))
+        if from_config:
+            config = case / 'monitor.conf'
+            config.write_text('alert_active_duration_ms=60\n')
+            alert_flags = ['--config', str(config)]
+        else:
+            alert_flags = ['--no-config', '--alert-active-duration-ms', '60']
+        if disabled:
+            alert_flags.append('--no-alerts')
+        if close_endpoint:
+            alert_flags += ['--alert-duration-ms', '1']
+        command = [binary, *alert_flags, '--pid', str(holder.pid), '--no-descendants',
+            '--interval-ms', '20', '--domain-mode', 'ptr', '--no-dns', '--include-udp', '--include-listening',
+            '--json', '--no-banner', '--stats-interval-ms', '0', '--sqlite', str(db),
+            '--db-batch-size', '1', '--db-flush-ms', '20', '--log-format', 'json',
+            '--log-file', str(case / 'file.jsonl'), '--alert-cooldown-ms', str(cooldown)]
+        (case / 'command.json').write_text(json.dumps(command, indent=2))
+        with (case / 'stdout.jsonl').open('w') as stdout, (case / 'stderr').open('w') as stderr:
+            monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+            until(lambda: all(sum(row.get('event') == event for row in rows(case / 'stdout.jsonl')) == 1
+                              for event in ('connect', 'listen', 'bind')),
+                  monitor, 'one connected endpoint plus local listener and UDP bind')
+            if disabled:
+                progress = healthy_polls(db, monitor, 1, minimum_seconds=0.15)
+            else:
+                minimum = 1 if close_endpoint else 2
+                until(lambda: sum(row.get('type') == 'alert' and row['kind'] == 'active_duration'
+                                  for row in rows(case / 'stdout.jsonl')) >= minimum,
+                      monitor, 'live duration alert before the endpoint closes')
+                assert holder.poll() is None, 'fixture exited before its live alert'
+                assert not any(row.get('event') == 'close' for row in rows(case / 'stdout.jsonl')), \
+                    'duration alert waited for closure'
+                progress = healthy_polls(db, monitor, 1) if close_endpoint else []
+                if close_endpoint:
+                    before_close = [row for row in rows(case / 'stdout.jsonl') if row.get('type') == 'alert']
+                    assert [row['kind'] for row in before_close] == ['active_duration'], 'cooldown did not suppress repeats'
+                    holder.stdin.write('close\n'); holder.stdin.flush()
+                    assert receive(holder)['closed']
+                    until(lambda: sum(row.get('event') == 'close' for row in rows(case / 'stdout.jsonl')) == 1,
+                          monitor, 'confirmed endpoint close')
+                    progress += healthy_polls(db, monitor, 0, minimum_seconds=0.15)
+            monitor.send_signal(signal.SIGTERM)
+            assert monitor.wait(timeout=10) == 0, 'active-duration monitor failed'
+        (case / 'healthy-polls.json').write_text(json.dumps(progress, indent=2))
+        output = rows(case / 'stdout.jsonl')
+        alerts = [row for row in output if row.get('type') == 'alert']
+        live = [row for row in alerts if row['kind'] == 'active_duration']
+        opening = next(row for row in output if row.get('event') == 'connect')
+        observation_id = json.loads(opening['ownership_json'])['observation_id']
+        assert all(row['observation_id'] == observation_id and row['pid'] == holder.pid
+                   and row['proto'] == proto for row in alerts), 'local-only socket produced a duration alert'
+        assert all(row['threshold_ms'] == 60 and row['duration_ms'] > 60 for row in live), live
+        if disabled:
+            assert not alerts, '--no-alerts emitted a live duration alert'
+        elif close_endpoint:
+            assert [row['kind'] for row in alerts] == ['active_duration', 'long_duration'], alerts
+            assert alerts[-1]['threshold_ms'] == 1 and alerts[-1]['duration_ms'] > 60
+        else:
+            assert len(live) >= 2 and len(live) == len(alerts), 'held endpoint did not repeat after cooldown'
+            assert all(a['duration_ms'] < b['duration_ms'] for a, b in zip(live, live[1:])), live
+        emitted = [line for line in (case / 'stdout.jsonl').read_text().splitlines()
+                   if json.loads(line).get('type') == 'alert']
+        assert [row for row in rows(case / 'file.jsonl') if row.get('type') == 'alert'] == alerts
+        summaries = [row['summary'] for row in output if 'summary' in row]
+        assert len(summaries) == 1, 'missing or duplicate final summary'
+        summary = summaries[0]
+        assert (summary['connects'], summary['closes'], summary['active']) == (1, int(close_endpoint), int(not close_endpoint))
+        assert summary['listens'] == 1 and summary['binds'] == 1 and summary['peak_active'] == 1
+        assert summary['alerts'] == len(alerts) and summary['observation_errors'] == 0
+        assert not any(summary[key] for key in ('observation_failed', 'log_failed', 'stdout_failed', 'sqlite_dropped'))
+        assert not summary['sqlite']['failed'] and all(summary['sqlite'][key] == 0
+            for key in ('queue_lost', 'write_lost', 'metadata_lost'))
+        if close_endpoint:
+            assert summary['alerts_suppressed'] > 0, 'advancing polls never exercised cooldown suppression'
+        if disabled or cooldown == 0:
+            assert summary['alerts_suppressed'] == 0
+        with sqlite3.connect(db) as conn:
+            stored = conn.execute('SELECT event,alert_json,observation_id,duration_ms FROM events WHERE alert=1 ORDER BY id').fetchall()
+            total = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            assert conn.execute("SELECT alert,alert_json FROM events WHERE event='connect'").fetchone() == (0, None)
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE event IN ('listen','bind') AND alert=1").fetchone() == (0,)
+        assert [row[1] for row in stored] == emitted, 'SQLite changed or dropped a receipt'
+        assert all(row[2] == observation_id for row in stored), 'receipt changed socket episode'
+        assert all(row[0] == 'alert' and row[3] is None for row in stored
+                   if json.loads(row[1])['kind'] == 'active_duration'), 'live alerts changed close-duration metrics'
+        assert total == 3 + int(close_endpoint) + len(live), (total, alerts)
+        assert summary['sqlite']['observed'] == total and summary['sqlite']['persisted'] == total
+        report = subprocess.run([binary, 'report', '--sqlite', str(db), '--latest', '--strict', '--alerts', '--json'],
+            text=True, capture_output=True, timeout=20)
+        (case / 'report.json').write_text(report.stdout); (case / 'report.stderr').write_text(report.stderr)
+        assert report.returncode == 0, report.stderr
+        report = json.loads(report.stdout)
+        assert report['alerts']['total'] == len(alerts) and report['summary']['connects'] == 1
+        assert report['summary']['closes'] == int(close_endpoint) and report['summary']['duration_samples'] == int(close_endpoint)
+        assert report['alerts']['session_totals']['emitted'] == len(alerts)
+        assert report['alerts']['session_totals']['suppressed'] == summary['alerts_suppressed']
+        export = subprocess.run([binary, 'export', '--sqlite', str(db), '--run-id', opening['run_id'], '--strict', '--alerts',
+            '--format', 'jsonl', '--fields', 'event,observation_id,alert_json,alert_kind,alert_ts,alert_severity'],
+            text=True, capture_output=True, timeout=20)
+        (case / 'export.jsonl').write_text(export.stdout); (case / 'export.stderr').write_text(export.stderr)
+        assert export.returncode == 0, export.stderr
+        exported = list(map(json.loads, export.stdout.splitlines()))
+        assert [row['alert_json'] for row in exported] == emitted, 'strict export lost receipt order or content'
+        for row in exported:
+            receipt = json.loads(row['alert_json'])
+            assert (row['alert_kind'], row['alert_ts'], row['alert_severity']) == (
+                receipt['kind'], receipt['ts'], receipt['severity'])
+            assert row['observation_id'] == observation_id
+        print(f'  PASS {name}: active alerts={len(live)}, closes={int(close_endpoint)}, '
+              f'durable rows={total}; listener/bind, file, strict report and export controls', flush=True)
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try:
+                monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                monitor.kill(); monitor.wait()
+        if holder.poll() is None:
+            holder.terminate(); holder.wait(timeout=5)
+        if accepted is not None:
+            accepted.close()
+        peer.close()
+PY
+# END ACTIVE_DURATION_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E alert threshold tests passed"
@@ -1189,3 +1417,4 @@ e2e_info "  - Retry histories and cooldowns remain independent across TCP/UDP"
 e2e_info "  - SIGTERM promptly finalizes durable sinks during a long poll interval"
 e2e_info "  - Partial process visibility suppresses concurrency alerts/peaks and recovers without losing episodes (Linux)"
 e2e_info "  - Wall-clock steps do not inflate durations, trigger false duration alerts, or pause live stats (Linux)"
+e2e_info "  - Held TCP/UDP endpoints emit durable live duration alerts with independent cooldown and close policies"

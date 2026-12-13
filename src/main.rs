@@ -775,6 +775,13 @@ fn apply_config_value(key: &str, value: &str, args: &mut MonitorArgs) -> Result<
                 }
                 args.alert.duration_threshold_ms = Some(n);
             }
+            "alert_active_duration_ms" => {
+                let n = parse_u64(value, "alert_active_duration_ms")?;
+                if n == 0 {
+                    return Err("alert_active_duration_ms must be >= 1".to_string());
+                }
+                args.alert.active_duration_threshold_ms = Some(n);
+            }
             "alert_unknown_domain" => args.alert.alert_unknown_domain = parse_bool(value)?,
             "alert_bell" => args.alert.bell = parse_bool(value)?,
             "alert_cooldown_ms" => args.alert.cooldown_ms = parse_u64(value, "alert_cooldown_ms")?,
@@ -911,8 +918,10 @@ struct AlertConfig {
     max_connections: Option<u64>,
     /// Alert when any single provider exceeds this
     max_per_provider: Option<u64>,
-    /// Alert on connections longer than this (milliseconds)
+    /// Alert on closing connections longer than this (milliseconds)
     duration_threshold_ms: Option<u64>,
+    /// Alert while a positively observed connection remains open beyond this duration.
+    active_duration_threshold_ms: Option<u64>,
     /// Alert on connections with unresolved domain
     alert_unknown_domain: bool,
     /// Ring terminal bell on alert
@@ -931,6 +940,7 @@ impl Default for AlertConfig {
             max_connections: None,
             max_per_provider: None,
             duration_threshold_ms: None,
+            active_duration_threshold_ms: None,
             alert_unknown_domain: false,
             bell: false,
             cooldown_ms: 10_000,
@@ -953,6 +963,7 @@ impl AlertConfig {
             || self.max_connections.is_some()
             || self.max_per_provider.is_some()
             || self.duration_threshold_ms.is_some()
+            || self.active_duration_threshold_ms.is_some()
             || self.alert_unknown_domain
     }
 }
@@ -976,6 +987,8 @@ enum AlertKind {
     },
     /// Connection exceeded duration threshold
     LongDuration { duration_ms: u64, threshold_ms: u64 },
+    /// A connection is still observed open beyond its live duration threshold.
+    ActiveDuration { duration_ms: u64, threshold_ms: u64 },
     /// Connection to unresolved domain
     UnknownDomain { remote_ip: IpAddr },
 }
@@ -1004,6 +1017,7 @@ enum AlertSignature {
     MaxConnections,
     MaxPerProvider { provider: Provider },
     LongDuration { conn_key: ConnKey },
+    ActiveDuration { observation_id: String },
     UnknownDomain { remote_ip: IpAddr },
 }
 
@@ -4588,6 +4602,32 @@ fn main() {
             }
         }
 
+        // A held endpoint can cross its duration threshold without ever
+        // closing. Only this poll's positive socket observations establish
+        // that it is still open; retained keys from a visibility gap do not.
+        if args.alert.active_duration_threshold_ms.is_some() && args.alert.is_enabled() {
+            for (key, info) in &active {
+                if let Some(receipt) = check_active_duration_alert(
+                    &args.alert,
+                    &mut alert_state,
+                    key,
+                    info,
+                    stats.polls,
+                    observed_monotonic,
+                    args.json,
+                    style,
+                    log_writer.as_ref(),
+                ) {
+                    if stats.sqlite_enabled {
+                        stats.sqlite_outcome.observed += 1;
+                    }
+                    if let Some(writer) = &sqlite_writer {
+                        writer.enqueue(socket_alert_row(&run_ctx.run_id, key, info, receipt));
+                    }
+                }
+            }
+        }
+
         // Unreadable processes retain their previous episodes until a later
         // poll can reconcile them. Combining those stale sockets with newly
         // observed ones cannot establish concurrency or a new peak. Leave
@@ -5096,6 +5136,12 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
                 i += 1;
                 let value = require_value(argv, i, "--alert-duration-ms")?;
                 apply_config_value("alert_duration_ms", value, &mut args)?;
+                i += 1;
+            }
+            "--alert-active-duration-ms" => {
+                i += 1;
+                let value = require_value(argv, i, "--alert-active-duration-ms")?;
+                apply_config_value("alert_active_duration_ms", value, &mut args)?;
                 i += 1;
             }
             "--alert-unknown-domain" => {
@@ -6362,7 +6408,8 @@ ALERT OPTIONS:\n\
   --alert-new-peer <session>     Warn on peers absent for this provider and process in a finalized session\n\
   --alert-max-connections <n>    Alert when total active connections reach N\n\
   --alert-max-per-provider <n>   Alert when any provider reaches N connections\n\
-  --alert-duration-ms <ms>       Alert on connections lasting longer than N ms\n\
+  --alert-duration-ms <ms>       Alert when a connection closes after N ms\n\
+  --alert-active-duration-ms <ms> Alert while an observed connection remains open beyond N ms\n\
   --alert-unknown-domain         Alert on connections to unresolved domains\n\
   --alert-bell                   Ring terminal bell on alerts\n\
   --alert-cooldown-ms <ms>       Suppress duplicate alerts within window (default: 10000)\n\
@@ -7008,6 +7055,16 @@ fn format_json_alert(
                 duration_ms, threshold_ms
             ),
         ),
+        AlertKind::ActiveDuration {
+            duration_ms,
+            threshold_ms,
+        } => (
+            "active_duration",
+            format!(
+                ",\"duration_ms\":{},\"threshold_ms\":{}",
+                duration_ms, threshold_ms
+            ),
+        ),
         AlertKind::UnknownDomain { remote_ip } => (
             "unknown_domain",
             format!(",\"remote_ip\":\"{}\"", remote_ip),
@@ -7117,6 +7174,13 @@ fn format_pretty_alert(
         } => {
             format!("long_duration | {}ms > {}ms", duration_ms, threshold_ms)
         }
+        AlertKind::ActiveDuration {
+            duration_ms,
+            threshold_ms,
+        } => format!(
+            "active_duration | still observed open: {}ms > {}ms",
+            duration_ms, threshold_ms
+        ),
         AlertKind::UnknownDomain { remote_ip } => {
             format!("unknown_domain | unresolved: {}", remote_ip)
         }
@@ -7401,6 +7465,62 @@ fn domain_update_with_alert(
         }
     });
     (update, additional)
+}
+
+/// A live duration needs positive evidence for this endpoint in the current
+/// poll. Global poll completeness is unnecessary when unrelated owners fail.
+fn active_duration_trigger(
+    config: &AlertConfig,
+    key: &ConnKey,
+    info: &ConnInfo,
+    poll: u64,
+    observed_at: Instant,
+) -> Option<(u64, u64)> {
+    if !config.is_enabled()
+        || key.socket_kind != SocketKind::Connection
+        || info.last_observed_poll != poll
+    {
+        return None;
+    }
+    let threshold_ms = config.active_duration_threshold_ms?;
+    let duration_ms = info.observed_duration_ms(observed_at)?;
+    (duration_ms > threshold_ms).then_some((duration_ms, threshold_ms))
+}
+
+/// Live and closing duration rules have independent cooldowns. Every live
+/// emission gets its own receipt instead of overwriting the opening's alert.
+fn check_active_duration_alert(
+    config: &AlertConfig,
+    state: &mut AlertState,
+    key: &ConnKey,
+    info: &ConnInfo,
+    poll: u64,
+    observed_at: Instant,
+    json_mode: bool,
+    style: OutputStyle,
+    log_writer: Option<&Arc<LogWriter>>,
+) -> Option<AlertReceipt> {
+    let (duration_ms, threshold_ms) =
+        active_duration_trigger(config, key, info, poll, observed_at)?;
+    let signature = AlertSignature::ActiveDuration {
+        observation_id: info.observation_id.clone(),
+    };
+    if !should_emit_alert(state, &signature, config.cooldown_ms) {
+        return None;
+    }
+    Some(emit_alert(
+        &AlertKind::ActiveDuration {
+            duration_ms,
+            threshold_ms,
+        },
+        AlertSeverity::Warning,
+        Some(key),
+        Some(info),
+        config.bell,
+        json_mode,
+        style,
+        log_writer,
+    ))
 }
 
 /// Check if a close event would trigger a duration alert (without emitting).
@@ -12995,6 +13115,12 @@ fn effective_config_values(args: &MonitorArgs) -> BTreeMap<&'static str, String>
             "alert_duration_ms",
             args.alert
                 .duration_threshold_ms
+                .map_or_else(|| "null".to_string(), |value| value.to_string()),
+        ),
+        (
+            "alert_active_duration_ms",
+            args.alert
+                .active_duration_threshold_ms
                 .map_or_else(|| "null".to_string(), |value| value.to_string()),
         ),
         (
@@ -29504,6 +29630,7 @@ mod tests {
             max_connections: None,
             max_per_provider: None,
             duration_threshold_ms: None,
+            active_duration_threshold_ms: None,
             alert_unknown_domain: false,
             bell: false,
             cooldown_ms: 10000,
@@ -29518,6 +29645,7 @@ mod tests {
             max_connections: None,
             max_per_provider: None,
             duration_threshold_ms: None,
+            active_duration_threshold_ms: None,
             alert_unknown_domain: false,
             bell: false,
             cooldown_ms: 10000,
@@ -29532,6 +29660,7 @@ mod tests {
             max_connections: Some(100),
             max_per_provider: None,
             duration_threshold_ms: None,
+            active_duration_threshold_ms: None,
             alert_unknown_domain: false,
             bell: false,
             cooldown_ms: 10000,
@@ -29546,6 +29675,7 @@ mod tests {
             max_connections: Some(100),
             max_per_provider: None,
             duration_threshold_ms: None,
+            active_duration_threshold_ms: Some(1000),
             alert_unknown_domain: false,
             bell: false,
             cooldown_ms: 10000,
@@ -29614,6 +29744,255 @@ mod tests {
             alert_recorded: false,
         };
         (opening, info)
+    }
+
+    #[test]
+    fn active_duration_requires_current_endpoint_evidence_and_strict_elapsed_threshold() {
+        let mut config = AlertConfig {
+            active_duration_threshold_ms: Some(1000),
+            ..AlertConfig::default()
+        };
+        let (event, mut info) = alert_test_connection();
+        info.last_observed_poll = 7;
+        let opened = info.opened_monotonic;
+        let at_threshold = opened + Duration::from_millis(1000);
+        let exceeded = opened + Duration::from_millis(1001);
+        assert!(config.is_enabled());
+        assert_eq!(
+            active_duration_trigger(&config, &event.key, &info, 7, at_threshold),
+            None
+        );
+        assert_eq!(
+            active_duration_trigger(&config, &event.key, &info, 7, exceeded),
+            Some((1001, 1000))
+        );
+        // A retained but unobserved socket cannot establish that it is still
+        // open, even when the elapsed duration exceeds the configured threshold.
+        assert_eq!(
+            active_duration_trigger(&config, &event.key, &info, 8, exceeded),
+            None
+        );
+        assert_eq!(
+            active_duration_trigger(
+                &config,
+                &event.key,
+                &info,
+                7,
+                opened - Duration::from_secs(1)
+            ),
+            None
+        );
+        // Wall-clock steps do not affect the observed elapsed lifetime.
+        for wall_clock in [UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(4_000_000_000)] {
+            info.opened_at = wall_clock;
+            info.last_seen = wall_clock;
+            assert_eq!(
+                active_duration_trigger(&config, &event.key, &info, 7, exceeded),
+                Some((1001, 1000))
+            );
+        }
+        let mut key = event.key;
+        key.proto = Proto::Udp;
+        assert_eq!(
+            active_duration_trigger(&config, &key, &info, 7, exceeded),
+            Some((1001, 1000))
+        );
+        for kind in [SocketKind::Listener, SocketKind::BoundUdp] {
+            key.socket_kind = kind;
+            assert_eq!(
+                active_duration_trigger(&config, &key, &info, 7, exceeded),
+                None
+            );
+        }
+        key.socket_kind = SocketKind::Connection;
+        config.no_alerts = true;
+        assert_eq!(
+            active_duration_trigger(&config, &key, &info, 7, exceeded),
+            None
+        );
+        config.no_alerts = false;
+        config.active_duration_threshold_ms = None;
+        config.duration_threshold_ms = Some(1);
+        assert_eq!(
+            active_duration_trigger(&config, &key, &info, 7, exceeded),
+            None
+        );
+    }
+
+    #[test]
+    fn active_duration_receipts_preserve_openings_and_independent_close_alerts() {
+        let config = AlertConfig {
+            active_duration_threshold_ms: Some(1000),
+            duration_threshold_ms: Some(1),
+            cooldown_ms: 60_000,
+            ..AlertConfig::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let (opening, mut info) = alert_test_connection();
+        let observed = info.opened_monotonic + Duration::from_millis(1001);
+        let mut state = AlertState::default();
+        // A missing positive sample neither emits nor consumes cooldown.
+        assert!(
+            check_active_duration_alert(
+                &config,
+                &mut state,
+                &opening.key,
+                &info,
+                2,
+                observed,
+                true,
+                style,
+                None,
+            )
+            .is_none()
+        );
+        assert_eq!((state.alert_count, state.suppressed_count), (0, 0));
+        let active = check_active_duration_alert(
+            &config,
+            &mut state,
+            &opening.key,
+            &info,
+            1,
+            observed,
+            true,
+            style,
+            None,
+        )
+        .unwrap();
+        assert!(
+            check_active_duration_alert(
+                &config,
+                &mut state,
+                &opening.key,
+                &info,
+                1,
+                observed,
+                true,
+                style,
+                None,
+            )
+            .is_none()
+        );
+        let closed = check_duration_alert(
+            &config,
+            &mut state,
+            &opening.key,
+            &info,
+            2000,
+            true,
+            style,
+            None,
+        )
+        .expect("live duration must not consume the close-duration cooldown");
+        assert_eq!((state.alert_count, state.suppressed_count), (2, 1));
+
+        let mut close = opening.clone();
+        close.event = "close".to_string();
+        close.duration_ms = Some(2000);
+        close.alert = true;
+        close.alert_json = Some(closed.json);
+        let row = socket_alert_row("test-run", &opening.key, &info, active);
+        let mut conn = setup_test_db();
+        write_sqlite_batch(&mut conn, &[opening.clone(), row, close]).unwrap();
+        let counts: (i64, i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), SUM(event='connect'), SUM(event='close'), SUM(event='alert'), COUNT(duration_ms), SUM(duration_ms) FROM events",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).unwrap();
+        assert_eq!(counts, (3, 1, 1, 1, 1, 2000));
+        let receipt: (String, i64, i64, String, String) = conn.query_row(
+            "SELECT json_extract(alert_json,'$.kind'), json_extract(alert_json,'$.duration_ms'), json_extract(alert_json,'$.threshold_ms'), json_extract(alert_json,'$.observation_id'), cmdline FROM events WHERE event='alert'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(
+            receipt,
+            (
+                "active_duration".to_string(),
+                1001,
+                1000,
+                "test-run:held".to_string(),
+                "claude --token [REDACTED]".to_string(),
+            )
+        );
+        let opening_alert: (i64, Option<String>) = conn
+            .query_row(
+                "SELECT alert, alert_json FROM events WHERE event='connect'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(opening_alert, (0, None));
+        // A later episode can reuse every socket key field while the old
+        // episode is cooling down. Its unique observation ID keeps it eligible.
+        info.observation_id = "test-run:replacement".to_string();
+        assert!(
+            check_active_duration_alert(
+                &config,
+                &mut state,
+                &opening.key,
+                &info,
+                1,
+                observed,
+                true,
+                style,
+                None,
+            )
+            .is_some()
+        );
+        assert_eq!(state.alert_count, 3);
+        state.expire(
+            Instant::now() + Duration::from_secs(61),
+            Duration::from_secs(60),
+        );
+        assert!(
+            check_active_duration_alert(
+                &config,
+                &mut state,
+                &opening.key,
+                &info,
+                1,
+                observed,
+                true,
+                style,
+                None,
+            )
+            .is_some(),
+            "a positively observed ongoing breach can warn after cooldown"
+        );
+    }
+
+    #[test]
+    fn active_duration_configuration_uses_shared_validation_and_cli_parsing() {
+        let mut args = MonitorArgs::default();
+        assert!(config_validation::KNOWN_CONFIG_KEYS.contains(&"alert_active_duration_ms"));
+        for invalid in ["0", "-1", "abc", "18446744073709551616"] {
+            assert!(apply_config_value("alert_active_duration_ms", invalid, &mut args).is_err());
+        }
+        apply_config_value("alert_active_duration_ms", "750", &mut args).unwrap();
+        assert_eq!(args.alert.active_duration_threshold_ms, Some(750));
+        assert_eq!(
+            effective_config_values(&args)["alert_active_duration_ms"],
+            "750"
+        );
+        let parsed = load_monitor_args(&[
+            "--no-config".to_string(),
+            "--alert-active-duration-ms".to_string(),
+            "1250".to_string(),
+            "--alert-duration-ms".to_string(),
+            "2500".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.alert.active_duration_threshold_ms, Some(1250));
+        assert_eq!(parsed.alert.duration_threshold_ms, Some(2500));
+        assert!(
+            load_monitor_args(&[
+                "--no-config".to_string(),
+                "--alert-active-duration-ms".to_string(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -30344,6 +30723,7 @@ mod tests {
             max_connections: None,
             max_per_provider: None,
             duration_threshold_ms: Some(30000), // 30 seconds
+            active_duration_threshold_ms: None,
             alert_unknown_domain: false,
             bell: false,
             cooldown_ms: 10000,

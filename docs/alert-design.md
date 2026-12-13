@@ -11,8 +11,9 @@
 > these decisions resume after a complete valid poll. Per-endpoint alerts can
 > still use endpoints actually observed during a partial poll.
 > Ongoing breaches and re-crossings can emit
-> again after cooldown. Duration alerts evaluate a closing endpoint episode;
-> they do not periodically flag a still-open socket.
+> again after cooldown. `--alert-duration-ms` evaluates a closing endpoint
+> episode. The separate `--alert-active-duration-ms` rule evaluates positively
+> observed held endpoints and can repeat after its own per-episode cooldown.
 > The remainder preserves the original design, including explicitly excluded
 > regex/schema/dependency proposals and illustrative code. The as-built notes
 > and compiled CLI define the implemented contract. Task .11's independent
@@ -34,6 +35,28 @@ key. The first alert is stored on the opening, and a simultaneous additional
 alert uses a separate row with the same observation ID. The additional row
 counts toward SQLite delivery and report alert totals without counting as
 another opening. A later hostname correction preserves all prior receipts.
+
+## Live duration comparison
+
+`--alert-active-duration-ms <N>` and `alert_active_duration_ms` require a
+positive integer threshold. At the end of each poll, the rule checks only
+endpoint episodes positively observed in that poll. A missing owner's retained
+socket cannot establish a current breach. Unrelated visibility failures do
+not invalidate positive evidence for another endpoint.
+
+Elapsed time comes from the episode's monotonic opening instant. The boundary
+is strictly greater than N milliseconds, matching the close-duration rule.
+TCP and connected UDP endpoints participate; listeners and bound UDP sockets
+do not. This measures a sampled episode, not an inferred original network
+lifetime or uninterrupted visibility.
+
+The `active_duration` alert kind has a distinct cooldown signature containing
+the episode's unique observation ID. Ongoing breaches may repeat after the configured
+cooldown; they cannot suppress `long_duration` receipts at closure. Every
+emission becomes a separate connection-associated alert row with its original
+observation ID. The elapsed measurement remains inside the alert receipt,
+leaving event `duration_ms` null so live warnings do not become close-duration
+samples. Receipt counts and SQLite delivery accounting include every emission.
 
 # Alert System Design
 
