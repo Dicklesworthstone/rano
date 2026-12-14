@@ -903,7 +903,36 @@ rano diff --old "morning-claude-audit-2026-01-20" --new "afternoon-claude-audit-
 
 # For automation: require finalized receipts with no recorded failures on either side
 rano diff --old "abc123" --new "def456" --strict --json
+
+# Compare corresponding agent trees whose root PIDs changed between sessions
+rano diff --old "abc123" --new "def456" --old-root-pid 4100 --new-root-pid 5200 --json
+
+# Select exact root generations when a PID was reused within a session
+rano diff --old "abc123" --new "def456" --old-root-process 4100:56789 --new-root-process 5200:67890 --json
 ```
+
+Diff can select recorded events independently on each side using
+`--old-pid` / `--new-pid`, `--old-root-pid` / `--new-root-pid`, and
+`--old-observation-id` / `--new-observation-id`. Use `--old-process` /
+`--new-process` or `--old-root-process` / `--new-root-process` with
+`PID:START_TICKS` to select exact owner or root generations. Repeat a flag to include several
+values. Values within one selector are OR'd, while different selector kinds
+are AND'd. A side with no selectors includes its entire session.
+
+PID selectors match the recorded primary owner and include all its recorded
+generations in that session. Root selectors use the stored monitored root,
+including its attributed descendants. Exact-generation selectors match the whole
+PID/start pair, retaining the full unsigned start-value range. Observation IDs match exact, case-sensitive
+episode identities within the corresponding session. These choices use the same
+archive rules as report and export, including explicit errors for missing columns.
+
+All domain, process, provider and endpoint differences use the selected events.
+When either side is filtered, JSON includes `metric_scope: "selected_events"`,
+`event_filters.old` and `event_filters.new`, and `selected_event_counts.old` /
+`selected_event_counts.new`. Pretty output also identifies both selections and
+their stored row counts. Zero matches are shown explicitly. Session quality and
+strict validation still cover each complete session, so selecting one healthy
+tree cannot hide lost observations or failures elsewhere in the same run.
 
 The default comparison remains available for degraded, unfinished, and legacy
 histories. In JSON, `quality.old` and `quality.new` use the report quality schema:

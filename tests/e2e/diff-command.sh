@@ -9,6 +9,8 @@ set -euo pipefail
 # 4. Error handling for unknown session ids
 # 5. Strict mode, legacy/unfinished/corrupt accounting, and a real all-event-loss run
 # 6. DNS-free peer changes, including a swap with identical endpoint and provider totals
+# 7. Independent recorded process-tree and observation selections on each side
+# 8. Exact process generations, repeated identity pairs, and intersecting selections
 
 TMP_DIR=$(mktemp -d)
 cleanup() {
@@ -24,6 +26,348 @@ fi
 SQLITE_PATH="${TMP_DIR}/test-diff.sqlite"
 
 export E2E_FIXTURES="Seeded SQLite at ${SQLITE_PATH}"
+
+e2e_section "Compare independently selected recorded process trees"
+e2e_run "focused diff selections and full-session quality" \
+  python3 - "${RANO_BIN}" "${TMP_DIR}" "${RANO_DIFF_SELECTION_BASELINE:-}" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+binary = str(Path(sys.argv[1]).resolve())
+directory = Path(sys.argv[2]) / "selection"
+directory.mkdir()
+baseline = str(Path(sys.argv[3]).resolve()) if sys.argv[3] else None
+database = directory / "trees.sqlite"
+sequence = 0
+
+with sqlite3.connect(database) as conn:
+    conn.executescript("""
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY, ts TEXT, run_id TEXT, observation_id TEXT,
+            event TEXT, provider TEXT, pid INTEGER, comm TEXT, proto TEXT,
+            local_ip TEXT, local_port INTEGER, remote_ip TEXT, remote_port INTEGER,
+            domain TEXT, ownership_json TEXT);
+        CREATE TABLE sessions (
+            run_id TEXT PRIMARY KEY, session_name TEXT, start_ts TEXT, end_ts TEXT,
+            connects INTEGER, closes INTEGER);
+        CREATE TABLE session_sqlite_outcomes (
+            run_id TEXT PRIMARY KEY, observed INTEGER, persisted INTEGER,
+            queue_lost INTEGER, write_lost INTEGER, metadata_lost INTEGER, failed INTEGER);
+        CREATE TABLE session_observation_outcomes (
+            run_id TEXT PRIMARY KEY, polls INTEGER, incomplete_polls INTEGER,
+            observation_errors INTEGER, failed INTEGER, pcap_json TEXT, ptr_json TEXT);
+    """)
+
+    def episode(run, episode_id, pid, root, comm, provider, peer, domain, closed=False):
+        proto, address, port = peer
+        owner = json.dumps({
+            "observation_id": episode_id, "pid": pid, "start_time": str(pid * 10),
+            "inode": str(pid * 100), "root_pid": root, "root_start_time": str(root),
+            "socket_kind": "endpoint", "remote_present": True,
+            "provider_origin": {"pid": root, "start_time": str(root), "kind": "ancestor"},
+        })
+        for event in (["connect", "close"] if closed else ["connect"]):
+            conn.execute("""INSERT INTO events
+                (ts,run_id,observation_id,event,provider,pid,comm,proto,local_ip,
+                 local_port,remote_ip,remote_port,domain,ownership_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                "2026-01-01T00:00:01Z" if event == "connect" else "2026-01-01T00:00:02Z",
+                run, episode_id, event, provider, pid, comm, proto, "127.0.0.1",
+                pid + 10000, address, port, domain, owner,
+            ))
+
+    shared = ("tcp", "192.0.2.10", 443)
+    old_peer = ("tcp", "192.0.2.20", 8443)
+    new_peer = ("udp", "192.0.2.30", 5353)
+    episode("old", "Shared-ID", 4101, 4100, "worker", "anthropic", shared,
+            "shared.example.test", closed=True)
+    episode("old", "old episode 'one'", 4102, 4100, "helper", "openai", old_peer,
+            "old.example.test")
+    episode("new", "Shared-ID", 5201, 5200, "worker", "anthropic", shared,
+            "shared.example.test")
+    episode("new", "new episode 'two'", 5202, 5200, "next-helper", "google", new_peer,
+            "new.example.test")
+    # The unrelated tree has the same worker label and exchanges the opposite
+    # peers. Whole-session endpoint totals therefore hide the selected change.
+    episode("old", "noise-old", 9001, 9000, "worker", "anthropic", new_peer,
+            "new.example.test")
+    episode("new", "noise-new", 9001, 9000, "worker", "anthropic", old_peer,
+            "old.example.test")
+    for run in ("old", "new", "empty"):
+        count, connects, closes = conn.execute(
+            "SELECT COUNT(*),COALESCE(SUM(event='connect'),0),COALESCE(SUM(event='close'),0) "
+            "FROM events WHERE run_id=?", (run,)
+        ).fetchone()
+        conn.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)", (
+            run, run + " tree", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z",
+            connects, closes,
+        ))
+        conn.execute("INSERT INTO session_sqlite_outcomes VALUES (?,?,?,0,0,0,0)",
+                     (run, count, count))
+        conn.execute("INSERT INTO session_observation_outcomes VALUES (?,4,0,0,0,NULL,NULL)",
+                     (run,))
+
+
+def invoke(*flags, db=database, old="old tree", new="new tree", pretty=False, executable=binary):
+    global sequence
+    sequence += 1
+    args = [executable, "diff", "--sqlite", str(db), "--old", old, "--new", new,
+            "--threshold", "0", *flags]
+    args += ["--color", "never"] if pretty else ["--json"]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    stem = directory / f"{sequence:03d}"
+    stem.with_suffix(".command.json").write_text(json.dumps(args))
+    stem.with_suffix(".stdout").write_text(result.stdout)
+    stem.with_suffix(".stderr").write_text(result.stderr)
+    return result
+
+
+def decoded(*flags, **options):
+    result = invoke(*flags, **options)
+    assert result.returncode == 0 and not result.stderr, (result.returncode, result.stderr)
+    value = json.loads(result.stdout)
+    assert value["basis"] == "stored_observations", value
+    return value
+
+
+def rejected(*flags, contains, **options):
+    result = invoke(*flags, **options)
+    assert result.returncode != 0 and not result.stdout, (result.returncode, result.stdout)
+    assert contains in result.stderr, result.stderr
+    return result
+
+
+metrics = ("new_domains", "removed_domains", "changed_domains", "new_processes",
+           "removed_processes", "provider_changes", "remote_endpoints",
+           "endpoint_attribution_changes")
+root_flags = ["--old-root-pid", "4100", "--new-root-pid", "5200"]
+whole = decoded("--strict")
+assert not whole["remote_endpoints"]["changes"], whole
+assert not whole["new_domains"] and not whole["removed_domains"], whole
+for key in ("event_filters", "metric_scope", "selected_event_counts"):
+    assert key not in whole, (key, whole)
+focused = decoded(*root_flags, "--strict")
+assert focused["metric_scope"] == "selected_events", focused
+assert focused["event_filters"] == {
+    "old": {"pids": [], "root_pids": [4100], "observation_ids": []},
+    "new": {"pids": [], "root_pids": [5200], "observation_ids": []},
+}, focused
+assert focused["selected_event_counts"] == {"old": 3, "new": 2}, focused
+assert focused["new_domains"] == ["new.example.test"], focused
+assert focused["removed_domains"] == ["old.example.test"], focused
+assert focused["changed_domains"] == [
+    {"domain": "shared.example.test", "old_count": 2, "new_count": 1}
+], focused
+assert focused["new_processes"] == ["next-helper"], focused
+assert focused["removed_processes"] == ["helper"], focused
+assert focused["provider_changes"] == {
+    "anthropic": {"old_count": 2, "new_count": 1},
+    "google": {"old_count": 0, "new_count": 1},
+    "openai": {"old_count": 1, "new_count": 0},
+}, focused
+expected_peers = [
+    {"proto": "tcp", "remote_ip": "192.0.2.20", "remote_port": 8443, "old_count": 1, "new_count": 0},
+    {"proto": "udp", "remote_ip": "192.0.2.30", "remote_port": 5353, "old_count": 0, "new_count": 1},
+]
+assert focused["remote_endpoints"] == {
+    "basis": "connect", "old_unclassified": 0, "new_unclassified": 0, "changes": expected_peers,
+}, focused
+assert focused["endpoint_attribution_changes"] == [
+    dict(expected_peers[0], provider="openai", comm="helper"),
+    dict(expected_peers[1], provider="google", comm="next-helper"),
+], focused
+assert focused["quality"] == whole["quality"], (focused, whole)
+assert focused["quality"]["old"]["sqlite"]["persisted"] == 4, focused
+assert focused["quality"]["new"]["sqlite"]["persisted"] == 3, focused
+pretty = invoke(*root_flags, "--strict", pretty=True)
+assert pretty.returncode == 0 and not pretty.stderr, pretty
+for expected in ("4100", "5200", "old.example.test", "new.example.test"):
+    assert expected in pretty.stdout, pretty.stdout
+
+if baseline:
+    original = decoded(executable=baseline)
+    assert all(original[key] == whole[key] for key in metrics), original
+    rejected(*root_flags, contains="Unknown diff flag", executable=baseline)
+
+owners = decoded("--old-pid", "4101", "--old-pid", "4102", "--old-pid", "4101",
+                 "--new-pid", "5201", "--new-pid", "5202", "--strict")
+episodes = decoded("--old-observation-id", "Shared-ID", "--old-observation-id", "old episode 'one'",
+                   "--new-observation-id", "Shared-ID", "--new-observation-id", "new episode 'two'")
+for value in (owners, episodes):
+    assert all(value[key] == focused[key] for key in metrics), value
+    assert value["selected_event_counts"] == focused["selected_event_counts"], value
+assert owners["event_filters"]["old"]["pids"] == [4101, 4102], owners
+
+# Process generations are complete pairs. Repeating a pair must neither count
+# its events twice nor duplicate it in the reported selection.
+generation_owners = decoded(
+    "--old-process", "4101:41010", "--old-process", "4102:41020",
+    "--old-process", "4101:41010", "--new-process", "5201:52010",
+    "--new-process", "5202:52020", "--new-process", "5201:52010", "--strict",
+)
+generation_root_flags = ["--old-root-process", "4100:4100", "--new-root-process", "5200:5200"]
+generation_roots = decoded(*generation_root_flags, "--strict")
+for value in (generation_owners, generation_roots):
+    assert all(value[key] == focused[key] for key in metrics), value
+    assert value["selected_event_counts"] == focused["selected_event_counts"], value
+    assert value["quality"] == whole["quality"], value
+assert generation_owners["event_filters"] == {
+    "old": {"pids": [], "root_pids": [], "observation_ids": [], "processes": [
+        {"pid": 4101, "start_time": "41010"}, {"pid": 4102, "start_time": "41020"},
+    ]},
+    "new": {"pids": [], "root_pids": [], "observation_ids": [], "processes": [
+        {"pid": 5201, "start_time": "52010"}, {"pid": 5202, "start_time": "52020"},
+    ]},
+}, generation_owners
+assert generation_roots["event_filters"] == {
+    "old": {"pids": [], "root_pids": [], "observation_ids": [], "root_processes": [
+        {"pid": 4100, "start_time": "4100"},
+    ]},
+    "new": {"pids": [], "root_pids": [], "observation_ids": [], "root_processes": [
+        {"pid": 5200, "start_time": "5200"},
+    ]},
+}, generation_roots
+repeated_generations = decoded(
+    *generation_root_flags, "--old-root-process", "9000:9000",
+    "--old-root-process", "4100:4100", "--new-root-process", "9000:9000",
+    "--new-root-process", "5200:5200", "--strict",
+)
+assert all(repeated_generations[key] == whole[key] for key in metrics), repeated_generations
+assert repeated_generations["selected_event_counts"] == {"old": 4, "new": 3}, repeated_generations
+assert repeated_generations["quality"] == whole["quality"], repeated_generations
+for side, pid in (("old", 4100), ("new", 5200)):
+    assert repeated_generations["event_filters"][side] == {
+        "pids": [], "root_pids": [], "observation_ids": [], "root_processes": [
+            {"pid": pid, "start_time": str(pid)}, {"pid": 9000, "start_time": "9000"},
+        ],
+    }, repeated_generations
+
+repeated = decoded(*root_flags, "--old-root-pid", "9000", "--new-root-pid", "9000")
+assert all(repeated[key] == whole[key] for key in metrics), repeated
+assert repeated["selected_event_counts"] == {"old": 4, "new": 3}, repeated
+
+shared = decoded(*root_flags, "--old-pid", "4101", "--new-pid", "5201",
+                 "--old-observation-id", "Shared-ID", "--new-observation-id", "Shared-ID")
+assert shared["selected_event_counts"] == {"old": 2, "new": 1}, shared
+assert shared["changed_domains"] == focused["changed_domains"], shared
+assert shared["provider_changes"] == {"anthropic": {"old_count": 2, "new_count": 1}}, shared
+assert not shared["remote_endpoints"]["changes"] and not shared["endpoint_attribution_changes"], shared
+assert all(not shared[key] for key in ("new_domains", "removed_domains", "new_processes", "removed_processes")), shared
+generation_shared = decoded(
+    *generation_root_flags, *root_flags, "--old-process", "4101:41010",
+    "--new-process", "5201:52010", "--old-pid", "4101", "--new-pid", "5201",
+    "--old-observation-id", "Shared-ID", "--new-observation-id", "Shared-ID", "--strict",
+)
+assert all(generation_shared[key] == shared[key] for key in metrics), generation_shared
+assert generation_shared["selected_event_counts"] == shared["selected_event_counts"], generation_shared
+assert generation_shared["quality"] == whole["quality"], generation_shared
+for side, pid, root in (("old", 4101, 4100), ("new", 5201, 5200)):
+    assert generation_shared["event_filters"][side] == {
+        "pids": [pid], "root_pids": [root], "observation_ids": ["Shared-ID"],
+        "processes": [{"pid": pid, "start_time": str(pid * 10)}],
+        "root_processes": [{"pid": root, "start_time": str(root)}],
+    }, generation_shared
+one_side = decoded("--old-root-pid", "4100")
+assert one_side["selected_event_counts"] == {"old": 3, "new": 3}, one_side
+assert not one_side["removed_domains"] and one_side["new_domains"] == ["new.example.test"], one_side
+intersection = decoded(*root_flags, "--old-pid", "9001", "--new-pid", "9001", "--strict")
+assert intersection["selected_event_counts"] == {"old": 0, "new": 0}, intersection
+assert all(not intersection[key] for key in metrics if key != "remote_endpoints"), intersection
+assert not intersection["remote_endpoints"]["changes"], intersection
+assert intersection["quality"] == whole["quality"], intersection
+# Swapped start ticks must not form a cross-product with the requested PIDs.
+# Valid owner and root pairs from different trees must still intersect to empty.
+wrong_owner_generations = decoded(
+    "--old-process", "4101:41020", "--old-process", "4102:41010",
+    "--new-process", "5201:52020", "--new-process", "5202:52010", "--strict",
+)
+wrong_root_generations = decoded(
+    "--old-root-process", "4100:9000", "--old-root-process", "9000:4100",
+    "--new-root-process", "5200:9000", "--new-root-process", "9000:5200", "--strict",
+)
+generation_intersection = decoded(
+    *generation_root_flags, "--old-process", "9001:90010",
+    "--new-process", "9001:90010", "--strict",
+)
+for value in (wrong_owner_generations, wrong_root_generations, generation_intersection):
+    assert value["selected_event_counts"] == {"old": 0, "new": 0}, value
+    assert all(value[key] == intersection[key] for key in metrics), value
+    assert value["quality"] == whole["quality"], value
+case_sensitive = decoded("--old-observation-id", "shared-id", "--new-observation-id", "shared-id")
+assert case_sensitive["selected_event_counts"] == {"old": 0, "new": 0}, case_sensitive
+literal_flags = decoded("--old-observation-id", "--help", "--new-observation-id", "--version")
+assert literal_flags["selected_event_counts"] == {"old": 0, "new": 0}, literal_flags
+assert literal_flags["event_filters"]["old"]["observation_ids"] == ["--help"], literal_flags
+assert literal_flags["event_filters"]["new"]["observation_ids"] == ["--version"], literal_flags
+empty = decoded("--old-root-pid", "4100", "--strict", new="empty tree")
+assert empty["selected_event_counts"] == {"old": 3, "new": 0}, empty
+assert empty["removed_domains"] == ["old.example.test", "shared.example.test"], empty
+
+high_threshold = decoded(*root_flags, "--threshold", "100")
+assert not high_threshold["changed_domains"], high_threshold
+assert high_threshold["remote_endpoints"]["changes"] == expected_peers, high_threshold
+
+# Receipts always cover the entire run, including an unrelated recorded tree.
+for damaged_run, side in (("old", "old"), ("new", "new")):
+    damaged = directory / f"lost-{side}.sqlite"
+    with sqlite3.connect(database) as source, sqlite3.connect(damaged) as conn:
+        source.backup(conn)
+        conn.execute("DELETE FROM events WHERE run_id=? AND pid=9001", (damaged_run,))
+    for pretty_output in (False, True):
+        rejected(*root_flags, "--strict", db=damaged, pretty=pretty_output,
+                 contains=f"{side} session '{damaged_run}'")
+    inspected = decoded(*root_flags, db=damaged)
+    assert all(inspected[key] == focused[key] for key in metrics), inspected
+
+degraded = directory / "degraded.sqlite"
+with sqlite3.connect(database) as source, sqlite3.connect(degraded) as conn:
+    source.backup(conn)
+    conn.execute("UPDATE session_observation_outcomes SET incomplete_polls=1,observation_errors=1,failed=1 WHERE run_id='old'")
+assert decoded(*root_flags, db=degraded)["quality"]["old"]["state"] == "degraded"
+rejected(*root_flags, "--strict", db=degraded, contains="quality=degraded")
+rejected("--old-root-pid", "4294967295", "--new-root-pid", "4294967295", "--strict",
+         db=degraded, contains="quality=degraded")
+
+for column, selector, value in (("pid", "pid", "4101"),
+                                 ("ownership_json", "root-pid", "4100"),
+                                 ("observation_id", "observation-id", "Shared-ID")):
+    legacy = directory / f"without-{column}.sqlite"
+    with sqlite3.connect(database) as source, sqlite3.connect(legacy) as conn:
+        source.backup(conn)
+        conn.execute(f"ALTER TABLE events DROP COLUMN {column}")
+    decoded(db=legacy)
+    for side in ("old", "new"):
+        rejected(f"--{side}-{selector}", value, db=legacy, contains=f"events.{column}")
+
+typed = directory / "typed-roots.sqlite"
+with sqlite3.connect(database) as source, sqlite3.connect(typed) as conn:
+    source.backup(conn)
+    for malformed in (json.dumps({"root_pid": "4100"}), json.dumps({"root_pid": 4100.0}),
+                      json.dumps({"root_pid": True}), "{", "{}", None):
+        conn.execute("""INSERT INTO events
+            (ts,run_id,event,provider,pid,comm,proto,remote_ip,remote_port,domain,ownership_json)
+            VALUES ('2026-01-01','old','connect','google',4103,'unrelated','tcp','192.0.2.99',443,
+                    'unrelated.example.test',?)""", (malformed,))
+typed_result = decoded(*root_flags, db=typed)
+assert typed_result["selected_event_counts"] == {"old": 3, "new": 2}, typed_result
+assert all(typed_result[key] == focused[key] for key in metrics), typed_result
+
+for side in ("old", "new"):
+    for selector in ("pid", "root-pid"):
+        for value in ("0", "-1", "4294967296", "1.5"):
+            rejected(f"--{side}-{selector}", value, contains="1..=4294967295")
+    rejected(f"--{side}-observation-id", "  ", contains="must not be empty")
+
+print(f"PASS {sequence} diff invocations cover independent selection, exact metrics, and full-session quality")
+print(f"Retained focused diff fixtures at {directory}")
+PY
+e2e_assert_last_status 0
+if [[ "${RANO_DIFF_SELECTION_ONLY:-0}" == "1" ]]; then
+  exit 0
+fi
 
 e2e_section "Seed fixture database"
 e2e_info "path=${SQLITE_PATH}"

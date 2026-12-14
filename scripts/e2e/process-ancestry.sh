@@ -32,6 +32,303 @@ if [ ! -x "${RANO}" ]; then
     e2e_fail "rano binary not found at ${RANO}. Run 'cargo build' first."
 fi
 
+# RANO_SCOPE_DURATION_ONLY=1 runs this live scope/duration regression by itself.
+if [[ "${RANO_TABLE_SCOPE_ONLY:-0}" != "1" ]]; then
+if [[ "$(uname -s)" == "Linux" ]]; then
+e2e_section "Scope retirement does not measure an unobserved socket close"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "Scope duration regression failed; inspect retained fixtures"
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+binary = str(Path(sys.argv[1]).resolve(strict=True))
+root = Path(tempfile.mkdtemp(prefix='scope-duration-', dir=sys.argv[2])).resolve()
+print(f'retained scope duration fixtures={root}', flush=True)
+source = root / 'holder.c'
+source.write_text(r'''
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int report(int fd) {
+    if (fd < 0) {
+        printf("{\"pid\":%ld,\"open\":false}\n", (long)getpid());
+        return fflush(stdout);
+    }
+    struct sockaddr_in local, remote;
+    socklen_t size = sizeof(local);
+    struct stat stat;
+    if (getsockname(fd, (struct sockaddr *)&local, &size) != 0) return 1;
+    size = sizeof(remote);
+    if (getpeername(fd, (struct sockaddr *)&remote, &size) != 0 || fstat(fd, &stat) != 0) return 1;
+    printf("{\"pid\":%ld,\"open\":true,\"fd\":%d,\"inode\":\"%ju\",\"local_port\":%u,\"remote_port\":%u}\n",
+        (long)getpid(), fd, (uintmax_t)stat.st_ino,
+        (unsigned)ntohs(local.sin_port), (unsigned)ntohs(remote.sin_port));
+    return fflush(stdout);
+}
+
+int main(void) {
+    char line[128], name[16];
+    unsigned port;
+    if (!fgets(line, sizeof(line), stdin) || sscanf(line, "%15s %u", name, &port) != 2
+        || port == 0 || port > 65535 || prctl(PR_SET_NAME, name, 0UL, 0UL, 0UL) != 0) return 1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = htons((unsigned short)port)};
+    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&peer, sizeof(peer)) != 0 || report(fd) != 0) return 1;
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strncmp(line, "name ", 5) == 0) {
+            if (sscanf(line + 5, "%15s", name) != 1 || prctl(PR_SET_NAME, name, 0UL, 0UL, 0UL) != 0) return 1;
+        } else if (strcmp(line, "proof\n") == 0) {
+            if (fd < 0 || send(fd, "held", 4, 0) != 4) return 1;
+        } else if (strcmp(line, "close\n") == 0) {
+            if (fd < 0 || close(fd) != 0) return 1;
+            fd = -1;
+        } else if (strcmp(line, "quit\n") == 0) {
+            break;
+        } else {
+            return 1;
+        }
+        if (report(fd) != 0) return 1;
+    }
+    return fd < 0 || close(fd) == 0 ? 0 : 1;
+}
+''')
+holder_binary = root / 'holder'
+compiled = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', str(source),
+                           '-o', str(holder_binary)], capture_output=True, text=True, timeout=30)
+(root / 'compile.stdout').write_text(compiled.stdout)
+(root / 'compile.stderr').write_text(compiled.stderr)
+assert compiled.returncode == 0, compiled.stderr
+binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+
+def exercise(kind):
+    case = root / kind
+    case.mkdir()
+    database = case / 'events.sqlite'
+    marker = 'rsd' + uuid.uuid4().hex[:11]
+    departed = 'rse' + uuid.uuid4().hex[:11]
+    monitor = None
+    result = {'case': kind, 'binary_sha256': binary_sha256}
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(('127.0.0.1', 0))
+    receiver.settimeout(5)
+    holder = subprocess.Popen([str(holder_binary)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def receive():
+        assert select.select([holder.stdout], [], [], 10)[0], 'socket holder did not respond'
+        line = holder.stdout.readline()
+        assert line, f'socket holder exited with {holder.poll()}'
+        return json.loads(line)
+
+    def command(value):
+        holder.stdin.write(value + '\n')
+        holder.stdin.flush()
+        return receive()
+
+    def snapshot():
+        if not database.exists():
+            return [], None
+        with sqlite3.connect(f'file:{database}?mode=ro', uri=True) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('BEGIN')
+            rows = [dict(row) for row in connection.execute(
+                'SELECT event,pid,proto,duration_ms,retry_count,alert,alert_json,ownership_json FROM events ORDER BY id')]
+            poll = connection.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+            return rows, tuple(poll) if poll else None
+
+    def wait_until(predicate, description):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            assert holder.poll() is None, f'{kind}: holder exited before {description}'
+            assert monitor is None or monitor.poll() is None, f'{kind}: observer exited before {description}'
+            try:
+                if predicate():
+                    return
+            except (sqlite3.OperationalError, FileNotFoundError):
+                pass
+            time.sleep(.02)
+        raise AssertionError(f'{kind}: timed out waiting for {description}')
+
+    def checkpoint(kinds, active):
+        rows, poll = snapshot()
+        return [row['event'] for row in rows] == kinds and poll is not None and poll[1:] == (active, 1)
+
+    def proof(ready):
+        observed = command('proof')
+        data, endpoint = receiver.recvfrom(16)
+        assert data == b'held' and endpoint == ('127.0.0.1', ready['local_port'])
+        assert observed == ready, 'held socket identity or endpoints changed'
+        assert os.readlink(f'/proc/{holder.pid}/fd/{ready["fd"]}') == f'socket:[{ready["inode"]}]'
+
+    def next_held_poll(kinds):
+        previous = snapshot()[1][0]
+        wait_until(lambda: checkpoint(kinds, 1) and snapshot()[1][0] != previous,
+                   'a second complete poll with the same held socket')
+
+    def rename(value):
+        # A completed poll receipt precedes the one-second wait. Pause this
+        # observer while the holder changes its name, then resume normal polls.
+        monitor.send_signal(signal.SIGSTOP)
+        wait_until(lambda: Path(f'/proc/{monitor.pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'T',
+                   'observer pause between sampled scopes')
+        try:
+            assert command('name ' + value) == ready
+            comm = Path(f'/proc/{holder.pid}/comm').read_text().rstrip('\n')
+            assert comm == value
+        finally:
+            monitor.send_signal(signal.SIGCONT)
+
+    try:
+        holder.stdin.write(f'{marker} {receiver.getsockname()[1]}\n')
+        holder.stdin.flush()
+        ready = receive()
+        result['holder'] = ready
+        assert ready['pid'] == holder.pid and ready['open']
+        assert marker.encode() not in Path(f'/proc/{holder.pid}/cmdline').read_bytes()
+        proof(ready)
+        selection = ['--pattern', marker]
+        if kind == 'exclusion':
+            selection += ['--pid', str(holder.pid), '--exclude-pattern', departed]
+        argv = [binary, '--no-config', *selection, '--no-descendants', '--no-dns', '--include-udp',
+                '--no-banner', '--json', '--interval-ms', '1000', '--stats-interval-ms', '0',
+                '--alert-duration-ms', '100', '--alert-cooldown-ms', '0', '--retry-threshold', '1',
+                '--db-batch-size', '1', '--db-flush-ms', '10', '--sqlite', str(database),
+                '--log-file', str(case / 'file.jsonl'), '--log-format', 'json']
+        result['command'] = argv
+        with (case / 'stdout.jsonl').open('w') as output, (case / 'stderr').open('w') as errors:
+            monitor = subprocess.Popen(argv, stdout=output, stderr=errors)
+        wait_until(lambda: checkpoint(['connect'], 1), 'the selected UDP opening')
+        next_held_poll(['connect'])
+        original = json.loads(snapshot()[0][0]['ownership_json'])['observation_id']
+        proof(ready)
+        kinds = ['connect']
+        if kind != 'unchanged':
+            rename(departed)
+            kinds += ['close']
+            wait_until(lambda: checkpoint(kinds, 0), 'retirement after leaving the selected scope')
+            proof(ready)
+            retired = snapshot()[0][-1]
+            assert retired['duration_ms'] is None, 'scope retirement invented a measured network close'
+            assert retired['alert'] == 0 and retired['alert_json'] is None, 'scope retirement emitted a close-duration alert'
+            assert retired['retry_count'] is None, 'scope retirement entered network retry history'
+            rename(marker)
+            kinds += ['connect']
+            wait_until(lambda: checkpoint(kinds, 1), 'a fresh observation after scope restoration')
+            reopened = json.loads(snapshot()[0][-1]['ownership_json'])
+            assert reopened['observation_id'] != original and reopened['inode'] == ready['inode']
+            next_held_poll(kinds)
+        assert not [row for row in snapshot()[0] if row['alert']], 'held scope emitted an early close-duration alert'
+        proof(ready)
+        assert command('close') == {'pid': holder.pid, 'open': False}
+        kinds += ['close']
+        wait_until(lambda: checkpoint(kinds, 0), 'the actual socket close within the selected scope')
+        closed = snapshot()[0][-1]
+        assert isinstance(closed['duration_ms'], int) and closed['duration_ms'] > 100
+        assert closed['alert'] == 1 and json.loads(closed['alert_json'])['kind'] == 'long_duration'
+        assert closed['retry_count'] == 1, 'ordinary observed close lost its retry control'
+        monitor.send_signal(signal.SIGTERM)
+        monitor.wait(timeout=10)
+        assert monitor.returncode == 0, (case / 'stderr').read_text()
+        live = [json.loads(line) for line in (case / 'stdout.jsonl').read_text().splitlines()]
+        logged = [json.loads(line) for line in (case / 'file.jsonl').read_text().splitlines()]
+        summaries = [row['summary'] for row in live if 'summary' in row]
+        assert len(summaries) == 1
+        summary = summaries[0]
+        assert [row['summary'] for row in logged if 'summary' in row] == summaries
+        events = [row for row in live if 'event' in row]
+        assert [row for row in logged if 'event' in row] == events
+        assert [row['event'] for row in events] == kinds
+        assert all(row['pid'] == holder.pid and row['proto'] == 'udp' for row in events)
+        stored = snapshot()[0]
+        assert all(row.get('duration_ms') == durable['duration_ms'] for row, durable in zip(events, stored))
+        assert all(json.loads(row['ownership_json']) == json.loads(durable['ownership_json']) for row, durable in zip(events, stored))
+        assert sum(row.get('type') == 'alert' for row in live) == 1
+        assert sum(row.get('type') == 'retry_warning' for row in live) == 1
+        assert summary['connects'] == summary['closes'] == len(kinds) // 2
+        assert summary['active'] == 0 and summary['peak_active'] == 1 and summary['alerts'] == 1
+        assert summary['observation_errors'] == 0 and not summary['observation_failed']
+        assert summary['sqlite']['observed'] == summary['sqlite']['persisted'] == len(kinds)
+        assert not summary['sqlite']['failed'] and not summary['log_failed'] and not summary['stdout_failed']
+        for subcommand, options, filename in [
+            ('report', ['--latest', '--json'], 'report.json'),
+            ('export', ['--format', 'jsonl', '--fields',
+                        'event,duration_ms,alert'], 'export.jsonl'),
+        ]:
+            query = subprocess.run([binary, subcommand, '--sqlite', str(database), '--strict', *options],
+                                   capture_output=True, text=True, timeout=20)
+            (case / filename).write_text(query.stdout)
+            (case / (filename + '.stderr')).write_text(query.stderr)
+            assert query.returncode == 0, query.stderr
+            if subcommand == 'report':
+                report = json.loads(query.stdout)['summary']
+                assert report['duration_samples'] == 1
+                assert report['avg_duration_ms'] == report['max_duration_ms'] == closed['duration_ms']
+            else:
+                exported = [json.loads(line) for line in query.stdout.splitlines()]
+                assert [row['event'] for row in exported] == kinds
+                # JSONL omits SQL NULL fields, including unmeasured durations.
+                # A missing measured value must still fail the exact comparison.
+                assert [row.get('duration_ms') for row in exported] == [row['duration_ms'] for row in stored]
+                assert [row['alert'] for row in exported] == [row['alert'] for row in stored]
+        result.update(summary=summary, passed=True)
+        print(f'PASS {kind}: exact held UDP identity, truthful close duration, alert, retry and durable history', flush=True)
+    except BaseException as error:
+        result['failure'] = str(error)
+        raise
+    finally:
+        (case / 'result.json').write_text(json.dumps(result, indent=2))
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGCONT)
+            monitor.send_signal(signal.SIGTERM)
+            try:
+                monitor.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                monitor.kill()
+                monitor.wait(timeout=5)
+        if holder.poll() is None:
+            try:
+                holder.stdin.write('quit\n')
+                holder.stdin.flush()
+                holder.wait(timeout=5)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                holder.terminate()
+                holder.wait(timeout=5)
+        (case / 'holder.stderr').write_text(holder.stderr.read())
+        holder.stdin.close()
+        holder.stdout.close()
+        holder.stderr.close()
+        receiver.close()
+
+for kind in ('pattern', 'exclusion', 'unchanged'):
+    exercise(kind)
+PY
+else
+    e2e_info "SKIP scope duration fixture: requires Linux procfs"
+fi
+if [[ "${RANO_SCOPE_DURATION_ONLY:-0}" == "1" ]]; then
+    exit 0
+fi
+fi
+
 # RANO_TABLE_SCOPE_ONLY=1 selects the live table-failure/scope regression below.
 # Normal runs retain every existing process-ancestry case.
 if [[ "${RANO_TABLE_SCOPE_ONLY:-0}" != "1" ]]; then

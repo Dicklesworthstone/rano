@@ -53,6 +53,35 @@ JSON preserves exact identifiers, while pretty output escapes terminal controls.
 
 ## CLI Design
 
+### Focused Session Comparisons
+
+`rano diff` accepts independent recorded-identity selectors for its old and new
+sessions. `--old-pid` and `--new-pid` select primary owners, `--old-root-pid` and
+`--new-root-pid` select recorded process trees, and `--old-observation-id` and
+`--new-observation-id` select exact episode identities. `--old-process` and
+`--new-process` select exact owner generations, while `--old-root-process` and
+`--new-root-process` select exact root generations using `PID:START_TICKS` pairs.
+Whole identity pairs retain the shared history selector's full unsigned range.
+Repeated values use OR
+within a selector and AND across selector kinds. Unselected sides retain their
+whole-session scope. Separate sides allow corresponding trees to have different
+PIDs between runs.
+
+The existing history-selection schema and type rules apply before aggregation.
+Domain counts, process names, provider counts, endpoint openings and endpoint
+attribution groups all share the side's selection in the same database snapshot.
+Sparse close classification still uses the episode's recorded opening evidence.
+Quality receipts and strict retained-row checks always describe complete sessions.
+
+When either selection is active, JSON adds `metric_scope` with value
+`selected_events`, `event_filters` with `old` and `new` selection objects, and
+`selected_event_counts` with the old/new number of retained event rows. These
+counts include every selected event type and make empty selections visible.
+Pretty output identifies both selections and counts. Unfiltered output retains
+its previous schema.
+
+### Report Invocation
+
 ```bash
 # Show latest session report
 rano report --latest

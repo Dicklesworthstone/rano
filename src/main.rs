@@ -1443,6 +1443,9 @@ struct DiffArgs {
     old_id: String,
     /// Run ID or session name for the newer session
     new_id: String,
+    /// Recorded ownership selected independently in the two sessions.
+    old_selection: HistorySelection,
+    new_selection: HistorySelection,
     /// SQLite database path
     sqlite_path: String,
     /// Threshold percentage for "significant" count changes
@@ -1460,6 +1463,8 @@ impl Default for DiffArgs {
         Self {
             old_id: String::new(),
             new_id: String::new(),
+            old_selection: HistorySelection::default(),
+            new_selection: HistorySelection::default(),
             sqlite_path: "observer.sqlite".to_string(),
             threshold_pct: 50.0,
             json: false,
@@ -1496,6 +1501,9 @@ const STATUS_DEFAULT_FORMAT: &str = "{active} active | anthropic:{anthropic} ope
 /// Set and count differences between the stored observations of two sessions.
 #[derive(Clone, Debug)]
 struct DiffResult {
+    old_selection: HistorySelection,
+    new_selection: HistorySelection,
+    selected_event_counts: [i64; 2],
     /// A legacy archive may lack the peer columns needed to compare openings.
     remote_endpoints: Option<EndpointDiff>,
     /// Domains retained only in the new session's event history
@@ -5903,17 +5911,6 @@ fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
 }
 
 fn parse_diff_args(argv: &[String]) -> Result<DiffArgs, String> {
-    for arg in argv {
-        if arg == "-h" || arg == "--help" {
-            print_diff_help();
-            std::process::exit(0);
-        }
-        if arg == "-V" || arg == "--version" {
-            print_version();
-            std::process::exit(0);
-        }
-    }
-
     let mut args = DiffArgs::default();
     let mut old_set = false;
     let mut new_set = false;
@@ -5922,6 +5919,14 @@ fn parse_diff_args(argv: &[String]) -> Result<DiffArgs, String> {
     while i < argv.len() {
         let arg = &argv[i];
         match arg.as_str() {
+            "-h" | "--help" => {
+                print_diff_help();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                print_version();
+                std::process::exit(0);
+            }
             "--old" => {
                 i += 1;
                 let value = require_value(argv, i, "--old")?;
@@ -5935,6 +5940,27 @@ fn parse_diff_args(argv: &[String]) -> Result<DiffArgs, String> {
                 args.new_id = value.to_string();
                 new_set = true;
                 i += 1;
+            }
+            "--old-pid"
+            | "--old-root-pid"
+            | "--old-process"
+            | "--old-root-process"
+            | "--old-observation-id"
+            | "--new-pid"
+            | "--new-root-pid"
+            | "--new-process"
+            | "--new-root-process"
+            | "--new-observation-id" => {
+                let value = require_value(argv, i + 1, arg)?;
+                let (selection, suffix) = if let Some(suffix) = arg.strip_prefix("--old-") {
+                    (&mut args.old_selection, suffix)
+                } else {
+                    (&mut args.new_selection, &arg[6..])
+                };
+                selection
+                    .push(&format!("--{suffix}"), value)
+                    .map_err(|error| format!("Invalid {arg}: {error}"))?;
+                i += 2;
             }
             "--sqlite" => {
                 i += 1;
@@ -6889,6 +6915,16 @@ USAGE:\n  rano diff --old <id> --new <id> [options]\n\n\
 OPTIONS:\n\
   --old <id>        Run ID or session name for baseline session (required)\n\
   --new <id>        Run ID or session name for comparison session (required)\n\
+  --old-pid <pid>   Select old primary owner PIDs (repeatable)\n\
+  --new-pid <pid>   Select new primary owner PIDs (repeatable)\n\
+  --old-root-pid <pid>  Select old recorded process trees (repeatable)\n\
+  --new-root-pid <pid>  Select new recorded process trees (repeatable)\n\
+  --old-process <PID:START_TICKS>  Select exact old owner generations (repeatable)\n\
+  --new-process <PID:START_TICKS>  Select exact new owner generations (repeatable)\n\
+  --old-root-process <PID:START_TICKS>  Select exact old root generations (repeatable)\n\
+  --new-root-process <PID:START_TICKS>  Select exact new root generations (repeatable)\n\
+  --old-observation-id <id>  Select old socket episodes (repeatable)\n\
+  --new-observation-id <id>  Select new socket episodes (repeatable)\n\
   --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
   --threshold <N>   Domain and remote endpoint count threshold in % (default: 50)\n\
   --json            Output in JSON format\n\
@@ -6907,10 +6943,13 @@ OUTPUT SECTIONS:\n\
 Missing observations do not establish absence or unchanged behavior. Default\n\
 comparisons remain available for legacy, unfinished, and degraded histories.\n\
 --strict rejects these histories before output; it does not prove complete capture.\n\n\
+Selectors narrow each side independently. Repeated values are OR'd, different\n\
+selector kinds are AND'd. Quality always covers each complete session.\n\n\
 EXAMPLES:\n\
   rano diff --old abc123 --new def456\n\
   rano diff --old morning-claude-audit-2026-01-20 --new afternoon-claude-audit-2026-01-20\n\
   rano diff --old abc123 --new def456 --threshold 25 --json\n\
+  rano diff --old abc123 --new def456 --old-root-pid 4100 --new-root-pid 5200\n\
   rano diff --old abc123 --new def456 --strict --json\n"
     );
 }
@@ -15467,8 +15506,14 @@ fn run_diff(args: DiffArgs) -> Result<(), String> {
     // Compute the diff
     let result = compute_session_diff(
         &conn,
-        &args.old_id,
-        &args.new_id,
+        &ReportFilter {
+            selection: args.old_selection,
+            ..ReportFilter::session(&args.old_id)
+        },
+        &ReportFilter {
+            selection: args.new_selection,
+            ..ReportFilter::session(&args.new_id)
+        },
         args.threshold_pct,
         args.strict,
     )?;
@@ -15490,8 +15535,8 @@ fn run_diff(args: DiffArgs) -> Result<(), String> {
 /// Compare stored observations and validate their session receipts in one snapshot.
 fn compute_session_diff(
     conn: &Connection,
-    old_id: &str,
-    new_id: &str,
+    old_filter: &ReportFilter,
+    new_filter: &ReportFilter,
     threshold_pct: f64,
     verify_retained_rows: bool,
 ) -> Result<DiffResult, String> {
@@ -15504,27 +15549,42 @@ fn compute_session_diff(
         .unchecked_transaction()
         .map_err(|error| format!("Failed to start diff snapshot: {error}"))?;
     let conn: &Connection = &snapshot;
-    let old_id = resolve_session_reference(conn, old_id)?;
-    let new_id = resolve_session_reference(conn, new_id)?;
+    let resolve_filter = |side: &str, filter: &ReportFilter| {
+        let reference = filter
+            .run_id
+            .as_deref()
+            .ok_or_else(|| format!("Missing {side} session reference"))?;
+        let run_id = resolve_session_reference(conn, reference)?;
+        filter
+            .selection
+            .validate_schema(conn)
+            .map_err(|error| format!("Cannot filter {side} session '{run_id}': {error}"))?;
+        Ok::<_, String>(ReportFilter {
+            run_id: Some(run_id),
+            since: filter.since.clone(),
+            until: filter.until.clone(),
+            selection: filter.selection.clone(),
+        })
+    };
+    let old_filter = resolve_filter("old", old_filter)?;
+    let new_filter = resolve_filter("new", new_filter)?;
+    let old_id = old_filter.run_id.as_deref().expect("resolved old session");
+    let new_id = new_filter.run_id.as_deref().expect("resolved new session");
     let session_quality = |side: &str, run_id: &str| {
         query_session_quality(conn, &ReportFilter::session(run_id), verify_retained_rows)
             .map_err(|error| format!("Failed to validate {side} session '{run_id}': {error}"))
     };
-    let old_quality = session_quality("old", &old_id)?;
-    let new_quality = session_quality("new", &new_id)?;
+    // Quality always describes the full sessions, including unselected owners.
+    let old_quality = session_quality("old", old_id)?;
+    let new_quality = session_quality("new", new_id)?;
 
-    // Get domain counts for each session
-    let old_domains = get_session_domain_counts(conn, &old_id)?;
-    let new_domains = get_session_domain_counts(conn, &new_id)?;
-    let remote_endpoints = compare_remote_endpoints(conn, &old_id, &new_id, threshold_pct)?;
-
-    // Get process names for each session
-    let old_processes = get_session_processes(conn, &old_id)?;
-    let new_processes = get_session_processes(conn, &new_id)?;
-
-    // Get provider counts for each session
-    let old_providers = get_session_provider_counts(conn, &old_id)?;
-    let new_providers = get_session_provider_counts(conn, &new_id)?;
+    let old_domains = get_session_domain_counts(conn, &old_filter)?;
+    let new_domains = get_session_domain_counts(conn, &new_filter)?;
+    let remote_endpoints = compare_remote_endpoints(conn, &old_filter, &new_filter, threshold_pct)?;
+    let old_processes = get_session_processes(conn, &old_filter)?;
+    let new_processes = get_session_processes(conn, &new_filter)?;
+    let old_providers = get_session_provider_counts(conn, &old_filter)?;
+    let new_providers = get_session_provider_counts(conn, &new_filter)?;
 
     // Compute domain diffs
     let old_domain_set: HashSet<&String> = old_domains.keys().collect();
@@ -15591,6 +15651,7 @@ fn compute_session_diff(
     }
 
     Ok(DiffResult {
+        selected_event_counts: [old_providers.values().sum(), new_providers.values().sum()],
         remote_endpoints,
         new_domains: added_domains,
         removed_domains,
@@ -15602,6 +15663,8 @@ fn compute_session_diff(
         new_run_id: new_id.to_string(),
         old_quality,
         new_quality,
+        old_selection: old_filter.selection,
+        new_selection: new_filter.selection,
     })
 }
 
@@ -15938,16 +16001,15 @@ fn visit_peer_openings(
 /// directional only in the socket-table sense: accepted connections count too.
 fn compare_remote_endpoints(
     conn: &Connection,
-    old_id: &str,
-    new_id: &str,
+    old_filter: &ReportFilter,
+    new_filter: &ReportFilter,
     threshold_pct: f64,
 ) -> Result<Option<EndpointDiff>, String> {
     let mut counts = BTreeMap::new();
     let mut attributed = BTreeMap::new();
     let mut diff = EndpointDiff::default();
-    for (side, run_id) in [old_id, new_id].into_iter().enumerate() {
-        let filter = ReportFilter::session(run_id);
-        let Some(excluded) = visit_peer_openings(conn, &filter, |key, count| {
+    for (side, filter) in [old_filter, new_filter].into_iter().enumerate() {
+        let Some(excluded) = visit_peer_openings(conn, filter, |key, count| {
             counts.entry((key.proto, key.peer)).or_insert([0_i64; 2])[side] += count;
             attributed.entry(key).or_insert([0_i64; 2])[side] += count;
         })?
@@ -16097,19 +16159,22 @@ fn resolve_session_reference(conn: &Connection, reference: &str) -> Result<Strin
 
 fn get_session_domain_counts(
     conn: &Connection,
-    run_id: &str,
+    filter: &ReportFilter,
 ) -> Result<HashMap<String, i64>, String> {
     let endpoint = report_endpoint_predicate(conn)?;
-    let sql = format!(
-        "SELECT domain,COUNT(*) FROM events WHERE run_id = ? COLLATE BINARY AND domain IS NOT NULL \
-         AND domain NOT IN ('','unknown') AND ({endpoint}) GROUP BY domain"
+    let mut sql = format!(
+        "SELECT domain,COUNT(*) FROM events WHERE domain IS NOT NULL \
+         AND domain NOT IN ('','unknown') AND ({endpoint})"
     );
+    let mut params = Vec::new();
+    append_report_filter(&mut sql, &mut params, filter);
+    sql.push_str(" GROUP BY domain");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
     let rows = stmt
-        .query_map([run_id], |row| {
+        .query_map(rusqlite::params_from_iter(params), |row| {
             let domain: String = row.get(0)?;
             let count: i64 = row.get(1)?;
             Ok((domain, count))
@@ -16124,15 +16189,21 @@ fn get_session_domain_counts(
     Ok(result)
 }
 
-fn get_session_processes(conn: &Connection, run_id: &str) -> Result<HashSet<String>, String> {
-    let sql =
-        "SELECT DISTINCT COALESCE(comm, 'unknown') FROM events WHERE run_id = ? COLLATE BINARY";
+fn get_session_processes(
+    conn: &Connection,
+    filter: &ReportFilter,
+) -> Result<HashSet<String>, String> {
+    let mut sql = "SELECT DISTINCT COALESCE(comm, 'unknown') FROM events WHERE 1=1".to_string();
+    let mut params = Vec::new();
+    append_report_filter(&mut sql, &mut params, filter);
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
     let rows = stmt
-        .query_map([run_id], |row| row.get::<_, String>(0))
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(|e| format!("Failed to query processes: {}", e))?;
 
     let mut result = HashSet::new();
@@ -16147,17 +16218,21 @@ fn get_session_processes(conn: &Connection, run_id: &str) -> Result<HashSet<Stri
 
 fn get_session_provider_counts(
     conn: &Connection,
-    run_id: &str,
+    filter: &ReportFilter,
 ) -> Result<HashMap<String, i64>, String> {
     // Imported archives may use both NULL and the explicit unknown label.
     // Aggregate their canonical label together before collecting keyed counts.
-    let sql = "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events WHERE run_id = ? COLLATE BINARY GROUP BY COALESCE(provider, 'unknown')";
+    let mut sql =
+        "SELECT COALESCE(provider, 'unknown'), COUNT(*) FROM events WHERE 1=1".to_string();
+    let mut params = Vec::new();
+    append_report_filter(&mut sql, &mut params, filter);
+    sql.push_str(" GROUP BY COALESCE(provider, 'unknown')");
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
     let rows = stmt
-        .query_map([run_id], |row| {
+        .query_map(rusqlite::params_from_iter(params), |row| {
             let provider: String = row.get(0)?;
             let count: i64 = row.get(1)?;
             Ok((provider, count))
@@ -16187,6 +16262,16 @@ fn output_diff_pretty(result: &DiffResult, color_enabled: bool) -> Result<(), St
         display_text(&result.old_run_id),
         display_text(&result.new_run_id)
     );
+    if !result.old_selection.is_empty() || !result.new_selection.is_empty() {
+        println!(
+            "Selected events\n  old = {} ({} stored rows)\n  new = {} ({} stored rows)\n\
+             Quality below covers each complete session.\n",
+            result.old_selection.json(),
+            result.selected_event_counts[0],
+            result.new_selection.json(),
+            result.selected_event_counts[1],
+        );
+    }
     println!(
         "{}Old session quality:{}\n{}",
         bold,
@@ -16391,6 +16476,15 @@ fn output_diff_json(result: &DiffResult) -> Result<(), String> {
         escape_json(&result.new_run_id)
     ));
     json.push_str("  \"basis\": \"stored_observations\",\n");
+    if !result.old_selection.is_empty() || !result.new_selection.is_empty() {
+        json.push_str(&format!(
+            "  \"metric_scope\": \"selected_events\",\n  \"event_filters\": {{\"old\": {}, \"new\": {}}},\n  \"selected_event_counts\": {{\"old\": {}, \"new\": {}}},\n",
+            result.old_selection.json(),
+            result.new_selection.json(),
+            result.selected_event_counts[0],
+            result.selected_event_counts[1],
+        ));
+    }
     json.push_str(&format!(
         "  \"quality\": {{\"old\": {}, \"new\": {}}},\n",
         result.old_quality.json(),
@@ -24580,13 +24674,15 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn partial_descriptor_scan_admits_positive_sockets_but_not_uncertain_attribution() {
+        // A fixture workload must never equal the observer's real PID.
+        let fixture_pid = if std::process::id() == 42 { 44 } else { 42 };
         let process = tempfile::tempdir().unwrap().keep();
-        fs::write(process.join("status"), "Tgid:\t42\n").unwrap();
-        task_socket_fixture(&process, 42, "net:[same]", Some(&[500, 501]));
+        fs::write(process.join("status"), format!("Tgid:\t{fixture_pid}\n")).unwrap();
+        task_socket_fixture(&process, fixture_pid, "net:[same]", Some(&[500, 501]));
         task_socket_fixture(&process, 43, "net:[same]", None);
         let (inodes, errors) = scan_process_task_inodes(
             &process,
-            42,
+            fixture_pid,
             &Ok(PathBuf::from("net:[same]")),
             read_task_stat,
         );
@@ -24596,12 +24692,12 @@ mod tests {
             "the inaccessible task is still a failed poll"
         );
 
-        let mut snapshot = topology_fixture(&[(42, 0, 100, "claude")]);
+        let mut snapshot = topology_fixture(&[(fixture_pid, 0, 100, "claude")]);
         classify_fixture(&mut snapshot, &ProviderMatcher::default());
-        let targets = HashSet::from([42]);
-        let roots = monitored_roots(&[42], true, &snapshot, &HashSet::new());
+        let targets = HashSet::from([fixture_pid]);
+        let roots = monitored_roots(&[fixture_pid], true, &snapshot, &HashSet::new());
         let metadata = resolve_provider_meta(&roots, &snapshot);
-        let identity = snapshot.stat[&42].identity;
+        let identity = snapshot.stat[&fixture_pid].identity;
         let identities = [(identity, identity, Some(identity))];
         let unattributable: HashSet<_> = unobservable_processes(
             identities.into_iter(),
@@ -24615,7 +24711,7 @@ mod tests {
         .map(|(pid, _)| pid)
         .collect();
         assert!(unattributable.is_empty());
-        let incomplete = HashSet::from([42]);
+        let incomplete = HashSet::from([fixture_pid]);
         let entry = NetEntry {
             local_ip: "127.0.0.1".parse().unwrap(),
             local_port: 40000,
@@ -24663,7 +24759,7 @@ mod tests {
         admitted.sort_unstable();
         assert_eq!(admitted, [500, 501]);
 
-        snapshot.unreadable_arguments.insert(42);
+        snapshot.unreadable_arguments.insert(fixture_pid);
         let unattributable: HashSet<_> = unobservable_processes(
             identities.into_iter(),
             &snapshot,
@@ -24675,7 +24771,7 @@ mod tests {
         .into_iter()
         .map(|(pid, _)| pid)
         .collect();
-        assert_eq!(unattributable, HashSet::from([42]));
+        assert_eq!(unattributable, HashSet::from([fixture_pid]));
         assert!(
             observed_socket_attribution(
                 Proto::Tcp,
@@ -28558,7 +28654,16 @@ mod tests {
         let status = get_status_data(&conn).unwrap();
         assert_eq!(status.session_name.as_deref(), Some("empty-name"));
         assert_eq!((status.total, status.active), (0, 0));
-        assert!(compute_session_diff(&conn, "old-name", "empty-name", 10.0, false).is_ok());
+        assert!(
+            compute_session_diff(
+                &conn,
+                &ReportFilter::session("old-name"),
+                &ReportFilter::session("empty-name"),
+                10.0,
+                false,
+            )
+            .is_ok()
+        );
         assert!(resolve_session_reference(&conn, "missing").is_err());
         newer.run_id = "duplicate".to_string();
         insert_session(&mut conn, &newer).unwrap();
@@ -28764,16 +28869,31 @@ mod tests {
         assert_eq!(outcome.metadata_lost, 1);
         assert_eq!(outcome.observed, 0);
         for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(compute_session_diff(&conn, "old", "new", threshold, false).is_err());
+            assert!(
+                compute_session_diff(
+                    &conn,
+                    &ReportFilter::session("old"),
+                    &ReportFilter::session("new"),
+                    threshold,
+                    false,
+                )
+                .is_err()
+            );
         }
         let mut event = create_test_event("2026-01-01T00:00:00Z", "connect", Provider::Anthropic);
         event.run_id = "same".to_string();
         write_sqlite_batch(&mut conn, &[event]).unwrap();
         assert!(
-            compute_session_diff(&conn, "same", "same", 0.0, false)
-                .unwrap()
-                .changed_domains
-                .is_empty()
+            compute_session_diff(
+                &conn,
+                &ReportFilter::session("same"),
+                &ReportFilter::session("same"),
+                0.0,
+                false,
+            )
+            .unwrap()
+            .changed_domains
+            .is_empty()
         );
     }
 
@@ -28827,7 +28947,14 @@ mod tests {
                 },
             )
             .unwrap();
-        let result = compute_session_diff(&reader, "same", "same", 0.0, false).unwrap();
+        let result = compute_session_diff(
+            &reader,
+            &ReportFilter::session("same"),
+            &ReportFilter::session("same"),
+            0.0,
+            false,
+        )
+        .unwrap();
         writer_thread.join().unwrap();
         assert!(result.new_domains.is_empty(), "{:?}", result.new_domains);
         assert!(result.removed_domains.is_empty());
@@ -30100,7 +30227,11 @@ mod tests {
         );
         let providers = query_providers(&conn, &filter).unwrap();
         assert_eq!((providers[0].closes, providers[0].domains), (0, 0));
-        assert!(get_session_domain_counts(&conn, "a").unwrap().is_empty());
+        assert!(
+            get_session_domain_counts(&conn, &ReportFilter::session("a"))
+                .unwrap()
+                .is_empty()
+        );
         assert!(query_top_domains(&conn, &filter, 5).unwrap().is_empty());
         for sql in [
             "SELECT closes FROM provider_counts WHERE provider='unknown'",
@@ -37668,30 +37799,36 @@ mod tests {
 
     #[test]
     fn explicit_roots_missing_from_listing_keep_narrow_scope_and_ancestor_exclusions() {
+        // A fixture workload must never equal the observer's real PID.
+        let fixture_pid = if std::process::id() == 42 { 44 } else { 42 };
         let mut topology = topology_fixture(&[
             (1, 0, 1, "init"),
             (40, 1, 40, "leader"),
             (50, 1, 50, "unrelated"),
         ]);
         topology.meta.clear();
-        let unlisted = topology_fixture(&[(9, 1, 9, "launcher"), (42, 9, 42, "worker")]);
+        let unlisted = topology_fixture(&[(9, 1, 9, "launcher"), (fixture_pid, 9, 42, "worker")]);
         let mut stat_reads = HashSet::new();
-        populate_explicit_processes(&mut topology, &[42, 42, 0, 999], |pid, snapshot| {
-            assert!(stat_reads.insert(pid), "explicit identity sampled twice");
-            let stat = unlisted.stat.get(&pid)?.clone();
-            let parent = stat.ppid;
-            snapshot.stat.insert(pid, stat);
-            Some(parent)
-        });
-        assert_eq!(stat_reads, HashSet::from([9, 42, 999]));
+        populate_explicit_processes(
+            &mut topology,
+            &[fixture_pid, fixture_pid, 0, 999],
+            |pid, snapshot| {
+                assert!(stat_reads.insert(pid), "explicit identity sampled twice");
+                let stat = unlisted.stat.get(&pid)?.clone();
+                let parent = stat.ppid;
+                snapshot.stat.insert(pid, stat);
+                Some(parent)
+            },
+        );
+        assert_eq!(stat_reads, HashSet::from([9, fixture_pid, 999]));
         assert!(!topology.stat.contains_key(&999));
         let expected = topology.stat.clone();
         let mut argument_reads = HashSet::new();
-        let snapshot = populate_process_scope(topology, &[42], |pid, snapshot| {
+        let snapshot = populate_process_scope(topology, &[fixture_pid], |pid, snapshot| {
             assert!(argument_reads.insert(pid));
             let argv = match pid {
                 9 => vec!["launcher", "excluded-parent"],
-                42 => vec!["worker", "claude"],
+                candidate if candidate == fixture_pid => vec!["worker", "claude"],
                 _ => vec!["init"],
             }
             .into_iter()
@@ -37704,27 +37841,33 @@ mod tests {
                 snapshot,
             );
         });
-        assert_eq!(argument_reads, HashSet::from([1, 9, 42]));
+        assert_eq!(argument_reads, HashSet::from([1, 9, fixture_pid]));
         assert_eq!(snapshot.stat, expected);
-        let roots = find_root_pids(&[], &HashSet::new(), &[42], &snapshot);
-        assert_eq!(roots, [42]);
+        let roots = find_root_pids(&[], &HashSet::new(), &[fixture_pid], &snapshot);
+        assert_eq!(roots, [fixture_pid]);
         let monitored = monitored_roots(&roots, false, &snapshot, &HashSet::new());
-        assert_eq!(monitored, HashMap::from([(42, expected[&42].identity)]));
-        let meta = resolve_provider_meta(&monitored, &snapshot);
-        assert_eq!(meta[&42].provider, Provider::Anthropic);
-        assert_eq!(meta[&42].provider_origin, Some(expected[&42].identity));
         assert_eq!(
-            ancestry_identities(42, &snapshot),
-            [1, 9, 42].map(|pid| expected[&pid].identity)
+            monitored,
+            HashMap::from([(fixture_pid, expected[&fixture_pid].identity)])
+        );
+        let meta = resolve_provider_meta(&monitored, &snapshot);
+        assert_eq!(meta[&fixture_pid].provider, Provider::Anthropic);
+        assert_eq!(
+            meta[&fixture_pid].provider_origin,
+            Some(expected[&fixture_pid].identity)
+        );
+        assert_eq!(
+            ancestry_identities(fixture_pid, &snapshot),
+            [1, 9, fixture_pid].map(|pid| expected[&pid].identity)
         );
         let excluded = excluded_processes(&["excluded-parent".to_string()], &snapshot);
-        assert!(find_root_pids(&[], &excluded, &[42], &snapshot).is_empty());
+        assert!(find_root_pids(&[], &excluded, &[fixture_pid], &snapshot).is_empty());
 
         let mut failed = ProcessSnapshot {
             enumeration_error: Some("process table unavailable".to_string()),
             ..ProcessSnapshot::default()
         };
-        populate_explicit_processes(&mut failed, &[42], |_, _| {
+        populate_explicit_processes(&mut failed, &[fixture_pid], |_, _| {
             panic!("explicit roots must not hide failed process enumeration")
         });
         assert_eq!(
@@ -40053,14 +40196,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            get_session_provider_counts(&conn, "old").unwrap(),
+            get_session_provider_counts(&conn, &ReportFilter::session("old")).unwrap(),
             HashMap::from([("unknown".to_string(), 4), ("anthropic".to_string(), 1)])
         );
         assert_eq!(
-            get_session_provider_counts(&conn, "new").unwrap(),
+            get_session_provider_counts(&conn, &ReportFilter::session("new")).unwrap(),
             HashMap::from([("unknown".to_string(), 2), ("anthropic".to_string(), 1)])
         );
-        let comparison = compute_session_diff(&conn, "old", "new", 0.0, false).unwrap();
+        let comparison = compute_session_diff(
+            &conn,
+            &ReportFilter::session("old"),
+            &ReportFilter::session("new"),
+            0.0,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             comparison.provider_changes,
             HashMap::from([("unknown".to_string(), (4, 2))])
@@ -40069,10 +40219,16 @@ mod tests {
         assert!(comparison.removed_domains.is_empty());
         assert!(comparison.changed_domains.is_empty());
         assert!(
-            compute_session_diff(&conn, "old", "old", 0.0, false)
-                .unwrap()
-                .provider_changes
-                .is_empty()
+            compute_session_diff(
+                &conn,
+                &ReportFilter::session("old"),
+                &ReportFilter::session("old"),
+                0.0,
+                false,
+            )
+            .unwrap()
+            .provider_changes
+            .is_empty()
         );
     }
 
@@ -40102,7 +40258,14 @@ mod tests {
              ('2026-01-01T00:01:00Z','events-only','connect','anthropic','claude','1.1.1.1',443,'api.example.test');",
         )
         .unwrap();
-        let comparison = compute_session_diff(&conn, "healthy", "lost", 0.0, false).unwrap();
+        let comparison = compute_session_diff(
+            &conn,
+            &ReportFilter::session("healthy"),
+            &ReportFilter::session("lost"),
+            0.0,
+            false,
+        )
+        .unwrap();
         assert_eq!(comparison.removed_domains, ["api.example.test"]);
         assert_eq!(comparison.removed_processes, ["claude"]);
         assert_eq!(comparison.provider_changes["anthropic"], (1, 0));
@@ -40110,7 +40273,14 @@ mod tests {
         assert_eq!(comparison.new_quality.degraded_sessions, 1);
         assert_eq!(comparison.new_quality.unknown_sessions, 0);
         for (old, new) in [("healthy", "empty"), ("empty", "healthy")] {
-            let comparison = compute_session_diff(&conn, old, new, 0.0, true).unwrap();
+            let comparison = compute_session_diff(
+                &conn,
+                &ReportFilter::session(old),
+                &ReportFilter::session(new),
+                0.0,
+                true,
+            )
+            .unwrap();
             require_strict_diff_quality(&comparison).unwrap();
         }
         for (run_id, state) in [
@@ -40128,7 +40298,14 @@ mod tests {
                 } else {
                     ("healthy", run_id)
                 };
-                let comparison = compute_session_diff(&conn, old, new, 0.0, true).unwrap();
+                let comparison = compute_session_diff(
+                    &conn,
+                    &ReportFilter::session(old),
+                    &ReportFilter::session(new),
+                    0.0,
+                    true,
+                )
+                .unwrap();
                 let quality = if side == "old" {
                     &comparison.old_quality
                 } else {
@@ -40181,7 +40358,14 @@ mod tests {
                 } else {
                     ("healthy", "corrupt")
                 };
-                let error = compute_session_diff(&conn, old, new, 0.0, false).unwrap_err();
+                let error = compute_session_diff(
+                    &conn,
+                    &ReportFilter::session(old),
+                    &ReportFilter::session(new),
+                    0.0,
+                    false,
+                )
+                .unwrap_err();
                 assert!(
                     error.contains(&format!("Failed to validate {side} session 'corrupt'")),
                     "{error}"
@@ -40202,7 +40386,14 @@ mod tests {
             ('t','new','connect','openai','agent','tcp','192.0.2.4',8443,NULL),
             ('t','new','connect','openai','agent','udp','2001:db8::1',53,'unknown');",
         ).unwrap();
-        let diff = compute_session_diff(&conn, "old", "new", 100.0, false).unwrap();
+        let diff = compute_session_diff(
+            &conn,
+            &ReportFilter::session("old"),
+            &ReportFilter::session("new"),
+            100.0,
+            false,
+        )
+        .unwrap();
         assert!(diff.new_domains.is_empty() && diff.removed_domains.is_empty());
         assert!(diff.provider_changes.is_empty());
         assert!(diff.new_processes.is_empty() && diff.removed_processes.is_empty());
@@ -40242,7 +40433,14 @@ mod tests {
              ('t','new','connect','openai','agent',4,'tcp','192.0.2.4',443);",
         )
         .unwrap();
-        let diff = compute_session_diff(&conn, "old", "new", 100.0, false).unwrap();
+        let diff = compute_session_diff(
+            &conn,
+            &ReportFilter::session("old"),
+            &ReportFilter::session("new"),
+            100.0,
+            false,
+        )
+        .unwrap();
         assert!(diff.provider_changes.is_empty());
         assert!(diff.new_processes.is_empty() && diff.removed_processes.is_empty());
         let peers = diff.remote_endpoints.unwrap();
@@ -40290,9 +40488,14 @@ mod tests {
         )
         .unwrap();
         let compare = |threshold| {
-            compare_remote_endpoints(&conn, "old", "new", threshold)
-                .unwrap()
-                .unwrap()
+            compare_remote_endpoints(
+                &conn,
+                &ReportFilter::session("old"),
+                &ReportFilter::session("new"),
+                threshold,
+            )
+            .unwrap()
+            .unwrap()
         };
         let diff = compare(50.0);
         assert!(diff.changes.is_empty());
@@ -40309,9 +40512,14 @@ mod tests {
         conn.execute_batch("CREATE TABLE events(run_id TEXT COLLATE NOCASE,event TEXT);")
             .unwrap();
         assert!(
-            compare_remote_endpoints(&conn, "A", "a", 0.0)
-                .unwrap()
-                .is_none()
+            compare_remote_endpoints(
+                &conn,
+                &ReportFilter::session("A"),
+                &ReportFilter::session("a"),
+                0.0,
+            )
+            .unwrap()
+            .is_none()
         );
         conn.execute_batch(
             "ALTER TABLE events ADD COLUMN proto TEXT;
@@ -40336,9 +40544,14 @@ mod tests {
         )
         .unwrap();
         let compare = |threshold| {
-            compare_remote_endpoints(&conn, "A", "a", threshold)
-                .unwrap()
-                .unwrap()
+            compare_remote_endpoints(
+                &conn,
+                &ReportFilter::session("A"),
+                &ReportFilter::session("a"),
+                threshold,
+            )
+            .unwrap()
+            .unwrap()
         };
         let diff = compare(50.0);
         assert_eq!(diff.unclassified, [2, 3]);
@@ -40356,9 +40569,14 @@ mod tests {
             }]
         );
         assert!(compare(50.01).changes.is_empty());
-        let same = compare_remote_endpoints(&conn, "A", "A", 0.0)
-            .unwrap()
-            .unwrap();
+        let same = compare_remote_endpoints(
+            &conn,
+            &ReportFilter::session("A"),
+            &ReportFilter::session("A"),
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(same.unclassified, [2, 2]);
         assert!(same.changes.is_empty());
     }
@@ -40366,6 +40584,9 @@ mod tests {
     #[test]
     fn test_diff_result_empty() {
         let result = DiffResult {
+            old_selection: HistorySelection::default(),
+            new_selection: HistorySelection::default(),
+            selected_event_counts: [0, 0],
             remote_endpoints: None,
             new_domains: vec![],
             removed_domains: vec![],
@@ -40394,6 +40615,9 @@ mod tests {
         provider_changes.insert("openai".to_string(), (5, 3));
 
         let result = DiffResult {
+            old_selection: HistorySelection::default(),
+            new_selection: HistorySelection::default(),
+            selected_event_counts: [0, 0],
             remote_endpoints: None,
             new_domains: vec!["new.example.com".to_string()],
             removed_domains: vec!["old.example.com".to_string()],
@@ -40428,6 +40652,9 @@ mod tests {
     #[test]
     fn test_diff_result_run_ids() {
         let result = DiffResult {
+            old_selection: HistorySelection::default(),
+            new_selection: HistorySelection::default(),
+            selected_event_counts: [0, 0],
             remote_endpoints: None,
             new_domains: vec![],
             removed_domains: vec![],
@@ -40478,6 +40705,189 @@ mod tests {
         assert!((args.threshold_pct - 25.0).abs() < f64::EPSILON);
         assert!(args.json);
         assert!(args.strict);
+    }
+
+    #[test]
+    fn diff_selectors_parse_each_side_and_keep_option_looking_values_literal() {
+        let args = parse_diff_args(&[
+            "--old".into(),
+            "--help".into(),
+            "--new".into(),
+            "--version".into(),
+            "--old-pid".into(),
+            "11".into(),
+            "--old-pid".into(),
+            "11".into(),
+            "--new-pid".into(),
+            "22".into(),
+            "--old-root-pid".into(),
+            "10".into(),
+            "--new-root-pid".into(),
+            "20".into(),
+            "--old-process".into(),
+            "11:100".into(),
+            "--old-process".into(),
+            "00011:00100".into(),
+            "--old-process".into(),
+            "11:101".into(),
+            "--new-process".into(),
+            "22:18446744073709551615".into(),
+            "--old-root-process".into(),
+            "10:0".into(),
+            "--new-root-process".into(),
+            "20:200".into(),
+            "--old-observation-id".into(),
+            "--help".into(),
+            "--new-observation-id".into(),
+            "--version".into(),
+        ])
+        .unwrap();
+        assert_eq!(args.old_id, "--help");
+        assert_eq!(args.new_id, "--version");
+        assert_eq!(args.old_selection.pids, [11]);
+        assert_eq!(args.new_selection.pids, [22]);
+        assert_eq!(args.old_selection.root_pids, [10]);
+        assert_eq!(args.new_selection.root_pids, [20]);
+        assert_eq!(
+            args.old_selection.processes,
+            [
+                ProcessIdentity {
+                    pid: 11,
+                    start_time: 100,
+                },
+                ProcessIdentity {
+                    pid: 11,
+                    start_time: 101,
+                },
+            ]
+        );
+        assert_eq!(
+            args.new_selection.processes,
+            [ProcessIdentity {
+                pid: 22,
+                start_time: u64::MAX,
+            }]
+        );
+        assert_eq!(
+            args.old_selection.root_processes,
+            [ProcessIdentity {
+                pid: 10,
+                start_time: 0,
+            }]
+        );
+        assert_eq!(
+            args.new_selection.root_processes,
+            [ProcessIdentity {
+                pid: 20,
+                start_time: 200,
+            }]
+        );
+        assert_eq!(args.old_selection.observation_ids, ["--help"]);
+        assert_eq!(args.new_selection.observation_ids, ["--version"]);
+        for side in ["old", "new"] {
+            for selector in ["pid", "root-pid"] {
+                for value in ["0", "-1", "4294967296", "1.5", ""] {
+                    let flag = format!("--{side}-{selector}");
+                    let error = parse_diff_args(&[
+                        "--old".into(),
+                        "a".into(),
+                        "--new".into(),
+                        "b".into(),
+                        flag.clone(),
+                        value.into(),
+                    ])
+                    .unwrap_err();
+                    assert!(error.contains(&flag), "{error}");
+                    assert!(error.contains("1..=4294967295"), "{error}");
+                }
+            }
+            for selector in ["process", "root-process"] {
+                for value in ["11", "0:1", "11:-1", "11:18446744073709551616", "11:1:2"] {
+                    let flag = format!("--{side}-{selector}");
+                    let error = parse_diff_args(&[
+                        "--old".into(),
+                        "a".into(),
+                        "--new".into(),
+                        "b".into(),
+                        flag.clone(),
+                        value.into(),
+                    ])
+                    .unwrap_err();
+                    assert!(error.contains(&flag), "{error}");
+                    assert!(error.contains("PID:START_TICKS"), "{error}");
+                }
+            }
+            assert!(
+                parse_diff_args(&[
+                    "--old".into(),
+                    "a".into(),
+                    "--new".into(),
+                    "b".into(),
+                    format!("--{side}-observation-id"),
+                    " ".into(),
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn diff_selections_isolate_corresponding_trees_when_session_peer_totals_agree() {
+        let conn = setup_test_db();
+        for (run, episode, pid, root, domain, peer) in [
+            ("old", "kept", 11, 10, "old.test", "192.0.2.1"),
+            ("old", "noise", 91, 90, "shared.test", "192.0.2.2"),
+            ("new", "kept", 22, 20, "new.test", "192.0.2.2"),
+            ("new", "noise", 91, 90, "shared.test", "192.0.2.1"),
+        ] {
+            conn.execute(
+                "INSERT INTO events(ts,run_id,event,provider,pid,comm,proto,remote_ip,remote_port,domain,ownership_json,observation_id)
+                 VALUES ('2026-01-01T00:00:01Z',?1,'connect','anthropic',?2,'worker','tcp',?3,443,?4,?5,?6)",
+                rusqlite::params![run, pid, peer, domain, format!(r#"{{"root_pid":{root}}}"#), episode],
+            ).unwrap();
+        }
+        let mut old = ReportFilter::session("old");
+        let mut new = ReportFilter::session("new");
+        let whole = compute_session_diff(&conn, &old, &new, 0.0, false).unwrap();
+        assert!(whole.remote_endpoints.unwrap().changes.is_empty());
+        assert_eq!(whole.selected_event_counts, [2, 2]);
+
+        old.selection.root_pids = vec![10];
+        new.selection.root_pids = vec![20];
+        let focused = compute_session_diff(&conn, &old, &new, 0.0, false).unwrap();
+        assert_eq!(focused.selected_event_counts, [1, 1]);
+        assert_eq!(focused.removed_domains, ["old.test"]);
+        assert_eq!(focused.new_domains, ["new.test"]);
+        let peers = focused.remote_endpoints.unwrap();
+        assert_eq!(peers.changes.len(), 2);
+        assert_eq!(
+            (peers.changes[0].old_count, peers.changes[0].new_count),
+            (1, 0)
+        );
+        assert_eq!(
+            (peers.changes[1].old_count, peers.changes[1].new_count),
+            (0, 1)
+        );
+        assert_eq!(peers.attribution_changes.len(), 2);
+        assert_eq!(focused.old_quality.json(), whole.old_quality.json());
+        assert_eq!(focused.new_quality.json(), whole.new_quality.json());
+
+        old.selection.pids = vec![91];
+        new.selection.pids = vec![91];
+        let empty = compute_session_diff(&conn, &old, &new, 0.0, false).unwrap();
+        assert_eq!(empty.selected_event_counts, [0, 0]);
+        assert!(empty.remote_endpoints.unwrap().changes.is_empty());
+        assert!(empty.new_domains.is_empty() && empty.removed_domains.is_empty());
+        assert_eq!(empty.old_quality.json(), whole.old_quality.json());
+        old.selection.pids.push(11);
+        new.selection.pids.push(22);
+        old.selection.observation_ids = vec!["kept".into()];
+        new.selection.observation_ids = vec!["kept".into()];
+        let exact = compute_session_diff(&conn, &old, &new, 0.0, false).unwrap();
+        assert_eq!(exact.selected_event_counts, [1, 1]);
+        new.selection.observation_ids = vec!["Kept".into()];
+        let exact = compute_session_diff(&conn, &old, &new, 0.0, false).unwrap();
+        assert_eq!(exact.selected_event_counts, [1, 0]);
     }
 
     // Session name generation tests
@@ -42367,10 +42777,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            get_session_domain_counts(&conn, "old").unwrap(),
+            get_session_domain_counts(&conn, &ReportFilter::session("old")).unwrap(),
             HashMap::from([("stable.test".to_string(), 2)])
         );
-        let comparison = compute_session_diff(&conn, "old", "new", 0.0, false).unwrap();
+        let comparison = compute_session_diff(
+            &conn,
+            &ReportFilter::session("old"),
+            &ReportFilter::session("new"),
+            0.0,
+            false,
+        )
+        .unwrap();
         assert_eq!(comparison.new_domains, ["new.test"]);
         assert!(comparison.removed_domains.is_empty());
         assert!(comparison.changed_domains.is_empty());
