@@ -1,4 +1,5 @@
-> **As-built note (updated 2026-12-01):** Capture filters UDP/TCP 53 and TCP 443.
+> **As-built note (updated 2026-12-13):** Capture filters UDP/TCP 53 and the
+> configured TLS TCP ports (443 by default).
 > Ethernet, Linux cooked SLL and SLL2 with up to two VLAN tags, BSD NULL/LOOP,
 > and headerless RAW/IPV4/IPV6 are supported. Other datalink types refuse with
 > fallback. Explicit `--pcap-interface any`
@@ -8,7 +9,7 @@
 > configured cap bound DNS candidates plus flow records. DNS ambiguity is
 > explicit host-IP evidence; SNI uses the complete tuple, observed inode and
 > original capture time. Late associations correct the original SQLite row and
-> emit separate live/file metadata updates. Unused TTL/SNI-port tuning flags,
+> emit separate live/file metadata updates. Unused TTL tuning flags,
 > unbounded stream reassembly, encrypted DNS and ECH inner names remain outside
 > the implemented scope. The implementation graph's independent proofs stay open.
 
@@ -417,10 +418,18 @@ NAT64 addresses remain distinct.
 - Implementation: UDP and complete length-prefixed TCP DNS messages are parsed
 
 ### TLS SNI
-- **TCP port 443**: Standard HTTPS
-- **TCP other ports**: Not selected; `--pcap-sni-ports` is not implemented
+- **TCP port 443**: Selected by default for standard HTTPS
+- **TCP other ports**: Select with `--pcap-sni-ports 443,8443,9443`
 - Implementation: Complete visible ClientHello across bounded consecutive TLS
   records, with SYN-anchored ordered assembly and bounded first-epoch reordering
+
+The configured list replaces the default; include 443 to continue capturing
+standard HTTPS alongside another TLS endpoint. It applies to both live capture
+and offline replay. Both directions are selected so peer handshake and ACK
+checks remain available, while SNI evidence keeps the actual destination port
+in its full flow tuple. UDP is never treated as TLS, and DNS on port 53 retains
+its separate decoder. This does not add QUIC decoding, decrypt encrypted
+ClientHello names, or negotiate TLS upgrades in cleartext protocols.
 
 ## Integration with Main Loop
 
@@ -495,10 +504,18 @@ fn start_pcap_capture(_args: &MonitorArgs) -> Option<PcapHandle> {
 |------|---------|-------------|
 | `--domain-mode pcap` | - | Enable pcap capture mode |
 | `--pcap-interface <if>` | auto | Network interface to capture |
+| `--pcap-sni-ports <ports>` | 443 | Comma-separated TLS TCP destination ports; 1 to 64 unique ports |
 | `--pcap-cache-max <n>` | 10000 | Cache cap across DNS candidates and flow records; minimum 100 |
 
-The initial design proposed `--pcap-dns-ttl`, `--pcap-sni-ttl` and
-`--pcap-sni-ports`. They remain unimplemented and are not accepted CLI options.
+The `pcap_sni_ports` config/preset key uses the same comma-separated list as
+the CLI. Values are sorted and deduplicated. Empty lists, empty elements,
+non-decimal values, zero, values above 65535, reserved DNS port 53, and more
+than 64 unique ports are rejected before capture starts. This also bounds
+the generated packet filter. Validation and `config show` work in builds
+without pcap support.
+
+The initial design proposed `--pcap-dns-ttl` and `--pcap-sni-ttl`.
+They remain unimplemented and are not accepted CLI options.
 DNS TTL comes from captured answers with a 300-second cap; SNI cache TTL is
 600 seconds. The `pcap` feature must be enabled when building. Live capture
 uses Linux procfs socket observations and suitable capture privileges; an

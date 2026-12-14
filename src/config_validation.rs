@@ -42,6 +42,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "db_queue_max",
     "pcap_interface",
     "pcap_cache_max",
+    "pcap_sni_ports",
     "stats_interval_ms",
     "stats_width",
     "stats_top",
@@ -749,7 +750,9 @@ unknown_provider = ["test"]
     }
     #[test]
     fn test_validate_config_file_pcap_knobs() {
-        let good = write_temp_file("pcap_interface=lo\npcap_cache_max=250\n");
+        let good = write_temp_file(
+            "pcap_interface=lo\npcap_cache_max=250\npcap_sni_ports=8443,443,8443\n",
+        );
         let result = validate_config_file(good.path());
         assert!(
             result.is_valid(),
@@ -780,6 +783,16 @@ unknown_provider = ["test"]
                 .iter()
                 .any(|e| e.message.contains("'pcap_interface'"))
         );
+
+        for value in ["0", "53", "65536", "443,,8443", "https"] {
+            let file = write_temp_file(&format!("pcap_sni_ports={value}\n"));
+            let result = validate_config_file(file.path());
+            assert!(!result.is_valid(), "invalid SNI ports accepted: {value}");
+            assert!(
+                result.warnings.is_empty(),
+                "SNI ports must be a recognized key"
+            );
+        }
     }
 
     #[test]

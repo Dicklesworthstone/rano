@@ -731,6 +731,9 @@ fn apply_config_value(key: &str, value: &str, args: &mut MonitorArgs) -> Result<
             "pcap_interface" => {
                 set_pcap_interface(args, value, "pcap_interface / --pcap-interface")?
             }
+            "pcap_sni_ports" => {
+                args.pcap_sni_ports = pcap_capture::parse_sni_ports(value)?;
+            }
             "stats_interval_ms" => args.stats_interval_ms = parse_u64(value, "stats_interval_ms")?,
             "stats_width" => {
                 args.stats_width = parse_usize(value, "stats_width")?;
@@ -888,6 +891,8 @@ struct MonitorArgs {
     pcap_interface: Option<String>,
     /// pcap DNS/SNI cache cap (--pcap-cache-max); None uses built-in default
     pcap_cache_max: Option<usize>,
+    /// TCP server ports selected for TLS SNI capture, sorted and deduplicated.
+    pcap_sni_ports: Vec<u16>,
     stats_interval_ms: u64,
     stats_width: usize,
     stats_width_set: bool,
@@ -1240,6 +1245,7 @@ impl Default for MonitorArgs {
             redact_cmdline: RedactMode::Off,
             pcap_interface: None,
             pcap_cache_max: None,
+            pcap_sni_ports: pcap_capture::DEFAULT_SNI_PORTS.to_vec(),
         }
     }
 }
@@ -5074,6 +5080,12 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
                 apply_config_value("pcap_interface", value, &mut args)?;
                 i += 1;
             }
+            "--pcap-sni-ports" => {
+                i += 1;
+                let value = require_value(argv, i, "--pcap-sni-ports")?;
+                apply_config_value("pcap_sni_ports", value, &mut args)?;
+                i += 1;
+            }
             "--stats-top" => {
                 i += 1;
                 let value = require_value(argv, i, "--stats-top")?;
@@ -5755,6 +5767,7 @@ fn set_pcap_interface(args: &mut MonitorArgs, value: &str, source: &str) -> Resu
 fn pcap_options_from_args(args: &MonitorArgs) -> pcap_capture::PcapOptions {
     pcap_capture::PcapOptions {
         interface: args.pcap_interface.clone(),
+        sni_ports: args.pcap_sni_ports.clone(),
     }
 }
 
@@ -6379,6 +6392,7 @@ OPTIONS:\n\
   --pcap                    Force pcap mode (falls back with warning)\n\
   --pcap-interface <name>   Capture interface for pcap mode (default: auto)\n\
   --pcap-cache-max <n>      DNS/SNI cache cap, >= 100 (default: 10000)\n\
+  --pcap-sni-ports <ports>  Comma-separated TLS server ports (default: 443; max 64)\n\
   --no-dns                  Disable PTR lookups\n\
   --include-udp             Include UDP sockets (default: true)\n\
   --no-udp                  Disable UDP sockets\n\
@@ -13079,6 +13093,17 @@ fn effective_config_values(args: &MonitorArgs) -> BTreeMap<&'static str, String>
             args.pcap_cache_max
                 .unwrap_or(pcap_capture::DEFAULT_CACHE_MAX_ENTRIES)
                 .to_string(),
+        ),
+        (
+            "pcap_sni_ports",
+            format!(
+                "[{}]",
+                args.pcap_sni_ports
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
         ),
         ("stats_interval_ms", args.stats_interval_ms.to_string()),
         ("stats_width", args.stats_width.to_string()),
@@ -32211,6 +32236,7 @@ mod tests {
         assert_eq!(values["include_udp"], "true");
         assert_eq!(values["stats_view"], "[\"provider\"]");
         assert_eq!(values["pcap_cache_max"], "10000");
+        assert_eq!(values["pcap_sni_ports"], "[443]");
         args.patterns = vec![
             "claude --password multi word secret".to_string(),
             "  two  spaces \t".to_string(),
@@ -35334,10 +35360,63 @@ mod tests {
             "250".to_string(),
             "--pcap-interface".to_string(),
             "lo".to_string(),
+            "--pcap-sni-ports".to_string(),
+            "8443,443,8443, 9443".to_string(),
         ])
         .expect("valid pcap knobs must parse");
         assert_eq!(args.pcap_cache_max, Some(250));
         assert_eq!(args.pcap_interface.as_deref(), Some("lo"));
+        assert_eq!(args.pcap_sni_ports, [443, 8443, 9443]);
+    }
+
+    #[test]
+    fn pcap_sni_ports_validate_consistently_and_replace_prior_sources() {
+        for value in [
+            "",
+            "0",
+            "53",
+            "443,53",
+            "65536",
+            "443,",
+            ",443",
+            "443,,8443",
+            "https",
+        ] {
+            assert!(
+                load_monitor_args(&[
+                    "--no-config".to_string(),
+                    "--pcap-sni-ports".to_string(),
+                    value.to_string(),
+                ])
+                .is_err(),
+                "invalid CLI list {value:?}"
+            );
+            assert!(
+                apply_config_value("pcap_sni_ports", value, &mut MonitorArgs::default()).is_err(),
+                "invalid config list {value:?}"
+            );
+        }
+        let config = NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), "pcap_sni_ports=9443,443,9443\n").unwrap();
+        let mut options = vec![
+            "--config".to_string(),
+            config.path().to_string_lossy().into_owned(),
+        ];
+        let from_file = load_monitor_args(&options).unwrap();
+        assert_eq!(from_file.pcap_sni_ports, [443, 9443]);
+        options.extend(["--pcap-sni-ports".to_string(), "8443,65535".to_string()]);
+        let overridden = load_monitor_args(&options).unwrap();
+        assert_eq!(overridden.pcap_sni_ports, [8443, 65535]);
+        assert_eq!(
+            effective_config_values(&overridden)["pcap_sni_ports"],
+            "[8443,65535]"
+        );
+        let capture = pcap_options_from_args(&overridden);
+        assert_eq!(capture.sni_ports, [8443, 65535]);
+        assert_eq!(
+            pcap_options_from_args(&MonitorArgs::default()).sni_ports,
+            [443]
+        );
     }
 
     #[test]
@@ -35358,10 +35437,13 @@ mod tests {
             "eth9".to_string(),
             "--pcap-cache-max".to_string(),
             "1000".to_string(),
+            "--pcap-sni-ports".to_string(),
+            "8443,443".to_string(),
         ])
         .expect("valid knobs must parse");
         let opts = pcap_options_from_args(&args);
         assert_eq!(opts.interface.as_deref(), Some("eth9"));
+        assert_eq!(opts.sni_ports, [443, 8443]);
 
         // Default stays None so the libpcap default device applies.
         assert!(

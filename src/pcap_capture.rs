@@ -28,7 +28,8 @@ const CLEANUP_INTERVAL_SECS: u64 = 60;
 const CHANNEL_CAPACITY: usize = 1000;
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 10_000;
 const DNS_PORT: u16 = 53;
-const TLS_SNI_PORT: u16 = 443;
+pub const DEFAULT_SNI_PORTS: &[u16] = &[443];
+const MAX_SNI_PORTS: usize = 64;
 const MAX_DNS_PTR_DEPTH: usize = 6;
 const TCP_REASSEMBLY_MAX_FLOWS: usize = 128;
 const TCP_REASSEMBLY_MAX_HISTORY: usize = 4096;
@@ -46,48 +47,48 @@ const TLS_CLIENT_HELLO_MAX_BYTES: usize = 256 * 1024;
 const TLS_CLIENT_HELLO_MAX_RECORDS: usize = 256;
 const TLS_CLIENT_HELLO_MAX_WIRE_BYTES: usize =
     TLS_CLIENT_HELLO_MAX_BYTES + 5 * TLS_CLIENT_HELLO_MAX_RECORDS;
-// Each `vlan` changes subsequent BPF decoding offsets. Nest the branches so
-// untagged, one-tag and two-tag packets each use the matching transport offsets.
-// libpcap's IPv6 `port` primitive does not traverse extension headers. Admit
-// packets starting a supported extension at each VLAN depth; the bounded IPv6
-// parser still rejects incomplete fragments and enforces DNS/TLS ports before
-// extracting evidence. Ordinary unrelated TCP/UDP remains kernel-filtered.
-const CAPTURE_FILTER: &str = concat!(
-    "(udp port 53 or tcp port 53 or tcp port 443 or ",
-    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))) ",
-    "or (vlan and ((udp port 53 or tcp port 53 or tcp port 443 or ",
-    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))) ",
-    "or (vlan and (udp port 53 or tcp port 53 or tcp port 443 or ",
-    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))))))"
-);
-// libpcap cannot compile its `vlan` primitive for Linux cooked links. Admit
-// tagged cooked frames by outer EtherType, then let the bounded VLAN/transport
-// parser enforce depth and ports. Keep ordinary untagged traffic selective.
-const COOKED_CAPTURE_FILTER: &str = concat!(
-    "udp port 53 or tcp port 53 or tcp port 443 or ",
-    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60)) ",
-    "or ether proto 0x8100 or ether proto 0x88a8 or ether proto 0x9100"
-);
-const IP_CAPTURE_FILTER: &str = concat!(
-    "udp port 53 or tcp port 53 or tcp port 443 or ",
-    "(ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))"
-);
-// NULL/LOOP savefiles can use a different capture-host byte order and IPv6
-// family number from this host. libpcap's ordinary ip/ip6 primitives can test
-// the local AF_* value instead. Select ports at the fixed four-byte payload
-// offset, respecting IPv4 IHL; the parser separately validates the family and
-// IP version. IPv6 extensions retain the same bounded-parser admission policy.
-const LOOPBACK_CAPTURE_FILTER: &str = concat!(
-    "((link[4] & 0xf0 = 0x40) and (link[13] = 6 or link[13] = 17) and (",
-    "link[4 + ((link[4] & 0x0f) << 2):2] = 53 or ",
-    "link[6 + ((link[4] & 0x0f) << 2):2] = 53 or ",
-    "(link[13] = 6 and (link[4 + ((link[4] & 0x0f) << 2):2] = 443 or ",
-    "link[6 + ((link[4] & 0x0f) << 2):2] = 443)))) or ",
-    "((link[4] & 0xf0 = 0x60) and (",
-    "((link[10] = 6 or link[10] = 17) and (link[44:2] = 53 or link[46:2] = 53 or ",
-    "(link[10] = 6 and (link[44:2] = 443 or link[46:2] = 443)))) or ",
-    "link[10] = 0 or link[10] = 43 or link[10] = 44 or link[10] = 51 or link[10] = 60))"
-);
+
+/// Parse the same bounded SNI port list for CLI, config and preset inputs.
+pub fn parse_sni_ports(value: &str) -> Result<Vec<u16>, String> {
+    collect_sni_ports(value.split(',').map(|part| {
+        let part = part.trim();
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("SNI ports must be a comma-separated list of decimal port numbers".into());
+        }
+        part.parse::<u16>()
+            .map_err(|_| format!("SNI port '{part}' is outside 1..=65535"))
+    }))
+}
+
+/// Defensively validate programmatic capture options as well as parsed input.
+pub fn normalize_sni_ports(ports: &[u16]) -> Result<Vec<u16>, String> {
+    collect_sni_ports(ports.iter().copied().map(Ok))
+}
+
+fn collect_sni_ports(
+    ports: impl IntoIterator<Item = Result<u16, String>>,
+) -> Result<Vec<u16>, String> {
+    let mut unique = BTreeSet::new();
+    for port in ports {
+        let port = port?;
+        if port == 0 {
+            return Err("SNI ports must be within 1..=65535; port 0 is not valid".into());
+        }
+        if port == DNS_PORT {
+            return Err("SNI port 53 is reserved for DNS capture".into());
+        }
+        unique.insert(port);
+        if unique.len() > MAX_SNI_PORTS {
+            return Err(format!(
+                "SNI ports may contain at most {MAX_SNI_PORTS} unique ports"
+            ));
+        }
+    }
+    if unique.is_empty() {
+        return Err("SNI ports must contain at least one port".into());
+    }
+    Ok(unique.into_iter().collect())
+}
 
 #[cfg(feature = "pcap")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,12 +105,61 @@ enum CaptureLinkType {
 
 #[cfg(feature = "pcap")]
 impl CaptureLinkType {
-    fn filter(self) -> &'static str {
+    fn filter(self, sni_ports: &[u16]) -> String {
+        // Only validated numeric ports enter BPF expressions. Include both
+        // directions so SYN/ACK and peer progress still constrain reassembly.
+        let tls = sni_ports
+            .iter()
+            .map(|port| format!("tcp port {port}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        // libpcap's IPv6 port primitive does not traverse extension headers.
+        // The bounded parser checks these broader admissions before use.
+        let ip = format!(
+            "udp port 53 or tcp port 53 or {tls} or \
+             (ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))"
+        );
         match self {
-            Self::Ethernet => CAPTURE_FILTER,
-            Self::LinuxSll | Self::LinuxSll2 => COOKED_CAPTURE_FILTER,
-            Self::Null | Self::Loop => LOOPBACK_CAPTURE_FILTER,
-            Self::Raw | Self::Ipv4 | Self::Ipv6 => IP_CAPTURE_FILTER,
+            // Each `vlan` changes subsequent BPF decoding offsets. Nest the
+            // branches to preserve untagged, one-tag and two-tag selection.
+            Self::Ethernet => {
+                format!("({ip}) or (vlan and (({ip}) or (vlan and ({ip}))))")
+            }
+            // Cooked links cannot compile `vlan`; admit their tagged frames
+            // by EtherType and enforce tag depth and ports in the parser.
+            Self::LinuxSll | Self::LinuxSll2 => {
+                format!("{ip} or ether proto 0x8100 or ether proto 0x88a8 or ether proto 0x9100")
+            }
+            Self::Null | Self::Loop => {
+                // Savefiles may have another host's AF_* values and byte
+                // order. Decode ports at the four-byte IP header offset.
+                let v4 = sni_ports
+                    .iter()
+                    .map(|port| {
+                        format!(
+                            "link[4 + ((link[4] & 0x0f) << 2):2] = {port} or \
+                         link[6 + ((link[4] & 0x0f) << 2):2] = {port}"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                let v6 = sni_ports
+                    .iter()
+                    .map(|port| format!("link[44:2] = {port} or link[46:2] = {port}"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                format!(
+                    "((link[4] & 0xf0 = 0x40) and (link[13] = 6 or link[13] = 17) and (\
+                     link[4 + ((link[4] & 0x0f) << 2):2] = 53 or \
+                     link[6 + ((link[4] & 0x0f) << 2):2] = 53 or \
+                     (link[13] = 6 and ({v4})))) or \
+                     ((link[4] & 0xf0 = 0x60) and (\
+                     ((link[10] = 6 or link[10] = 17) and (link[44:2] = 53 or link[46:2] = 53 or \
+                     (link[10] = 6 and ({v6})))) or \
+                     link[10] = 0 or link[10] = 43 or link[10] = 44 or link[10] = 51 or link[10] = 60))"
+                )
+            }
+            Self::Raw | Self::Ipv4 | Self::Ipv6 => ip,
         }
     }
 
@@ -1203,11 +1253,22 @@ pub fn pcap_supported() -> bool {
 
 /// Tuning knobs for the pcap capture subsystem (feature `pcap`). The DNS/SNI
 /// cache cap (`--pcap-cache-max`) is applied by the caller at
-/// [`DomainCache::with_max_entries`], so only the interface lives here.
-#[derive(Clone, Debug, Default)]
+/// [`DomainCache::with_max_entries`].
+#[derive(Clone, Debug)]
 pub struct PcapOptions {
     /// Capture interface name; `None` uses libpcap's default device.
     pub interface: Option<String>,
+    /// TCP destination ports on which to extract TLS ClientHello SNI.
+    pub sni_ports: Vec<u16>,
+}
+
+impl Default for PcapOptions {
+    fn default() -> Self {
+        Self {
+            interface: None,
+            sni_ports: DEFAULT_SNI_PORTS.to_vec(),
+        }
+    }
 }
 
 pub fn offline_capture_path() -> Option<std::path::PathBuf> {
@@ -1222,6 +1283,7 @@ pub fn offline_capture_path() -> Option<std::path::PathBuf> {
 pub fn start_pcap_capture(options: PcapOptions) -> Result<PcapHandle, String> {
     use pcap::{Capture, Device};
 
+    let sni_ports = normalize_sni_ports(&options.sni_ports)?;
     let offline_path = offline_capture_path();
 
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -1243,10 +1305,17 @@ pub fn start_pcap_capture(options: PcapOptions) -> Result<PcapHandle, String> {
         let mut cap =
             Capture::from_file(&path).map_err(|e| format!("pcap file open failed: {e}"))?;
         let link_type = validate_datalink(cap.get_datalink())?;
-        cap.filter(link_type.filter(), true)
+        cap.filter(&link_type.filter(&sni_ports), true)
             .map_err(|e| format!("pcap filter failed: {e}"))?;
 
-        let handle = spawn_capture(cap, link_type, sender, stop.clone(), counters.clone());
+        let handle = spawn_capture(
+            cap,
+            link_type,
+            sni_ports,
+            sender,
+            stop.clone(),
+            counters.clone(),
+        );
 
         return Ok(PcapHandle {
             receiver,
@@ -1296,14 +1365,21 @@ pub fn start_pcap_capture(options: PcapOptions) -> Result<PcapHandle, String> {
         .map_err(|e| format!("pcap capture open failed: {e}"))?;
 
     let link_type = validate_datalink(cap.get_datalink())?;
-    cap.filter(link_type.filter(), true)
+    cap.filter(&link_type.filter(&sni_ports), true)
         .map_err(|e| format!("pcap filter failed: {e}"))?;
 
     cap = cap
         .setnonblock()
         .map_err(|e| format!("pcap nonblock failed: {e}"))?;
 
-    let handle = spawn_capture(cap, link_type, sender, stop.clone(), counters.clone());
+    let handle = spawn_capture(
+        cap,
+        link_type,
+        sni_ports,
+        sender,
+        stop.clone(),
+        counters.clone(),
+    );
 
     Ok(PcapHandle {
         receiver,
@@ -1339,12 +1415,13 @@ fn validate_datalink(link: pcap::Linktype) -> Result<CaptureLinkType, String> {
 fn spawn_capture<T: pcap::Activated + Send + 'static>(
     mut cap: pcap::Capture<T>,
     link_type: CaptureLinkType,
+    sni_ports: Vec<u16>,
     sender: SyncSender<PcapMsg>,
     stop: Arc<AtomicBool>,
     counters: Arc<CaptureCounters>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut tcp_streams = TcpReassembly::new();
+        let mut tcp_streams = TcpReassembly::new(sni_ports);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             while !stop.load(Ordering::Acquire) {
                 match cap.next_packet() {
@@ -2086,6 +2163,7 @@ impl TcpStream {
 
 #[cfg(feature = "pcap")]
 struct TcpReassembly {
+    sni_ports: Vec<u16>,
     flows: HashMap<FlowKey, TcpStream>,
     known_flows: HashSet<FlowKey>,
     history_complete: bool,
@@ -2102,8 +2180,9 @@ struct TcpReassembly {
 
 #[cfg(feature = "pcap")]
 impl TcpReassembly {
-    fn new() -> Self {
+    fn new(sni_ports: Vec<u16>) -> Self {
         Self {
+            sni_ports,
             flows: HashMap::new(),
             known_flows: HashSet::new(),
             history_complete: true,
@@ -2198,14 +2277,14 @@ impl TcpReassembly {
         counters: &CaptureCounters,
     ) {
         if !matches!(packet.proto, TransportProto::Tcp) {
-            handle_transport_packet(packet, captured_at, sender, stop, counters);
+            handle_transport_packet(packet, &self.sni_ports, captured_at, sender, stop, counters);
             return;
         }
         self.expire(now, counters);
         if packet.src_port != DNS_PORT
             && packet.dst_port != DNS_PORT
-            && packet.src_port != TLS_SNI_PORT
-            && packet.dst_port != TLS_SNI_PORT
+            && !self.sni_ports.contains(&packet.src_port)
+            && !self.sni_ports.contains(&packet.dst_port)
         {
             return;
         }
@@ -2327,7 +2406,7 @@ impl TcpReassembly {
         }
         let kind = if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
             TcpStreamKind::Dns
-        } else if packet.dst_port == TLS_SNI_PORT {
+        } else if self.sni_ports.contains(&packet.dst_port) {
             TcpStreamKind::Tls
         } else {
             // TLS response payload is opaque here, but its observed contiguous
@@ -2412,7 +2491,14 @@ impl TcpReassembly {
             // Missing payload state may instead mean a known stream was closed,
             // rejected, completed, expired, evicted or invalidated by its peer.
             if self.history_complete && !self.known_flows.contains(&flow) {
-                handle_transport_packet(packet, captured_at, sender, stop, counters);
+                handle_transport_packet(
+                    packet,
+                    &self.sni_ports,
+                    captured_at,
+                    sender,
+                    stop,
+                    counters,
+                );
             } else if !packet.payload.is_empty() {
                 counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
             }
@@ -2529,6 +2615,7 @@ impl TcpReassembly {
                     }
                     handle_transport_packet(
                         TransportPacket { payload, ..packet },
+                        &self.sni_ports,
                         frame_captured_at,
                         sender,
                         stop,
@@ -2574,6 +2661,7 @@ impl TcpReassembly {
 #[cfg(feature = "pcap")]
 fn handle_transport_packet(
     packet: TransportPacket<'_>,
+    sni_ports: &[u16],
     captured_at: SystemTime,
     sender: &SyncSender<PcapMsg>,
     stop: &AtomicBool,
@@ -2600,7 +2688,11 @@ fn handle_transport_packet(
             }
         }
     }
-    if tcp && packet.dst_port == TLS_SNI_PORT {
+    if tcp
+        && packet.src_port != DNS_PORT
+        && packet.dst_port != DNS_PORT
+        && sni_ports.contains(&packet.dst_port)
+    {
         if let Some(hostname) = parse_tls_sni(packet.payload) {
             send_mapping(
                 PcapMsg::SniMapping {
@@ -3285,6 +3377,54 @@ mod tests {
     }
 
     #[test]
+    fn sni_ports_parse_normalize_and_bound_configuration() {
+        assert_eq!(PcapOptions::default().sni_ports, [443]);
+        assert_eq!(
+            parse_sni_ports(" 8443,443,8443,65535,1 ").unwrap(),
+            [1, 443, 8443, 65535]
+        );
+        assert_eq!(
+            normalize_sni_ports(&[8443, 443, 8443]).unwrap(),
+            [443, 8443]
+        );
+        for value in [
+            "",
+            " ",
+            "443,",
+            ",443",
+            "443,,8443",
+            "0",
+            "53",
+            "443,53",
+            "65536",
+            "-1",
+            "+443",
+            "4 43",
+            "https",
+            "443-8443",
+        ] {
+            assert!(parse_sni_ports(value).is_err(), "accepted {value:?}");
+        }
+        for values in [&[][..], &[0][..], &[53][..], &[443, 0][..]] {
+            assert!(normalize_sni_ports(values).is_err());
+        }
+        let at_limit: Vec<u16> = (1000..1064).collect();
+        assert_eq!(normalize_sni_ports(&at_limit).unwrap(), at_limit);
+        let text = at_limit
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_sni_ports(&text).unwrap(), at_limit);
+        assert!(
+            parse_sni_ports(&format!("{text},1064"))
+                .unwrap_err()
+                .contains("64")
+        );
+        assert_eq!(parse_sni_ports(&format!("{text},1000")).unwrap(), at_limit);
+    }
+
+    #[test]
     #[cfg(feature = "pcap")]
     fn live_mapping_overflow_and_disconnection_are_counted() {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -3784,7 +3924,9 @@ mod tests {
             let native = pcap::Linktype::from_name(name).unwrap();
             let link = validate_datalink(native).unwrap();
             let capture = pcap::Capture::dead(native).unwrap();
-            let filter = capture.compile(link.filter(), true).unwrap();
+            let filter = capture
+                .compile(&link.filter(DEFAULT_SNI_PORTS), true)
+                .unwrap();
             for ethernet in &frames {
                 for (framing, frame) in loopback_raw_test_frames(ethernet) {
                     if framing != link {
@@ -3807,6 +3949,87 @@ mod tests {
                 for (framing, frame) in loopback_raw_test_frames(&ethernet) {
                     if framing == link {
                         assert!(!filter.filter(&frame), "admitted unrelated {name} ports");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn configured_sni_filters_preserve_dns_and_datalink_selection() {
+        for name in [
+            "EN10MB",
+            "LINUX_SLL",
+            "LINUX_SLL2",
+            "NULL",
+            "LOOP",
+            "RAW",
+            "IPV4",
+            "IPV6",
+        ] {
+            let native = pcap::Linktype::from_name(name).unwrap();
+            let link = validate_datalink(native).unwrap();
+            let capture = pcap::Capture::dead(native).unwrap();
+            for ports in [vec![443], vec![8443, 9443, 65535], (1000..1064).collect()] {
+                let filter = capture.compile(&link.filter(&ports), true).unwrap();
+                for tcp in [false, true] {
+                    for port in [53u16, 443, 8443, 9443, 65535, 1000, 1063, 41001] {
+                        for source in [false, true] {
+                            let mut ethernet = if tcp {
+                                build_test_tcp_packet_ipv4()
+                            } else {
+                                build_test_udp_packet_ipv4()
+                            };
+                            let (src, dst) = if source { (port, 40000) } else { (40000, port) };
+                            ethernet[34..36].copy_from_slice(&src.to_be_bytes());
+                            ethernet[36..38].copy_from_slice(&dst.to_be_bytes());
+                            let proto = if tcp { 6 } else { 17 };
+                            let ipv6 = build_ipv6_transport_packet(&[], proto, &ethernet[34..]);
+                            let extended =
+                                build_ipv6_transport_packet(&[0, 60], proto, &ethernet[34..]);
+                            let selected = port == 53 || (tcp && ports.contains(&port));
+                            for (ip_frame, extensions) in
+                                [(ethernet, false), (ipv6, false), (extended, true)]
+                            {
+                                let mut frames = Vec::new();
+                                if matches!(
+                                    link,
+                                    CaptureLinkType::Ethernet
+                                        | CaptureLinkType::LinuxSll
+                                        | CaptureLinkType::LinuxSll2
+                                ) {
+                                    for tags in [vec![], vec![0x8100u16], vec![0x88a8, 0x8100]] {
+                                        let mut tagged = ip_frame[..12].to_vec();
+                                        for tag in &tags {
+                                            tagged.extend_from_slice(&tag.to_be_bytes());
+                                            tagged.extend_from_slice(&1u16.to_be_bytes());
+                                        }
+                                        tagged.extend_from_slice(&ip_frame[12..]);
+                                        let broad_vlan =
+                                            link != CaptureLinkType::Ethernet && !tags.is_empty();
+                                        frames.push((cooked_test_frame(&tagged, link), broad_vlan));
+                                    }
+                                } else {
+                                    frames.extend(
+                                        loopback_raw_test_frames(&ip_frame)
+                                            .into_iter()
+                                            .filter(|(framing, _)| *framing == link)
+                                            .map(|(_, frame)| (frame, false)),
+                                    );
+                                }
+                                for (frame, broad_vlan) in frames {
+                                    assert_eq!(
+                                        filter.filter(&frame),
+                                        selected || extensions || broad_vlan,
+                                        "{name} ports={ports:?} TCP={tcp} port={port} source={source} extensions={extensions}"
+                                    );
+                                    let packet =
+                                        super::parse_transport_packet(&frame, link).unwrap();
+                                    assert_eq!((packet.src_port, packet.dst_port), (src, dst));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3920,7 +4143,9 @@ mod tests {
         for native in [pcap::Linktype::LINUX_SLL, pcap::Linktype::LINUX_SLL2] {
             let link = validate_datalink(native).unwrap();
             let capture = pcap::Capture::dead(native).unwrap();
-            let filter = capture.compile(link.filter(), true).unwrap();
+            let filter = capture
+                .compile(&link.filter(DEFAULT_SNI_PORTS), true)
+                .unwrap();
             for ethernet in &frames {
                 for tags in [vec![], vec![0x8100u16], vec![0x88a8, 0x8100], vec![0x9100]] {
                     let mut tagged = ethernet[..12].to_vec();
@@ -3959,6 +4184,7 @@ mod tests {
             let counters = CaptureCounters::default();
             handle_transport_packet(
                 super::parse_transport_packet(&tagged, link).unwrap(),
+                DEFAULT_SNI_PORTS,
                 SystemTime::now(),
                 &sender,
                 &AtomicBool::new(false),
@@ -4121,14 +4347,23 @@ mod tests {
             drop(file);
             let mut capture = pcap::Capture::from_file(&path).unwrap();
             assert_eq!(validate_datalink(capture.get_datalink()).unwrap(), link);
-            capture.filter(link.filter(), true).unwrap();
+            capture
+                .filter(&link.filter(DEFAULT_SNI_PORTS), true)
+                .unwrap();
             let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
             let stop = Arc::new(AtomicBool::new(false));
             let counters = Arc::new(CaptureCounters {
                 offline: true,
                 ..CaptureCounters::default()
             });
-            let worker = spawn_capture(capture, link, sender, stop.clone(), counters.clone());
+            let worker = spawn_capture(
+                capture,
+                link,
+                DEFAULT_SNI_PORTS.to_vec(),
+                sender,
+                stop.clone(),
+                counters.clone(),
+            );
             let handle = PcapHandle {
                 receiver,
                 stop,
@@ -7186,6 +7421,7 @@ mod tests {
         let counters = CaptureCounters::default();
         handle_transport_packet(
             transport,
+            DEFAULT_SNI_PORTS,
             SystemTime::now(),
             &sender,
             &AtomicBool::new(false),
@@ -7352,7 +7588,7 @@ mod tests {
         fn new() -> Self {
             let (sender, receiver) = mpsc::sync_channel(16);
             Self {
-                streams: TcpReassembly::new(),
+                streams: TcpReassembly::new(DEFAULT_SNI_PORTS.to_vec()),
                 sender,
                 receiver,
                 counters: CaptureCounters {
@@ -7962,6 +8198,152 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn configured_sni_ports_select_fallback_and_reassembled_client_hellos() {
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let hello = build_tls_client_hello("alternate-port.test");
+        for ports in [vec![443], vec![8443, 9443]] {
+            for port in [443u16, 8443, 9443, 65535] {
+                for mode in [
+                    "fallback",
+                    "ordered",
+                    "reordered",
+                    "replacement",
+                    "stale-ack",
+                ] {
+                    let client = flow("203.0.113.1".parse().unwrap(), port, 40001);
+                    let server = reverse_test_flow(client);
+                    let mut capture = TcpTestCapture::new();
+                    capture.streams.sni_ports = ports.clone();
+                    let mut messages = Vec::new();
+                    if mode == "fallback" {
+                        messages.extend(capture.feed(
+                            client,
+                            (1001, 5001, 0x18),
+                            &hello,
+                            captured,
+                            now,
+                        ));
+                    } else {
+                        if matches!(mode, "replacement" | "stale-ack") {
+                            capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                            capture.feed(server, (6000, 1001, 0x12), &[], captured, now);
+                            capture.feed(client, (1001, 6001, 0x14), &[], captured, now);
+                        }
+                        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+                        let tail_ack = if mode == "stale-ack" { 6001 } else { 5001 };
+                        if mode == "reordered" {
+                            assert!(
+                                capture
+                                    .feed(
+                                        client,
+                                        (1021, tail_ack, 0x18),
+                                        &hello[20..],
+                                        captured,
+                                        now
+                                    )
+                                    .is_empty()
+                            );
+                        }
+                        messages.extend(capture.feed(
+                            client,
+                            (1001, 5001, 0x18),
+                            &hello[..20],
+                            captured,
+                            now,
+                        ));
+                        if mode != "reordered" {
+                            messages.extend(capture.feed(
+                                client,
+                                (1021, tail_ack, 0x18),
+                                &hello[20..],
+                                captured,
+                                now,
+                            ));
+                        }
+                    }
+                    let selected = ports.contains(&port) && mode != "stale-ack";
+                    assert_eq!(
+                        messages.len(),
+                        usize::from(selected),
+                        "{ports:?} {port} {mode}"
+                    );
+                    if selected {
+                        assert!(
+                            matches!(&messages[0], PcapMsg::SniMapping { flow, hostname, captured_at, offline }
+                            if *flow == client && hostname == "alternate-port.test" && *captured_at == captured && *offline)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn custom_sni_ports_keep_dns_precedence_and_udp_dns() {
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        capture.streams.sni_ports = vec![8443];
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 8443);
+        let server = reverse_test_flow(client);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "dns-still.test",
+            1,
+            &[("dns-still.test", 1, 120, vec![203, 0, 113, 4])],
+        )]);
+        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+        assert!(
+            capture
+                .feed(server, (5001, 1001, 0x18), &response[..8], captured, now)
+                .is_empty()
+        );
+        assert!(
+            matches!(capture.feed(server, (5009, 1001, 0x18), &response[8..], captured, now).as_slice(),
+            [PcapMsg::DnsMapping { hostname, .. }] if hostname == "dns-still.test")
+        );
+
+        let bytes = build_test_stacked_vlan_packet(&[]);
+        capture.streams.handle_packet(
+            parse_transport_packet(&bytes).unwrap(),
+            captured,
+            now,
+            &capture.sender,
+            &capture.stop,
+            &capture.counters,
+        );
+        assert!(
+            matches!(capture.receiver.try_recv().unwrap(), PcapMsg::DnsMapping { hostname, .. } if hostname == "example.com")
+        );
+        // A configured client-side port must not reinterpret DNS responses as TLS.
+        let hello = build_tls_client_hello("not-dns.test");
+        let packet = TransportPacket {
+            src_ip: server.local_ip,
+            dst_ip: server.remote_ip,
+            src_port: 53,
+            dst_port: 8443,
+            proto: TransportProto::Tcp,
+            tcp_sequence: 0,
+            tcp_acknowledgement: 0,
+            tcp_flags: 0x18,
+            payload: &hello,
+        };
+        handle_transport_packet(
+            packet,
+            &[8443],
+            captured,
+            &capture.sender,
+            &capture.stop,
+            &capture.counters,
+        );
+        assert!(capture.receiver.try_recv().is_err());
     }
 
     #[cfg(feature = "pcap")]
@@ -9603,16 +9985,25 @@ mod tests {
                     drop(file);
                     let mut capture = pcap::Capture::from_file(&path).unwrap();
                     let link = validate_datalink(capture.get_datalink()).unwrap();
-                    capture.filter(link.filter(), true).unwrap();
+                    capture
+                        .filter(&link.filter(DEFAULT_SNI_PORTS), true)
+                        .unwrap();
                     let (sender, receiver) = mpsc::sync_channel(8);
                     let stop = Arc::new(AtomicBool::new(false));
                     let counters = Arc::new(CaptureCounters {
                         offline: true,
                         ..CaptureCounters::default()
                     });
-                    spawn_capture(capture, link, sender, stop, counters.clone())
-                        .join()
-                        .unwrap();
+                    spawn_capture(
+                        capture,
+                        link,
+                        DEFAULT_SNI_PORTS.to_vec(),
+                        sender,
+                        stop,
+                        counters.clone(),
+                    )
+                    .join()
+                    .unwrap();
                     let messages: Vec<_> = receiver.try_iter().collect();
                     let health = counters.snapshot();
                     assert_eq!(
@@ -10248,14 +10639,23 @@ mod tests {
             drop(file);
             let mut capture = pcap::Capture::from_file(&path).unwrap();
             let link = validate_datalink(capture.get_datalink()).unwrap();
-            capture.filter(link.filter(), true).unwrap();
+            capture
+                .filter(&link.filter(DEFAULT_SNI_PORTS), true)
+                .unwrap();
             let (sender, receiver) = mpsc::sync_channel(1);
             let stop = Arc::new(AtomicBool::new(false));
             let counters = Arc::new(CaptureCounters {
                 offline: true,
                 ..CaptureCounters::default()
             });
-            let worker = spawn_capture(capture, link, sender, stop.clone(), counters.clone());
+            let worker = spawn_capture(
+                capture,
+                link,
+                DEFAULT_SNI_PORTS.to_vec(),
+                sender,
+                stop.clone(),
+                counters.clone(),
+            );
             let mut reached_backpressure = false;
             if terminal == "stop" {
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -10528,7 +10928,9 @@ mod tests {
     #[test]
     fn capture_filter_admits_supported_ipv6_extension_chains_at_each_vlan_depth() {
         let capture = pcap::Capture::dead(pcap::Linktype::ETHERNET).unwrap();
-        let filter = capture.compile(CAPTURE_FILTER, true).unwrap();
+        let filter = capture
+            .compile(&CaptureLinkType::Ethernet.filter(DEFAULT_SNI_PORTS), true)
+            .unwrap();
         for headers in [
             vec![],
             vec![0],
@@ -10567,7 +10969,9 @@ mod tests {
     #[test]
     fn ipv6_filter_admission_does_not_turn_other_ports_or_fragments_into_evidence() {
         let capture = pcap::Capture::dead(pcap::Linktype::ETHERNET).unwrap();
-        let filter = capture.compile(CAPTURE_FILTER, true).unwrap();
+        let filter = capture
+            .compile(&CaptureLinkType::Ethernet.filter(DEFAULT_SNI_PORTS), true)
+            .unwrap();
         let dns = build_test_stacked_vlan_packet(&[]);
         let mut other_port = dns[34..].to_vec();
         other_port[..2].copy_from_slice(&40000u16.to_be_bytes());
@@ -10582,6 +10986,7 @@ mod tests {
         let counters = CaptureCounters::default();
         handle_transport_packet(
             parse_transport_packet(&extended).unwrap(),
+            DEFAULT_SNI_PORTS,
             SystemTime::now(),
             &sender,
             &AtomicBool::new(false),
@@ -10634,7 +11039,9 @@ mod tests {
         let valid = build_ipv6_transport_packet(&[51], 17, &transport);
         assert_eq!(parse_transport_packet(&valid).unwrap().dst_port, 53);
         let capture = pcap::Capture::dead(pcap::Linktype::ETHERNET).unwrap();
-        let filter = capture.compile(CAPTURE_FILTER, true).unwrap();
+        let filter = capture
+            .compile(&CaptureLinkType::Ethernet.filter(DEFAULT_SNI_PORTS), true)
+            .unwrap();
         for size in [8usize, 12, 20] {
             let mut packet = valid[..54].to_vec();
             let mut header = vec![17, (size / 4 - 2) as u8];

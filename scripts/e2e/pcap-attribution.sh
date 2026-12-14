@@ -13,6 +13,167 @@ if [ ! -x "${RANO}" ]; then
   e2e_fail "Compiled pcap-enabled rano not found: ${RANO}"
 fi
 
+e2e_section "Configured TLS ports attribute real held endpoints without widening defaults"
+python3 - "${RANO}" "${RANO_SNI_PORTS_BASELINE:-}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "SNI port selection failed; inspect retained fixtures"
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+baseline = str(Path(sys.argv[2]).resolve()) if sys.argv[2] else None
+root = Path(tempfile.mkdtemp(prefix='sni-ports-', dir=sys.argv[3]))
+print(f'retained SNI port fixtures={root}', flush=True)
+sockets = []
+pairs = []
+
+def held_pair(name):
+    listener = socket.socket()
+    try:
+        listener.bind(('127.0.0.1', 0)); listener.listen()
+        client = socket.create_connection(listener.getsockname())
+        sockets.append(client)
+        accepted, _ = listener.accept(); sockets.append(accepted)
+        local, remote = client.getsockname(), client.getpeername()
+        assert min(local[1], remote[1]) > 1024, (local, remote)
+        pairs.append((local, remote, name))
+    finally:
+        listener.close()
+
+def tcp_frame(local, remote, sequence, acknowledgement, flags, payload=b''):
+    tcp = struct.pack('!HHIIBBHHH', local[1], remote[1], sequence, acknowledgement,
+                      5 << 4, flags, 65535, 0, 0) + payload
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 1, 0x4000, 64, 6, 0,
+                     socket.inet_aton(local[0]), socket.inet_aton(remote[0]))
+    return bytes(12) + b'\x08\x00' + ip + tcp
+
+def hello(name):
+    output = ssl.MemoryBIO()
+    session = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), output, server_hostname=name)
+    try: session.do_handshake()
+    except ssl.SSLWantReadError: pass
+    payload = output.read()
+    assert len(payload) > 77, 'standard TLS ClientHello missing'
+    return payload
+
+def fixture(segmented):
+    frames = []
+    for local, remote, name in pairs:
+        payload = hello(name)
+        if segmented:
+            frames.extend([tcp_frame(local, remote, 1000, 0, 2),
+                           tcp_frame(remote, local, 5000, 1001, 0x12)])
+            offset = 0
+            for part in [payload[:11], payload[11:77], payload[77:]]:
+                frames.append(tcp_frame(local, remote, 1001 + offset, 5001, 0x18, part))
+                offset += len(part)
+        else:
+            frames.append(tcp_frame(local, remote, 1001, 5001, 0x18, payload))
+    # Independent DNS control: custom TLS selection must retain UDP port 53.
+    name = b'\x03dns\x07fixture\x04test\0'
+    dns = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + name
+           + struct.pack('!HH', 1, 1) + b'\xc0\x0c'
+           + struct.pack('!HHIH', 1, 1, 300, 4) + socket.inet_aton('192.0.2.77'))
+    udp = struct.pack('!HHHH', 53, 53000, len(dns) + 8, 0) + dns
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 2, 0x4000, 64, 17, 0,
+                     socket.inet_aton('192.0.2.53'), socket.inet_aton('127.0.0.1'))
+    frames.append(bytes(12) + b'\x08\x00' + ip + udp)
+    data = bytearray(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+    captured_at = time.time()
+    for index, frame in enumerate(frames):
+        timestamp = captured_at + index / 1000000
+        seconds = int(timestamp)
+        data.extend(struct.pack('<IIII', seconds, int((timestamp - seconds) * 1000000), len(frame), len(frame)))
+        data.extend(frame)
+    path = root / ('segmented.pcap' if segmented else 'whole.pcap')
+    path.write_bytes(data)
+    return path
+
+def observe(executable, label, capture, ports, expected):
+    database = root / f'{label}.sqlite'
+    file_log = root / f'{label}.file.jsonl'
+    command = [executable, '--no-config', '--pcap', '--once', '--no-dns', '--json', '--no-banner',
+               '--no-descendants', '--no-udp', '--pid', str(os.getpid()), '--sqlite', str(database),
+               '--log-file', str(file_log), '--log-format', 'json']
+    if ports is not None: command.extend(['--pcap-sni-ports', ports])
+    result = subprocess.run(command, env=dict(os.environ, RANO_PCAP_FILE=str(capture)),
+                            text=True, capture_output=True, timeout=45)
+    (root / f'{label}.stdout.jsonl').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode == 0, (label, result.returncode, result.stderr)
+    expected_peers = {(local[0], local[1], remote[0], remote[1]): name
+                      for local, remote, name in pairs if remote[1] in expected}
+    endpoints = {(a[0], a[1], b[0], b[1]) for local, remote, _ in pairs
+                 for a, b in [(local, remote), (remote, local)]}
+    summaries = []
+    for sink, text in [('stdout', result.stdout), ('file', file_log.read_text())]:
+        rows = [json.loads(line) for line in text.splitlines()]
+        events = [row for row in rows if row.get('event') == 'connect']
+        assert len(events) == len(endpoints) == 4, (label, sink, events)
+        seen = set()
+        for row in events:
+            lip, lp = row['local'].rsplit(':', 1); rip, rp = row['remote'].rsplit(':', 1)
+            endpoint = (lip, int(lp), rip, int(rp)); seen.add(endpoint)
+            expected_name = expected_peers.get(endpoint)
+            assert row['pid'] == os.getpid() and row['proto'] == 'tcp', (label, sink, row)
+            assert row['domain'] == (expected_name or 'unknown'), (label, sink, row)
+            assert row.get('domain_source') == ('sni' if expected_name else None), (label, sink, row)
+            evidence = json.loads(row['ownership_json'])['domain_evidence']
+            if expected_name:
+                assert evidence['scope'] == 'socket-tuple' and evidence['capture_kind'] == 'offline', evidence
+        assert seen == endpoints, (label, sink, seen, endpoints)
+        summary = [row['summary'] for row in rows if 'summary' in row]
+        assert len(summary) == 1, (label, sink, summary)
+        summaries.append(summary[0])
+    assert summaries[0] == summaries[1], (label, 'sink summaries disagree')
+    summary = summaries[0]
+    assert summary['connects'] == summary['active'] == 4 and summary['closes'] == 0, summary
+    assert summary['observation_errors'] == summary['sqlite_dropped'] == 0, summary
+    assert summary['sqlite']['persisted'] == summary['sqlite']['observed'] == 4, summary
+    health = summary['pcap']
+    assert health['offline'] and health['state'] == 'complete' and not health['unhealthy'], health
+    assert health['mappings'] == health['delivered'] == health['drained'] == len(expected_peers) + 1, health
+    assert health['rejected_frames'] == health['mapping_lost'] == 0, health
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute('SELECT local_ip,local_port,remote_ip,remote_port,domain,domain_source FROM events ORDER BY id').fetchall()
+        assert len(rows) == 4 and {row[:4] for row in rows} == endpoints, (label, rows)
+        for row in rows:
+            expected_name = expected_peers.get(row[:4])
+            assert row[4:] == (expected_name or 'unknown', 'sni' if expected_name else None), (label, row)
+    receipt = {'label': label, 'command': command, 'binary_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
+               'capture_sha256': hashlib.sha256(capture.read_bytes()).hexdigest(), 'expected_sni_ports': sorted(expected),
+               'summary': summary, 'durable': rows}
+    (root / f'{label}.receipt.json').write_text(json.dumps(receipt, indent=2))
+    print(f'PASS {label}: {len(expected_peers)} selected TLS peers, four real endpoints, DNS retained', flush=True)
+
+try:
+    held_pair('first.proxy.fixture.test'); held_pair('second.proxy.fixture.test')
+    ports = [remote[1] for _, remote, _ in pairs]
+    assert len(set(ports + [local[1] for local, _, _ in pairs])) == 4, 'fixture needs four distinct ports'
+    for segmented in [False, True]:
+        capture = fixture(segmented)
+        kind = 'segmented' if segmented else 'whole'
+        observe(binary, kind + '-default', capture, None, set())
+        observe(binary, kind + '-one-port', capture, str(ports[0]), {ports[0]})
+        observe(binary, kind + '-two-ports', capture, f'{ports[1]},443,{ports[0]},{ports[1]}', set(ports))
+        observe(binary, kind + '-443-only', capture, '443', set())
+        if baseline: observe(baseline, kind + '-baseline-default', capture, None, set())
+finally:
+    for sock in sockets: sock.close()
+PY
+
+if [[ "${RANO_SNI_PORTS_ONLY:-0}" == "1" ]]; then
+  return 0
+fi
+
 e2e_section "Only complete successful DNS messages supply hostname evidence"
 python3 - "${RANO}" "${RANO_PCAP_DNS_BASELINE:-}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "DNS section attribution proof failed; inspect retained fixtures"
 import hashlib

@@ -285,7 +285,7 @@ def show(options=(),environment=None):
     assert isinstance(parsed['effective'],dict) and isinstance(parsed['origins'],dict) and isinstance(parsed['sources'],list),'not effective configuration'
     return parsed,result
 defaults,_=show(['--no-config'])
-for key,value in {'interval_ms':1000,'db_flush_ms':1000,'db_batch_size':200,'db_queue_max':10000,'include_udp':True,'include_listening':False,'stats_interval_ms':5000,'stats_width':40,'stats_top':5,'stats_view':['provider'],'pcap_cache_max':10000,'retry_threshold':3,'retry_window_ms':60000,'redact_cmdline':'off'}.items():
+for key,value in {'interval_ms':1000,'db_flush_ms':1000,'db_batch_size':200,'db_queue_max':10000,'include_udp':True,'include_listening':False,'stats_interval_ms':5000,'stats_width':40,'stats_top':5,'stats_view':['provider'],'pcap_cache_max':10000,'pcap_sni_ports':[443],'retry_threshold':3,'retry_window_ms':60000,'redact_cmdline':'off'}.items():
     assert defaults['effective'][key]==value,f'wrong typed default {key}'
     assert defaults['origins'][key]=='defaults',f'wrong default origin {key}'
 assert defaults['effective']['pattern']==['claude','codex','gemini'],'wrong default process roster'
@@ -296,10 +296,10 @@ schema={
  'no_dns':True,'include_udp':True,'include_listening':True,'show_ancestry':True,
  'log_file':str(root/'schema.jsonl'),'log_dir':str(root/'schema-logs'),'log_format':'json','once':True,
  'color':'never','sqlite':str(root/'schema.sqlite'),'no_sqlite':True,'db_batch_size':3,'db_flush_ms':7,
- 'db_queue_max':11,'pcap_interface':'lo','pcap_cache_max':100,'stats_interval_ms':0,'stats_width':19,
+ 'db_queue_max':11,'pcap_interface':'lo','pcap_cache_max':100,'pcap_sni_ports':[443,8443,9443],'stats_interval_ms':0,'stats_width':19,
  'stats_top':2,'stats_view':['provider','process'],'stats_cycle_ms':0,'no_banner':True,'theme':'mono',
  'session_name':'schema','alert_domain':['one.test','two.test'],'alert_new_peer':'baseline','alert_max_connections':2,
- 'alert_max_per_provider':1,'alert_duration_ms':3,'alert_unknown_domain':True,'alert_bell':False,
+ 'alert_max_per_provider':1,'alert_duration_ms':3,'alert_active_duration_ms':5,'alert_unknown_domain':True,'alert_bell':False,
  'alert_cooldown_ms':0,'no_alerts':True,'redact_cmdline':'all','retry_threshold':2,'retry_window_ms':3,
 }
 schema_path=root/'all-keys.conf'
@@ -312,6 +312,9 @@ all_keys,_=show(['--config',str(schema_path)])
 assert all_keys['effective']==schema,'a supported setting was omitted, mistyped or wired to the wrong field'
 assert all(all_keys['origins'][key]==str(schema_path) for key in schema),'source origin omitted for a supported key'
 assert call(['config','check','--config',str(schema_path)],'check-all-keys').returncode==0,'checker rejected valid all-key schema'
+ports_override,_=show(['--config',str(schema_path),'--pcap-sni-ports','9443,8443,9443'])
+assert ports_override['effective']['pcap_sni_ports']==[8443,9443],'CLI SNI ports did not replace and normalize the config list'
+assert ports_override['origins']['pcap_sni_ports']=='cli','SNI port override source omitted'
 marker='rano-config-'+root.parent.name.lower()
 secret='sk-ant-api03-fixture-credential-never-real'
 kv=settings/'config.conf';kv.write_text(f'interval_ms=333\ninclude_udp=false\npattern=from-kv\nstats_view=domain\nunknown_api_key={secret}\n')
@@ -356,6 +359,7 @@ def refuse_all(options,environment,label):
         result=call(args,f'{label}-{index}',environment)
         assert result.returncode!=0 and 'error' in result.stderr.lower(),f'{label}: check/show/runtime accepted invalid source/options'
 bad_cases=[('db_flush_ms','0'),('db_batch_size','0'),('db_queue_max','0'),('stats_top','0'),('pid','0'),('pid','4294967296'),('interval_ms','18446744073709551616'),('interval_ms','-1'),('json','maybe'),('domain_mode','other'),('stats_view','port,invalid'),('stats_view',',,,'),('pcap_cache_max','99'),('retry_threshold','0'),('retry_window_ms','0'),('alert_max_connections','0'),('alert_max_per_provider','0'),('alert_duration_ms','0'),('redact_cmdline','invalid'),('log_format','xml'),('theme','other'),('color','other'),('pattern',',,,'),('pcap_interface','')]
+bad_cases.extend(('pcap_sni_ports',value) for value in ['0','53','443,53','65536','443,,8443','https',','.join(map(str,range(1000,1065)))])
 for index,(key,value) in enumerate(bad_cases):
     path=root/f'invalid-{index}.conf';path.write_text(f'{key}={value}\n')
     refuse_all(['--config',str(path)],env,f'invalid-{key}')

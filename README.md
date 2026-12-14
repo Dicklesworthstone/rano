@@ -308,6 +308,7 @@ rano --once
 --pcap                    # Force pcap mode (falls back)
 --pcap-interface <name>   # Capture interface for pcap mode (default: auto)
 --pcap-cache-max <n>      # DNS/SNI cache cap, >= 100 (default: 10000)
+--pcap-sni-ports <ports>  # Comma-separated TLS server ports (default: 443; max 64)
 --no-dns                  # Disable PTR lookups (pcap evidence can still apply)
 --include-udp             # Include UDP sockets (default: enabled)
 --no-udp                  # Exclude UDP sockets
@@ -346,6 +347,17 @@ rano can resolve domains in two modes:
 - **PTR (default)**: reverse DNS lookups on Asupersync's bounded blocking pool. No elevated privileges required; target process descriptors must still be readable.
 - **pcap**: uses libpcap to capture DNS responses + TLS SNI. Requires a build with `--features pcap` and root/CAP_NET_RAW for live capture.
   If capture fails, rano logs a warning and falls back to PTR automatically.
+
+TLS capture selects port 443 by default. Use `--pcap-sni-ports 443,8443,9443`
+for HTTPS proxies, gateways or self-hosted services on other TCP ports. The
+list replaces the previous setting, so include 443 to keep standard HTTPS
+coverage. Config files and presets accept `pcap_sni_ports=443,8443,9443`;
+`config show --json` exposes the sorted, deduplicated numeric list. Up to 64
+distinct ports are accepted, from 1 through 65535 except port 53, which remains
+reserved for DNS. DNS capture on UDP/TCP 53 is always retained. Port selection
+applies to both live capture and offline replay, with the same bounded stream
+reassembly and per-flow association checks on every selected port. This option
+does not enable capture by itself or inspect encrypted application payloads.
 
 PTR lookup never waits on the polling thread. A new endpoint initially has
 `unknown` hostname evidence; a completed lookup can emit `domain_update` for a
@@ -507,6 +519,9 @@ rano --pcap --pattern claude
 
 # Observe Linux interfaces together, including loopback and VPN traffic
 rano --pcap --pcap-interface any
+
+# Include an HTTPS proxy on an alternate port
+rano --pcap --pcap-sni-ports 443,8443
 
 # Force PTR mode (no packet capture)
 rano --domain-mode ptr
