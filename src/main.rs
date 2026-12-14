@@ -392,6 +392,7 @@ struct Cli {
 
 enum Command {
     Update(UpdateCommand),
+    Sessions(SessionsArgs),
     Report(ReportArgs),
     Export(ExportArgs),
     Config(ConfigArgs),
@@ -1292,6 +1293,31 @@ struct UpdateCommand {
     owner: Option<String>,
     repo: Option<String>,
     branch: Option<String>,
+}
+
+const SESSION_CATALOG_MAX_LIMIT: usize = 1000;
+
+#[derive(Clone, Debug)]
+struct SessionsArgs {
+    sqlite_path: String,
+    limit: usize,
+    offset: usize,
+    name: Option<String>,
+    json: bool,
+    color: ColorMode,
+}
+
+impl Default for SessionsArgs {
+    fn default() -> Self {
+        Self {
+            sqlite_path: "observer.sqlite".to_string(),
+            limit: 20,
+            offset: 0,
+            name: None,
+            json: false,
+            color: ColorMode::Auto,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3719,6 +3745,13 @@ fn main() {
                 }
                 return;
             }
+            Command::Sessions(args) => {
+                if let Err(err) = run_sessions(args) {
+                    eprintln!("error: {}", display_text(&err));
+                    std::process::exit(1);
+                }
+                return;
+            }
             Command::Report(report_args) => {
                 if let Err(err) = run_report(report_args) {
                     eprintln!("error: {}", display_text(&err));
@@ -4858,6 +4891,13 @@ fn parse_cli() -> Result<Cli, String> {
                 monitor: MonitorArgs::default(),
             })
         }
+        "sessions" => {
+            let sessions = parse_sessions_args(&args[2..])?;
+            Ok(Cli {
+                command: Some(Command::Sessions(sessions)),
+                monitor: MonitorArgs::default(),
+            })
+        }
         "report" => {
             let report = parse_report_args(&args[2..])?;
             Ok(Cli {
@@ -5398,6 +5438,57 @@ fn parse_update_args(argv: &[String]) -> Result<UpdateCommand, String> {
     }
 
     Ok(cmd)
+}
+
+fn parse_sessions_args(argv: &[String]) -> Result<SessionsArgs, String> {
+    let mut args = SessionsArgs::default();
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--sqlite" | "--limit" | "--offset" | "--name" | "--color" => {
+                let flag = argv[i].as_str();
+                i += 1;
+                let value = require_value(argv, i, flag)?;
+                match flag {
+                    "--sqlite" => args.sqlite_path = value.to_string(),
+                    "--limit" => {
+                        let limit = parse_usize(value, flag)?;
+                        if !(1..=SESSION_CATALOG_MAX_LIMIT).contains(&limit) {
+                            return Err(format!(
+                                "--limit must be between 1 and {SESSION_CATALOG_MAX_LIMIT}"
+                            ));
+                        }
+                        args.limit = limit;
+                    }
+                    "--offset" => {
+                        let offset = parse_usize(value, flag)?;
+                        i64::try_from(offset)
+                            .map_err(|_| "--offset exceeds SQLite's integer range".to_string())?;
+                        args.offset = offset;
+                    }
+                    "--name" => args.name = Some(value.to_string()),
+                    "--color" => args.color = parse_color_mode(value)?,
+                    _ => unreachable!(),
+                }
+            }
+            "--json" => args.json = true,
+            "--no-color" => args.color = ColorMode::Never,
+            "-h" | "--help" => {
+                print_sessions_help();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                print_version();
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown sessions flag: {other}"));
+            }
+            other => return Err(format!("Unexpected sessions argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(args)
 }
 
 fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
@@ -6440,8 +6531,8 @@ fn parse_provider_mode(value: &str) -> Result<ProviderMode, String> {
 
 fn top_level_help_text() -> &'static str {
     "rano - AI CLI network observer\n\n\
-USAGE:\n  rano [options]\n  rano report [options]\n  rano export [options]\n  rano diff --old <id> --new <id> [options]\n  rano status [options]\n  rano config <subcommand>\n  rano update [options]\n\n\
-COMMANDS:\n  report    Query SQLite event history (use --help for details)\n  export    Export SQLite event history\n  diff      Compare two monitoring sessions\n  status    One-line status for shell prompt integration\n  config    Validate and inspect configuration\n  update    Update the rano binary\n\n\
+USAGE:\n  rano [options]\n  rano sessions [options]\n  rano report [options]\n  rano export [options]\n  rano diff --old <id> --new <id> [options]\n  rano status [options]\n  rano config <subcommand>\n  rano update [options]\n\n\
+COMMANDS:\n  sessions  Discover recorded runs, names and history quality\n  report    Query SQLite event history (use --help for details)\n  export    Export SQLite event history\n  diff      Compare two monitoring sessions\n  status    One-line status for shell prompt integration\n  config    Validate and inspect configuration\n  update    Update the rano binary\n\n\
 OPTIONS:\n\
   --pattern <str>           Process name or cmdline substring to match (repeatable)\n\
   --exclude-pattern <str>   Exclude processes matching substring (repeatable)\n\
@@ -6520,6 +6611,31 @@ fn print_help() {
 fn print_update_help() {
     println!(
         "rano update - update the binary\n\nUSAGE:\n  rano update [options]\n\nSOURCE:\n  Defaults to Dicklesworthstone/rano, independent of the working directory.\n  Override with both --owner/--repo, or both RANO_OWNER/RANO_REPO.\n  A complete CLI pair takes precedence over environment settings.\n\nOPTIONS:\n  --version <v>     Install a specific version (e.g., v0.2.0)\n  --system          Install system-wide (/usr/local/bin)\n  --easy-mode       Auto-update PATH in shell rc files\n  --dest <path>     Install destination directory\n  --from-source     Build from source instead of downloading binaries\n  --verify          Verify installation after update\n  --quiet           Suppress non-error output\n  --no-gum          Disable gum formatting in installer\n  --owner <owner>   GitHub owner/org override (requires --repo)\n  --repo <repo>     GitHub repo override (requires --owner)\n  --branch <ref>    Installer Git ref (then RANO_BRANCH, default: main)\n  -h, --help        Show this help\n  -V               Show version\n"
+    );
+}
+
+fn print_sessions_help() {
+    println!(
+        "rano sessions - discover recorded monitoring sessions\n\n\
+USAGE:\n  rano sessions [options]\n\n\
+OPTIONS:\n\
+  --sqlite <path>   SQLite database path (default: observer.sqlite)\n\
+  --limit <n>       Number of sessions per page, 1..1000 (default: 20)\n\
+  --offset <n>      Skip this many matching sessions (default: 0)\n\
+  --name <name>     Exact, case-sensitive session-name match\n\
+  --json            Output session identities, lifecycle and recorded quality as JSON\n\
+  --color <mode>    Color output: auto|always|never (default: auto)\n\
+  --no-color        Disable color output\n\
+  -h, --help        Show this help\n\
+  -V, --version     Show version\n\n\
+Known start times (or last-event times for legacy runs) sort newest first.\n\
+Unknown chronology sorts last. An unfinished session is not proof of a live monitor.\n\
+Catalog quality summarizes recorded receipts; report --strict verifies retained history.\n\n\
+EXAMPLES:\n\
+  rano sessions --limit 20\n\
+  rano sessions --limit 20 --offset 20\n\
+  rano sessions --name approved-run --json\n\
+  rano report --run-id <id-from-catalog> --strict --json\n"
     );
 }
 
@@ -14463,6 +14579,283 @@ fn open_export_output(
 }
 
 // ============================================================================
+// Session Catalog Output
+// ============================================================================
+
+fn run_sessions(args: SessionsArgs) -> Result<(), String> {
+    let path = Path::new(&args.sqlite_path);
+    if !path.exists() {
+        return Err(format!("SQLite file not found: {}", args.sqlite_path));
+    }
+    let mut conn = open_history(path)?;
+    // All rows share one snapshot, released before writing to a slow output pipe.
+    let catalog = {
+        let snapshot = conn
+            .transaction()
+            .map_err(|error| format!("Failed to start session catalog snapshot: {error}"))?;
+        query_sessions(&snapshot, args.limit, args.offset, args.name.as_deref())?
+    };
+    let text = if args.json {
+        format_sessions_json(&args, &catalog)
+    } else {
+        format_sessions_pretty(&args, &catalog, resolve_color_mode(args.color))
+    };
+    let mut output = io::stdout().lock();
+    output
+        .write_all(text.as_bytes())
+        .and_then(|_| output.flush())
+        .map_err(|error| format!("Failed to write session catalog: {error}"))
+}
+
+fn format_sessions_json(args: &SessionsArgs, catalog: &SessionCatalog) -> String {
+    let optional_text = |value: Option<&str>| {
+        value.map_or_else(
+            || "null".to_string(),
+            |value| format!("\"{}\"", escape_json(value)),
+        )
+    };
+    let sessions = catalog
+        .sessions
+        .iter()
+        .map(|session| {
+            format!(
+                concat!(
+                    "{{\"run_id\":\"{}\",\"session_name\":{},",
+                    "\"start_ts\":{},\"end_ts\":{},\"last_event_ts\":{},",
+                    "\"order_ts\":{},\"order_basis\":\"{}\",",
+                    "\"lifecycle\":\"{}\",\"event_count\":{},\"quality\":{}}}"
+                ),
+                escape_json(&session.run_id),
+                optional_text(session.session_name.as_deref()),
+                optional_text(session.start_ts.as_deref()),
+                optional_text(session.end_ts.as_deref()),
+                optional_text(session.last_event_ts.as_deref()),
+                optional_text(session.order_ts.as_deref()),
+                session.order_basis,
+                session.lifecycle,
+                session.event_count,
+                session.quality.json(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let next_offset = catalog
+        .truncated
+        .then(|| args.offset.checked_add(catalog.sessions.len()))
+        .flatten()
+        .map_or_else(|| "null".to_string(), |offset| offset.to_string());
+    format!(
+        concat!(
+            "{{\"meta\":{{\"version\":\"1.0\",\"limit\":{},\"offset\":{},",
+            "\"count\":{},\"truncated\":{},\"next_offset\":{},\"name_filter\":{},",
+            "\"ordering\":\"recorded_time_desc_unknown_last\",",
+            "\"quality_validation\":\"recorded_receipts\",",
+            "\"unidentified_events_scope\":\"database\"}},",
+            "\"unidentified_events\":{},\"sessions\":[{}]}}\n"
+        ),
+        args.limit,
+        args.offset,
+        catalog.sessions.len(),
+        catalog.truncated,
+        next_offset,
+        optional_text(args.name.as_deref()),
+        catalog.unidentified_events,
+        sessions,
+    )
+}
+
+fn format_sessions_pretty(
+    args: &SessionsArgs,
+    catalog: &SessionCatalog,
+    color_enabled: bool,
+) -> String {
+    let bold = if color_enabled { "\x1b[1m" } else { "" };
+    let reset = if color_enabled { "\x1b[0m" } else { "" };
+    let text = |value: Option<&str>, missing: &str| {
+        value
+            .map(|value| display_text(value).into_owned())
+            .unwrap_or_else(|| missing.to_string())
+    };
+    let mut output = format!(
+        "{bold}Recorded sessions{reset} ({} shown, offset {})\n\
+         Order: known start times or legacy last events, newest first; unknown dates last.\n",
+        catalog.sessions.len(),
+        args.offset,
+    );
+    if let Some(name) = &args.name {
+        output.push_str(&format!("Exact name: {}\n", display_text(name)));
+    }
+    if catalog.sessions.is_empty() {
+        output.push_str("\nNo sessions on this page.\n");
+    }
+    for session in &catalog.sessions {
+        output.push_str(&format!(
+            concat!(
+                "\n{}{}{}  [{}; quality={}]\n",
+                "  name: {}\n",
+                "  start: {}  end: {}\n",
+                "  stored events: {}  last event: {}\n",
+                "  ordering: {} ({})\n",
+            ),
+            bold,
+            display_text(&session.run_id),
+            reset,
+            session.lifecycle,
+            session.quality.state(),
+            text(session.session_name.as_deref(), "(unavailable)"),
+            text(session.start_ts.as_deref(), "(unknown)"),
+            text(session.end_ts.as_deref(), "(not recorded)"),
+            session.event_count,
+            text(session.last_event_ts.as_deref(), "(unknown or no events)"),
+            text(session.order_ts.as_deref(), "(unknown)"),
+            session.order_basis,
+        ));
+    }
+    output.push_str(&format!(
+        "\nEvents without a usable run ID in this database: {}\n",
+        catalog.unidentified_events,
+    ));
+    if catalog.truncated
+        && let Some(offset) = args.offset.checked_add(catalog.sessions.len())
+    {
+        output.push_str(&format!(
+            "More sessions are available; repeat with --offset {offset} and the same filters.\n"
+        ));
+    }
+    output.push_str(
+        "An unfinished session does not establish a live monitor. Quality summarizes recorded\n\
+         receipts; use report --run-id <id> --strict to verify retained history.\n",
+    );
+    output
+}
+
+#[cfg(test)]
+mod session_catalog_cli_tests {
+    use super::*;
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+    #[test]
+    fn catalog_output_preserves_json_identity_and_escapes_terminal_controls() {
+        let value = "run\"\\\n\u{1b}[31m雪";
+        let args = SessionsArgs {
+            limit: 1,
+            offset: 7,
+            name: Some(value.to_string()),
+            ..SessionsArgs::default()
+        };
+        let catalog = SessionCatalog {
+            sessions: vec![SessionCatalogEntry {
+                run_id: value.to_string(),
+                session_name: Some(value.to_string()),
+                start_ts: None,
+                end_ts: None,
+                last_event_ts: None,
+                order_ts: None,
+                order_basis: "unknown",
+                lifecycle: "unknown",
+                event_count: 2,
+                quality: ReportQuality {
+                    sessions: 1,
+                    unknown_sessions: 1,
+                    ..ReportQuality::default()
+                },
+            }],
+            truncated: true,
+            unidentified_events: 3,
+        };
+        let output = format_sessions_json(&args, &catalog);
+        let conn = Connection::open_in_memory().unwrap();
+        let decoded: (String, String, i64, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.sessions[0].run_id'), \
+                    json_extract(?1,'$.sessions[0].session_name'), \
+                    json_extract(?1,'$.meta.next_offset'), \
+                    json_array_length(?1,'$.sessions'), \
+                    json_extract(?1,'$.unidentified_events'), \
+                    json_extract(?1,'$.sessions[0].start_ts')",
+                [&output],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            decoded,
+            (value.to_string(), value.to_string(), 8, 1, 3, None)
+        );
+        let pretty = format_sessions_pretty(&args, &catalog, false);
+        assert!(!pretty.contains('\u{1b}'));
+        assert!(!pretty.contains(value));
+        assert!(pretty.contains(display_text(value).as_ref()));
+        assert!(pretty.contains("--offset 8"));
+        let empty = SessionCatalog {
+            sessions: Vec::new(),
+            truncated: false,
+            unidentified_events: 3,
+        };
+        let output = format_sessions_json(&args, &empty);
+        let decoded: (i64, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT json_array_length(?1,'$.sessions'), \
+                    json_extract(?1,'$.meta.next_offset'), \
+                    json_extract(?1,'$.unidentified_events')",
+                [&output],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(decoded, (0, None, 3));
+    }
+
+    #[test]
+    fn catalog_options_bound_pages_and_preserve_literal_names() {
+        let defaults = parse_sessions_args(&[]).unwrap();
+        assert_eq!((defaults.limit, defaults.offset), (20, 0));
+        let parsed = parse_sessions_args(&args(&[
+            "--sqlite",
+            "history.sqlite",
+            "--limit",
+            "1000",
+            "--offset",
+            "42",
+            "--name",
+            "--help",
+            "--json",
+            "--no-color",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.sqlite_path, "history.sqlite");
+        assert_eq!((parsed.limit, parsed.offset), (1000, 42));
+        assert_eq!(parsed.name.as_deref(), Some("--help"));
+        assert!(parsed.json);
+        assert!(matches!(parsed.color, ColorMode::Never));
+        for values in [
+            vec!["--limit", "0"],
+            vec!["--limit", "1001"],
+            vec!["--limit", "-1"],
+            vec!["--offset", "-1"],
+            vec!["--offset", "18446744073709551615"],
+            vec!["--name"],
+            vec!["--sqlite"],
+            vec!["--limit"],
+            vec!["--offset"],
+            vec!["--color", "invalid"],
+            vec!["--unknown"],
+            vec!["unexpected"],
+        ] {
+            assert!(parse_sessions_args(&args(&values)).is_err(), "{values:?}");
+        }
+    }
+}
+
+// ============================================================================
 // Diff Subcommand
 // ============================================================================
 
@@ -14940,7 +15333,7 @@ fn resolve_session_reference(conn: &Connection, reference: &str) -> Result<Strin
         }
     }
     Err(format!(
-        "Session '{}' not found; use a stored run ID or an unambiguous session name",
+        "Session '{}' not found; run rano sessions to discover stored run IDs and names",
         reference
     ))
 }
@@ -15601,6 +15994,536 @@ fn expand_status_template(template: &str, data: &StatusData) -> String {
     );
 
     result
+}
+
+// ============================================================================
+// Session Catalog Queries
+// ============================================================================
+
+#[derive(Debug)]
+struct SessionCatalog {
+    sessions: Vec<SessionCatalogEntry>,
+    truncated: bool,
+    unidentified_events: u64,
+}
+
+#[derive(Debug)]
+struct SessionCatalogEntry {
+    run_id: String,
+    session_name: Option<String>,
+    start_ts: Option<String>,
+    end_ts: Option<String>,
+    last_event_ts: Option<String>,
+    order_ts: Option<String>,
+    order_basis: &'static str,
+    lifecycle: &'static str,
+    event_count: u64,
+    quality: ReportQuality,
+}
+
+/// Read a bounded page from the caller's history snapshot. Missing chronology
+/// remains visible without treating an event timestamp as a session start.
+fn query_sessions(
+    conn: &Connection,
+    limit: usize,
+    offset: usize,
+    name: Option<&str>,
+) -> Result<SessionCatalog, String> {
+    if !(1..=SESSION_CATALOG_MAX_LIMIT).contains(&limit) {
+        return Err(format!(
+            "Session limit must be between 1 and {SESSION_CATALOG_MAX_LIMIT}"
+        ));
+    }
+    let fetch_limit = limit
+        .checked_add(1)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or_else(|| "Session limit exceeds the SQLite integer range".to_string())?;
+    let offset = i64::try_from(offset)
+        .map_err(|_| "Session offset exceeds the SQLite integer range".to_string())?;
+    if !table_exists(conn, "events")? {
+        return Err("Database does not contain rano event data (missing events table)".to_string());
+    }
+    if !column_exists(conn, "events", "run_id")? {
+        return Err("Database schema missing run_id in events table".to_string());
+    }
+    let has_sessions = table_exists(conn, "sessions")?;
+    if has_sessions && !column_exists(conn, "sessions", "run_id")? {
+        return Err("Database schema missing run_id in sessions table".to_string());
+    }
+    let has_end = has_sessions && column_exists(conn, "sessions", "end_ts")?;
+    let mut metadata_columns = Vec::new();
+    for column in ["session_name", "start_ts", "end_ts"] {
+        metadata_columns.push(
+            if has_sessions && column_exists(conn, "sessions", column)? {
+                format!("s.{column}")
+            } else {
+                "NULL".to_string()
+            },
+        );
+    }
+    let event_time = if column_exists(conn, "events", "ts")? {
+        "rano_report_utc(e.ts)"
+    } else {
+        "NULL"
+    };
+    // One unorderable row makes the last event time unknown. Taking only the
+    // maximum valid timestamp could incorrectly rank an imported legacy run.
+    let last_event =
+        format!("CASE WHEN COUNT(*)=COUNT({event_time}) THEN MAX({event_time}) ELSE NULL END");
+    let legacy_time =
+        format!("(SELECT {last_event} FROM events e WHERE e.run_id=i.run_id COLLATE BINARY)");
+    let mut identities = String::from(
+        "SELECT run_id COLLATE BINARY AS run_id FROM events \
+         WHERE run_id IS NOT NULL AND run_id<>'' COLLATE BINARY",
+    );
+    if has_sessions {
+        identities.push_str(
+            " UNION SELECT run_id COLLATE BINARY AS run_id FROM sessions \
+             WHERE run_id IS NOT NULL AND run_id<>'' COLLATE BINARY",
+        );
+    }
+    let metadata_present = if has_sessions {
+        "s.run_id IS NOT NULL"
+    } else {
+        "0"
+    };
+    let ordering = if has_sessions {
+        format!(
+            "CASE WHEN s.run_id IS NOT NULL THEN rano_report_utc({}) ELSE {legacy_time} END",
+            metadata_columns[1]
+        )
+    } else {
+        legacy_time
+    };
+    let metadata_join = if has_sessions {
+        " LEFT JOIN sessions s ON s.run_id=i.run_id COLLATE BINARY"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "WITH identities AS ({identities}), candidates AS (\
+         SELECT i.run_id,{} AS session_name,{} AS start_ts,{} AS end_ts,\
+         {metadata_present} AS metadata_present,{ordering} AS order_ts \
+         FROM (SELECT DISTINCT run_id COLLATE BINARY AS run_id FROM identities) i{metadata_join} \
+         WHERE (?1 IS NULL OR {}=?1 COLLATE BINARY)) \
+         SELECT run_id,session_name,start_ts,end_ts,metadata_present,order_ts FROM candidates \
+         ORDER BY (order_ts IS NULL),order_ts DESC,run_id COLLATE BINARY DESC LIMIT ?2 OFFSET ?3",
+        metadata_columns[0], metadata_columns[1], metadata_columns[2], metadata_columns[0],
+    );
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|error| format!("Failed to prepare session catalog: {error}"))?;
+    let mut selected = statement
+        .query_map(params![name, fetch_limit, offset], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .map_err(|error| format!("Failed to query session catalog: {error}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| format!("Failed to read session catalog: {error}"))?;
+    let truncated = selected.len() > limit;
+    selected.truncate(limit);
+
+    // Count and validate only displayed runs. Modern archives can choose a page
+    // from metadata before scanning each selected run's retained event rows.
+    let mut counts = conn
+        .prepare(&format!(
+            "SELECT COUNT(*),{last_event} FROM events e WHERE e.run_id=? COLLATE BINARY"
+        ))
+        .map_err(|error| format!("Failed to prepare session event counts: {error}"))?;
+    let mut sessions = Vec::with_capacity(selected.len());
+    for (run_id, session_name, start_ts, end_ts, metadata_present, order_ts) in selected {
+        let (event_count, last_event_ts) = counts
+            .query_row([&run_id], |row| {
+                Ok((
+                    decode_sqlite_count(0, row.get(0)?)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .map_err(|error| format!("Failed to count events for session '{run_id}': {error}"))?;
+        let quality = query_session_quality(conn, &ReportFilter::session(&run_id), false)?;
+        let lifecycle = if !metadata_present {
+            "legacy"
+        } else if !has_end {
+            "unknown"
+        } else if end_ts.is_some() {
+            "ended"
+        } else {
+            "unfinished"
+        };
+        let order_basis = if order_ts.is_none() {
+            "unknown"
+        } else if metadata_present {
+            "session_start"
+        } else {
+            "last_event"
+        };
+        sessions.push(SessionCatalogEntry {
+            run_id,
+            session_name,
+            start_ts,
+            end_ts,
+            last_event_ts,
+            order_ts,
+            order_basis,
+            lifecycle,
+            event_count,
+            quality,
+        });
+    }
+    let unidentified_events = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE run_id IS NULL OR run_id='' COLLATE BINARY",
+            [],
+            |row| decode_sqlite_count(0, row.get(0)?),
+        )
+        .map_err(|error| format!("Failed to count events without run identity: {error}"))?;
+    Ok(SessionCatalog {
+        sessions,
+        truncated,
+        unidentified_events,
+    })
+}
+
+#[cfg(test)]
+mod session_catalog_tests {
+    use super::*;
+
+    fn catalog_database() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(run_id TEXT,ts TEXT);
+             CREATE TABLE sessions(run_id TEXT,session_name TEXT,start_ts TEXT,end_ts TEXT);
+             CREATE TABLE session_sqlite_outcomes(run_id TEXT,observed INTEGER,persisted INTEGER,queue_lost INTEGER,write_lost INTEGER,metadata_lost INTEGER,failed INTEGER);
+             CREATE TABLE session_observation_outcomes(run_id TEXT,polls INTEGER,incomplete_polls INTEGER,observation_errors INTEGER,failed INTEGER,pcap_json TEXT,ptr_json TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn catalog_keeps_empty_failed_unfinished_and_legacy_runs() {
+        let conn = catalog_database();
+        conn.execute_batch(
+            "INSERT INTO sessions VALUES
+             ('empty','baseline','2026-01-05','2026-01-06'),
+             ('lost','baseline','2026-01-04','2026-01-05'),
+             ('unfinished','current','2026-01-03',NULL);
+             INSERT INTO events VALUES
+             ('unfinished','2026-01-03'),('legacy','2026-01-02'),
+             (NULL,'2026-01-01'),('','2026-01-01');
+             INSERT INTO session_sqlite_outcomes VALUES
+             ('empty',0,0,0,0,0,0),('lost',3,0,0,3,0,1),('unfinished',99,99,0,0,0,0);
+             INSERT INTO session_observation_outcomes VALUES
+             ('empty',2,0,0,0,NULL,NULL),('lost',3,1,1,1,NULL,NULL),
+             ('unfinished',99,0,0,0,NULL,NULL);",
+        )
+        .unwrap();
+        let catalog = query_sessions(&conn, 20, 0, None).unwrap();
+        let rows: Vec<_> = catalog
+            .sessions
+            .iter()
+            .map(|row| {
+                (
+                    row.run_id.as_str(),
+                    row.lifecycle,
+                    row.event_count,
+                    row.quality.state(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("empty", "ended", 0, "no_recorded_failures"),
+                ("lost", "ended", 0, "degraded"),
+                ("unfinished", "unfinished", 1, "unknown"),
+                ("legacy", "legacy", 1, "unknown"),
+            ]
+        );
+        assert!(!catalog.truncated);
+        assert_eq!(catalog.unidentified_events, 2);
+        assert_eq!(catalog.sessions[1].quality.sqlite.write_lost, 3);
+        assert_eq!(catalog.sessions[2].quality.sqlite_accounted, 0);
+        assert_eq!(catalog.sessions[2].quality.observation_accounted, 0);
+        assert_eq!(catalog.sessions[3].quality.legacy_sessions, 1);
+        assert!(
+            resolve_session_reference(&conn, "baseline")
+                .unwrap_err()
+                .contains("Ambiguous")
+        );
+        for row in &catalog.sessions {
+            assert_eq!(
+                resolve_session_reference(&conn, &row.run_id).unwrap(),
+                row.run_id
+            );
+        }
+
+        let page = query_sessions(&conn, 2, 1, None).unwrap();
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|row| row.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lost", "unfinished"]
+        );
+        assert!(page.truncated);
+        assert_eq!(page.unidentified_events, 2);
+        let named = query_sessions(&conn, 1, 1, Some("baseline")).unwrap();
+        assert_eq!(named.sessions[0].run_id, "lost");
+        assert!(!named.truncated);
+        assert_eq!(named.unidentified_events, 2);
+        let exhausted = query_sessions(&conn, 20, 4, None).unwrap();
+        assert!(exhausted.sessions.is_empty());
+        assert!(!exhausted.truncated);
+        assert_eq!(exhausted.unidentified_events, 2);
+    }
+
+    #[test]
+    fn catalog_orders_normalized_dates_and_keeps_unknown_chronology() {
+        let conn = catalog_database();
+        conn.execute_batch(
+            "INSERT INTO sessions VALUES
+             ('offset',NULL,'2026-01-01T13:00:00+02:00',NULL),
+             ('z',NULL,'2026-01-01T11:00:00Z',NULL),
+             ('fraction',NULL,'2026-01-01T10:59:59.999999999Z',NULL),
+             ('missing',NULL,NULL,NULL),('broken',NULL,'not-a-date',NULL);
+             INSERT INTO events VALUES
+             ('legacy-new','2026-01-02'),('missing','2026-01-10'),
+             ('legacy-bad','2026-01-09'),('legacy-bad','not-a-date');",
+        )
+        .unwrap();
+        let catalog = query_sessions(&conn, 20, 0, None).unwrap();
+        assert_eq!(
+            catalog
+                .sessions
+                .iter()
+                .map(|row| row.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "legacy-new",
+                "z",
+                "offset",
+                "fraction",
+                "missing",
+                "legacy-bad",
+                "broken"
+            ]
+        );
+        assert_eq!(catalog.sessions[0].order_basis, "last_event");
+        assert_eq!(catalog.sessions[1].order_basis, "session_start");
+        assert_eq!(catalog.sessions[1].order_ts, catalog.sessions[2].order_ts);
+        assert_eq!(
+            catalog.sessions[2].start_ts.as_deref(),
+            Some("2026-01-01T13:00:00+02:00")
+        );
+        assert!(catalog.sessions[4].last_event_ts.is_some());
+        assert!(catalog.sessions[5].last_event_ts.is_none());
+        assert_eq!(catalog.sessions[5].event_count, 2);
+        for row in &catalog.sessions[4..] {
+            assert_eq!(row.order_basis, "unknown");
+            assert!(row.order_ts.is_none());
+        }
+        assert_eq!(catalog.sessions[6].start_ts.as_deref(), Some("not-a-date"));
+    }
+
+    #[test]
+    fn catalog_preserves_binary_ids_and_exact_names_in_imported_schemas() {
+        for collation in ["NOCASE", "RTRIM"] {
+            let conn = Connection::open_in_memory().unwrap();
+            configure_query_connection(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE events(run_id TEXT COLLATE {collation},ts TEXT);
+                 CREATE TABLE sessions(run_id TEXT COLLATE {collation},session_name TEXT COLLATE {collation},start_ts TEXT,end_ts TEXT);
+                 INSERT INTO sessions VALUES
+                 ('Run','Baseline','2026-01-01','2026-01-02'),
+                 ('run','baseline','2026-01-01','2026-01-02'),
+                 ('run ','baseline ','2026-01-01','2026-01-02');
+                 INSERT INTO events VALUES
+                 ('Run','2026-01-01'),('run','2026-01-01'),('run','2026-01-01'),
+                 ('run ','2026-01-01'),('run ','2026-01-01'),('run ','2026-01-01');"
+            ))
+            .unwrap();
+            let catalog = query_sessions(&conn, 20, 0, None).unwrap();
+            assert_eq!(
+                catalog
+                    .sessions
+                    .iter()
+                    .map(|row| (row.run_id.as_str(), row.event_count))
+                    .collect::<Vec<_>>(),
+                vec![("run ", 3), ("run", 2), ("Run", 1)]
+            );
+            for (name, id, count) in [
+                ("Baseline", "Run", 1),
+                ("baseline", "run", 2),
+                ("baseline ", "run ", 3),
+            ] {
+                let named = query_sessions(&conn, 20, 0, Some(name)).unwrap();
+                assert_eq!(named.sessions.len(), 1);
+                assert_eq!(named.sessions[0].run_id, id);
+                assert_eq!(named.sessions[0].session_name.as_deref(), Some(name));
+                assert_eq!(named.sessions[0].event_count, count);
+                assert_eq!(named.sessions[0].quality.sessions, 1);
+            }
+            assert!(
+                query_sessions(&conn, 20, 0, Some("' OR 1=1 --"))
+                    .unwrap()
+                    .sessions
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_distinguishes_missing_metadata_from_missing_end_columns() {
+        let legacy = Connection::open_in_memory().unwrap();
+        configure_query_connection(&legacy).unwrap();
+        legacy
+            .execute_batch("CREATE TABLE events(run_id TEXT);")
+            .unwrap();
+        let empty = query_sessions(&legacy, 20, 0, None).unwrap();
+        assert!(empty.sessions.is_empty());
+        assert_eq!(empty.unidentified_events, 0);
+        legacy
+            .execute_batch("INSERT INTO events VALUES (NULL),('');")
+            .unwrap();
+        let anonymous = query_sessions(&legacy, 20, 0, None).unwrap();
+        assert!(anonymous.sessions.is_empty());
+        assert_eq!(anonymous.unidentified_events, 2);
+        legacy
+            .execute_batch("INSERT INTO events VALUES ('legacy');")
+            .unwrap();
+        let catalog = query_sessions(&legacy, 20, 0, None).unwrap();
+        assert_eq!(catalog.sessions[0].lifecycle, "legacy");
+        assert_eq!(catalog.sessions[0].order_basis, "unknown");
+        assert_eq!(catalog.sessions[0].event_count, 1);
+        assert!(catalog.sessions[0].last_event_ts.is_none());
+        assert!(
+            query_sessions(&legacy, 20, 0, Some("legacy"))
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+
+        for columns in ["", ",start_ts TEXT"] {
+            let conn = Connection::open_in_memory().unwrap();
+            configure_query_connection(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE events(run_id TEXT,ts TEXT);
+                 CREATE TABLE sessions(run_id TEXT{columns});
+                 INSERT INTO sessions(run_id) VALUES ('skeletal');"
+            ))
+            .unwrap();
+            let catalog = query_sessions(&conn, 20, 0, None).unwrap();
+            let row = &catalog.sessions[0];
+            assert_eq!(row.lifecycle, "unknown");
+            assert_eq!(row.quality.state(), "unknown");
+            assert_eq!(row.quality.unfinished_sessions, 0);
+            assert_eq!(row.quality.legacy_sessions, 0);
+            assert!(row.session_name.is_none());
+            assert!(row.start_ts.is_none());
+            assert!(row.end_ts.is_none());
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_invalid_final_receipts_and_duplicate_metadata() {
+        for corruption in [
+            "UPDATE session_sqlite_outcomes SET persisted=2;",
+            "INSERT INTO sessions SELECT * FROM sessions;",
+            "INSERT INTO session_sqlite_outcomes SELECT * FROM session_sqlite_outcomes;",
+            "INSERT INTO session_observation_outcomes SELECT * FROM session_observation_outcomes;",
+        ] {
+            let conn = catalog_database();
+            conn.execute_batch(
+                "INSERT INTO sessions VALUES ('run','name','2026-01-01','2026-01-02');
+                 INSERT INTO events VALUES ('run','2026-01-01');
+                 INSERT INTO session_sqlite_outcomes VALUES ('run',1,1,0,0,0,0);
+                 INSERT INTO session_observation_outcomes VALUES ('run',1,0,0,0,NULL,NULL);",
+            )
+            .unwrap();
+            conn.execute_batch(corruption).unwrap();
+            let error = query_sessions(&conn, 1, 0, None).unwrap_err();
+            assert!(
+                error.contains("quality accounting"),
+                "{corruption}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_bad_limits_offsets_and_identity_schema() {
+        let conn = catalog_database();
+        for limit in [0, 1001, usize::MAX] {
+            assert!(query_sessions(&conn, limit, 0, None).is_err());
+        }
+        if usize::BITS > 63 {
+            assert!(
+                query_sessions(&conn, 20, usize::MAX, None)
+                    .unwrap_err()
+                    .contains("offset")
+            );
+        }
+        for (schema, expected) in [
+            ("", "missing events table"),
+            ("CREATE TABLE events(ts TEXT);", "run_id in events"),
+            (
+                "CREATE TABLE events(run_id TEXT); CREATE TABLE sessions(start_ts TEXT);",
+                "run_id in sessions",
+            ),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(schema).unwrap();
+            assert!(
+                query_sessions(&conn, 20, 0, None)
+                    .unwrap_err()
+                    .contains(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_reads_a_single_read_only_snapshot_while_monitor_writes() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let writer = Connection::open(database.path()).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE events(run_id TEXT,ts TEXT);
+             CREATE TABLE sessions(run_id TEXT,start_ts TEXT,end_ts TEXT);
+             INSERT INTO sessions VALUES ('old','2026-01-01',NULL);",
+            )
+            .unwrap();
+        let reader = open_history(database.path()).unwrap();
+        let snapshot = reader.unchecked_transaction().unwrap();
+        let before = query_sessions(&snapshot, 20, 0, None).unwrap();
+        assert_eq!(before.sessions[0].run_id, "old");
+        writer
+            .execute_batch(
+                "INSERT INTO sessions VALUES ('new','2026-01-02',NULL);
+             INSERT INTO events VALUES ('old','2026-01-02');",
+            )
+            .unwrap();
+        let during = query_sessions(&snapshot, 20, 0, None).unwrap();
+        assert_eq!(during.sessions.len(), 1);
+        assert_eq!(during.sessions[0].event_count, 0);
+        snapshot.commit().unwrap();
+        let after = query_sessions(&reader, 20, 0, None).unwrap();
+        assert_eq!(after.sessions[0].run_id, "new");
+        assert_eq!(after.sessions[1].event_count, 1);
+        assert!(
+            reader
+                .execute("INSERT INTO events VALUES ('forbidden','2026-01-03')", [])
+                .is_err()
+        );
+    }
 }
 
 // ============================================================================

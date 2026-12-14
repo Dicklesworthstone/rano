@@ -573,6 +573,44 @@ Literal URL characters and UTF-8 ref names are encoded as part of the ref;
 traversal, empty components and invalid Git ref syntax are rejected before
 transport. `--version` still selects the release installed by that installer.
 
+### `rano sessions`
+
+Discover the run IDs available for reports, exports, session comparisons and
+new-peer baselines without querying SQLite yourself.
+
+```bash
+# Show the 20 most recent recorded sessions
+rano sessions --sqlite observer.sqlite
+
+# Browse another page or find sessions with an exact, case-sensitive name
+rano sessions --limit 50 --offset 50
+rano sessions --name "before-upgrade" --json
+
+# Use a returned run ID to inspect or compare recorded history
+rano report --run-id "12345-1705512345000" --strict
+rano diff --old "12345-1705512345000" --new "12345-1705512355000"
+```
+
+The catalog includes sessions with no stored events, sessions that lost all their
+events, and older runs found only in event rows. It shows full run IDs, names,
+recorded start/end times, stored event counts and observation/persistence quality.
+`--limit` accepts 1–1000 entries (default 20); `--offset` skips entries after the
+optional exact `--name` filter. JSON includes `meta.truncated` and
+`meta.next_offset` for paging.
+
+Known session start times sort newest first. Runs without session metadata use
+their last event time; missing or invalid chronology sorts last. JSON identifies
+this basis through `order_basis` and provides the normalized `order_ts`, while
+preserving recorded start/end strings. Each page uses one read-only snapshot;
+concurrent inserts can shift offsets between separate commands.
+
+Lifecycle labels describe the record: `ended`, `unfinished`, `legacy` (event rows
+only), or `unknown` (metadata without an end-time column). An unfinished record
+does not establish that a monitor is running. Catalog quality summarizes recorded
+receipts; use `report --run-id <id> --strict` to check retained event counts against
+those receipts. Events with null or empty run IDs appear as a database-wide
+`unidentified_events` count, even when a name filter or page is selected.
+
 ### `rano report`
 
 Generate reports from SQLite event history.

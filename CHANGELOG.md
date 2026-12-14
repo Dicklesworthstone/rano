@@ -16,6 +16,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Discover recorded runs with `rano sessions`, including empty, all-loss and
+  legacy event-only sessions. The read-only catalog provides bounded pagination,
+  exact-name filtering, full run IDs, recorded lifecycle and quality, and JSON
+  output for selecting report, export, diff and new-peer baseline inputs.
+
 - Warn while positively observed TCP and connected UDP endpoints remain open
   beyond `--alert-active-duration-ms`, with monotonic timing, per-episode
   cooldowns and durable receipts. The live rule is independent of close-duration

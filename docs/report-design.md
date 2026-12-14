@@ -2,6 +2,55 @@
 
 Status: implemented report contract; the initial design belongs to bead rust_agent_network_observer-35w.2.1. Report insight repairs are tracked in reality-check task .8; their independent companion remains a separate qualification gate.
 
+## Session Discovery
+
+`rano sessions` exposes the identities needed by report, export, diff and new-peer
+baseline selection. It opens the history database read-only and reads each page
+within one SQLite snapshot. It never migrates a history database or creates a
+missing file.
+
+| Flag | Behavior | Default |
+|------|----------|---------|
+| `--sqlite <path>` | Existing history database | `observer.sqlite` |
+| `--limit <n>` | Page size, from 1 through 1000 | 20 |
+| `--offset <n>` | Nonnegative offset after filtering | 0 |
+| `--name <name>` | Exact, case-sensitive session name | no filter |
+| `--json` | Machine-readable catalog, schema version 1.0 | false |
+| `--color <auto\|always\|never>` | Pretty-output color policy | auto |
+| `--no-color` | Disable pretty-output color | false |
+
+The catalog unions nonempty run IDs from events and session metadata using binary
+identity comparisons. Metadata-only sessions remain visible, including empty runs
+and runs with complete persistence loss. Null and empty event identities are
+counted separately across the entire database. Names filter before pagination;
+the same name may identify several runs, whose full IDs remain individually
+selectable. A name that looks like an option is still a literal option value.
+
+Ordering uses normalized session start times, with a last-event fallback only for
+runs without metadata. Unknown or invalid chronology sorts after known dates;
+binary run ID descending breaks ties. A legacy run with any unparseable event
+timestamp has an unknown last-event time. Recorded start/end strings are preserved
+alongside `order_ts` and `order_basis` (`session_start`, `last_event`, or `unknown`).
+An unfinished record is not proof of live process activity. Lifecycle is `legacy`
+for an event-only run, `unknown` if metadata has no end-time column, `unfinished`
+for a null end time, and `ended` when an end value is recorded.
+
+JSON contains `sessions`, database-wide `unidentified_events`, and `meta` with
+`limit`, `offset`, `count`, `truncated`, `next_offset`, `name_filter`,
+`ordering: "recorded_time_desc_unknown_last"`,
+`quality_validation: "recorded_receipts"`, and
+`unidentified_events_scope: "database"`. Each session includes its full `run_id`,
+optional `session_name`, `start_ts`, `end_ts`, `last_event_ts`, `order_ts`,
+`order_basis`, `lifecycle`, `event_count`, and the report `quality` object.
+`next_offset` is null on the final page. An empty page is a successful empty array.
+Separate pages are separate snapshots, so inserts can shift offset pagination.
+
+Quality validates the selected runs' recorded outcome receipts, preserving
+degraded and unavailable accounting. It does not compare persisted receipts with
+retained event counts; `report --run-id <id> --strict` performs that check.
+Malformed receipts or duplicate selected metadata fail before any catalog output.
+JSON preserves exact identifiers, while pretty output escapes terminal controls.
+
 ## CLI Design
 
 ```bash

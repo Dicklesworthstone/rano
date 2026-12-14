@@ -131,6 +131,177 @@ event_count=$(sqlite3 "${SQLITE_PATH}" "SELECT COUNT(*) FROM events")
 session_count=$(sqlite3 "${SQLITE_PATH}" "SELECT COUNT(*) FROM sessions")
 e2e_info "Verified: ${event_count} events, ${session_count} sessions"
 
+# BEGIN SESSION_CATALOG_REGRESSION
+e2e_section "Discover recorded sessions and select their history without SQL"
+python3 - "$RANO_BIN" "$TMP_DIR" <<'PY' || e2e_fail "session catalog CLI regression failed"
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+binary = sys.argv[1]
+root = Path(sys.argv[2]) / 'session-catalog'
+root.mkdir()
+database = root / 'catalog.sqlite'
+hostile_id = 'unknown"\\\n\x1b[31m雪'
+hostile_name = 'name"\\\n\x1b[32m雪'
+with sqlite3.connect(database) as conn:
+    conn.executescript("""
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY, ts TEXT, run_id TEXT, event TEXT,
+            provider TEXT, comm TEXT, proto TEXT, remote_ip TEXT,
+            remote_port INTEGER, domain TEXT, duration_ms INTEGER
+        );
+        CREATE TABLE sessions (
+            run_id TEXT PRIMARY KEY, session_name TEXT COLLATE NOCASE,
+            start_ts TEXT, end_ts TEXT, connects INTEGER, closes INTEGER
+        );
+        CREATE TABLE session_sqlite_outcomes (
+            run_id TEXT PRIMARY KEY, observed INTEGER, persisted INTEGER,
+            queue_lost INTEGER, write_lost INTEGER, metadata_lost INTEGER, failed INTEGER
+        );
+        CREATE TABLE session_observation_outcomes (
+            run_id TEXT PRIMARY KEY, polls INTEGER, incomplete_polls INTEGER,
+            observation_errors INTEGER, failed INTEGER, pcap_json TEXT, ptr_json TEXT
+        );
+        INSERT INTO sessions VALUES
+          ('run-new','approved','2026-01-05T12:00:00+02:00','2026-01-05T10:02:00Z',1,0),
+          ('run-empty','approved','2026-01-04T10:00:00Z','2026-01-04T10:02:00Z',0,0),
+          ('run-lost','lost','2026-01-03T10:00:00Z','2026-01-03T10:02:00Z',3,0),
+          ('run-unfinished','current','2026-01-02T10:00:00Z',NULL,NULL,NULL);
+        INSERT INTO events(ts,run_id,event,provider,comm,proto,remote_ip,remote_port,domain) VALUES
+          ('2026-01-05T10:01:00Z','run-new','connect','anthropic','claude','tcp','203.0.113.9',443,'new.example.test'),
+          ('2026-01-01T10:01:00Z','run-legacy','connect','unknown','curl','udp','198.51.100.9',53,NULL),
+          ('2026-01-01T10:02:00Z',NULL,'alert','unknown',NULL,NULL,NULL,NULL,NULL),
+          ('2026-01-01T10:03:00Z','','alert','unknown',NULL,NULL,NULL,NULL,NULL);
+        INSERT INTO session_sqlite_outcomes VALUES
+          ('run-new',1,1,0,0,0,0),('run-empty',0,0,0,0,0,0),
+          ('run-lost',3,0,0,3,0,1),('run-unfinished',99,99,0,0,0,0);
+        INSERT INTO session_observation_outcomes VALUES
+          ('run-new',2,0,0,0,NULL,NULL),('run-empty',2,0,0,0,NULL,NULL),
+          ('run-lost',2,0,0,0,NULL,NULL),('run-unfinished',99,0,0,0,NULL,NULL);
+    """)
+    conn.execute('INSERT INTO sessions VALUES (?,?,NULL,NULL,NULL,NULL)', (hostile_id, hostile_name))
+conn.close()
+original_digest = hashlib.sha256(database.read_bytes()).hexdigest()
+
+def invoke(label, options=(), *, command='sessions', db=database, success=True, pretty=False, executable=binary):
+    args = [executable, command, '--sqlite', str(db), *options]
+    args += ['--no-color'] if pretty else ['--json']
+    result = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    (root / f'{label}.stdout').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert (result.returncode == 0) == success, f'{label}: exit {result.returncode}: {result.stderr}'
+    if not success:
+        assert not result.stdout, f'{label}: failed command emitted partial stdout'
+        assert result.stderr.strip(), f'{label}: failure omitted its diagnostic'
+    return result
+
+def catalog(label, options=(), **kwargs):
+    return json.loads(invoke(label, options, **kwargs).stdout)
+
+all_runs = catalog('all-runs')
+expected_ids = ['run-new', 'run-empty', 'run-lost', 'run-unfinished', 'run-legacy', hostile_id]
+assert [row['run_id'] for row in all_runs['sessions']] == expected_ids
+assert all_runs['meta'] == {
+    'version': '1.0', 'limit': 20, 'offset': 0, 'count': 6, 'truncated': False,
+    'next_offset': None, 'name_filter': None, 'ordering': 'recorded_time_desc_unknown_last',
+    'quality_validation': 'recorded_receipts', 'unidentified_events_scope': 'database',
+}
+assert all_runs['unidentified_events'] == 2
+rows = {row['run_id']: row for row in all_runs['sessions']}
+assert rows['run-new']['order_ts'] == '2026-01-05T10:00:00.000000000Z'
+assert rows['run-new']['event_count'] == 1 and rows['run-new']['lifecycle'] == 'ended'
+assert rows['run-empty']['event_count'] == 0 and rows['run-empty']['quality']['state'] == 'no_recorded_failures'
+assert rows['run-lost']['event_count'] == 0 and rows['run-lost']['quality']['state'] == 'degraded'
+assert rows['run-lost']['quality']['sqlite']['write_lost'] == 3
+assert rows['run-unfinished']['lifecycle'] == 'unfinished'
+assert rows['run-unfinished']['quality']['state'] == 'unknown'
+assert rows['run-unfinished']['quality']['sqlite']['accounted_sessions'] == 0, 'stale unfinished receipt was exposed'
+assert rows['run-legacy']['lifecycle'] == 'legacy' and rows['run-legacy']['order_basis'] == 'last_event'
+assert rows['run-legacy']['quality']['legacy_sessions'] == 1
+assert rows[hostile_id]['session_name'] == hostile_name
+assert rows[hostile_id]['order_ts'] is None and rows[hostile_id]['order_basis'] == 'unknown'
+
+paged_ids = []
+for offset, expected_next in [(0, 2), (2, 4), (4, None)]:
+    page = catalog(f'page-{offset}', ['--limit', '2', '--offset', str(offset)])
+    assert len(page['sessions']) == page['meta']['count'] == 2
+    assert page['meta']['next_offset'] == expected_next
+    assert page['meta']['truncated'] == (expected_next is not None)
+    assert page['unidentified_events'] == 2
+    paged_ids.extend(row['run_id'] for row in page['sessions'])
+assert paged_ids == expected_ids, 'pagination lost or repeated an identity'
+assert catalog('past-end', ['--offset', '100'])['sessions'] == []
+approved = catalog('approved', ['--name', 'approved'])
+assert [row['run_id'] for row in approved['sessions']] == ['run-new', 'run-empty']
+named_page = catalog('approved-page', ['--name', 'approved', '--limit', '1', '--offset', '1'])
+assert named_page['meta']['name_filter'] == 'approved' and named_page['meta']['next_offset'] is None
+assert named_page['sessions'][0]['run_id'] == 'run-empty' and named_page['unidentified_events'] == 2
+for label, name in [('case-sensitive', 'Approved'), ('literal-name', "' OR 1=1 --")]:
+    assert catalog(label, ['--name', name])['sessions'] == []
+assert catalog('hostile-name', ['--name', hostile_name])['sessions'][0]['run_id'] == hostile_id
+pretty = invoke('pretty', ['--limit', '3'], pretty=True).stdout
+assert 'Recorded sessions' in pretty and 'quality=degraded' in pretty and '--offset 3' in pretty
+assert 'run-empty' in pretty and 'stored events: 0' in pretty
+pretty_hostile = invoke('pretty-hostile', ['--name', hostile_name], pretty=True).stdout
+assert '\x1b' not in pretty_hostile, 'stored terminal control escaped into pretty output'
+
+# The returned exact IDs disambiguate names and remain useful when --latest
+# cannot choose between dated sessions and imported metadata without a start.
+invoke('ambiguous-name', ['--run-id', 'approved'], command='report', success=False)
+invoke('unknown-latest', ['--latest'], command='report', success=False)
+new_id, empty_id = [row['run_id'] for row in approved['sessions']]
+for run_id, count in [(new_id, 1), (empty_id, 0)]:
+    report = catalog(f'report-{run_id}', ['--run-id', run_id, '--strict'], command='report')
+    assert report['session']['run_id'] == run_id and report['summary']['total_events'] == count
+    assert report['quality']['state'] == 'no_recorded_failures'
+comparison = catalog('diff-returned-ids', ['--old', empty_id, '--new', new_id, '--strict'], command='diff')
+assert comparison['old_run_id'] == empty_id and comparison['new_run_id'] == new_id
+assert comparison['new_domains'] == ['new.example.test']
+assert comparison['quality']['old']['state'] == comparison['quality']['new']['state'] == 'no_recorded_failures'
+
+legacy = root / 'legacy.sqlite'
+with sqlite3.connect(legacy) as conn:
+    conn.execute('CREATE TABLE events(run_id TEXT,ts TEXT)')
+conn.close()
+empty = catalog('empty-database', db=legacy)
+assert empty['sessions'] == [] and empty['meta']['count'] == 0 and not empty['meta']['truncated']
+with sqlite3.connect(legacy) as conn:
+    conn.executemany('INSERT INTO events VALUES (?,?)', [('legacy-a', '2026-01-01'), ('legacy-b', '2026-01-02')])
+conn.close()
+legacy_rows = catalog('events-only-legacy', db=legacy)['sessions']
+assert [row['run_id'] for row in legacy_rows] == ['legacy-b', 'legacy-a']
+assert all(row['lifecycle'] == 'legacy' and row['event_count'] == 1 and row['session_name'] is None for row in legacy_rows)
+assert all(row['quality']['state'] == 'unknown' and row['order_basis'] == 'last_event' for row in legacy_rows)
+
+missing = root / 'must-not-be-created.sqlite'
+invoke('missing-database', db=missing, success=False)
+assert not list(root.glob('must-not-be-created.sqlite*')), 'history lookup created a database or sidecar'
+for label, options in [('zero-limit', ['--limit', '0']), ('large-limit', ['--limit', '1001']), ('negative-offset', ['--offset', '-1'])]:
+    invoke(label, options, success=False)
+corrupt = root / 'corrupt.sqlite'
+with sqlite3.connect(database) as source, sqlite3.connect(corrupt) as destination:
+    source.backup(destination)
+    destination.execute("UPDATE session_sqlite_outcomes SET persisted=2 WHERE run_id='run-new'")
+source.close()
+destination.close()
+for pretty_output in [False, True]:
+    failed = invoke(f'corrupt-{pretty_output}', db=corrupt, success=False, pretty=pretty_output)
+    assert failed.returncode == 1 and 'accounting' in failed.stderr
+assert hashlib.sha256(database.read_bytes()).hexdigest() == original_digest, 'catalog/history reads changed the fixture'
+
+baseline = os.environ.get('RANO_SESSIONS_BASELINE')
+if baseline:
+    prior = invoke('baseline-no-catalog', executable=baseline, success=False)
+    assert 'sessions' in prior.stderr, 'baseline failed for an unrelated reason'
+print('PASS session catalog: six discoverable runs, complete pages, exact names, healthy empty versus all-loss, legacy/unfinished evidence, returned IDs used by strict report/diff, read-only errors with no partial output', flush=True)
+PY
+# END SESSION_CATALOG_REGRESSION
+
 e2e_section "Aggregate report retains known loss and unavailable session evidence"
 python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY' || e2e_fail "aggregate report quality accounting failed"
 import json
