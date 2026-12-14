@@ -429,7 +429,43 @@ and offline replay. Both directions are selected so peer handshake and ACK
 checks remain available, while SNI evidence keeps the actual destination port
 in its full flow tuple. UDP is never treated as TLS, and DNS on port 53 retains
 its separate decoder. This does not add QUIC decoding, decrypt encrypted
-ClientHello names, or negotiate TLS upgrades in cleartext protocols.
+ClientHello names, or negotiate application protocols.
+
+### HTTP CONNECT tunnels
+
+On a selected SNI port, capture also recognizes an HTTP/1.0 or HTTP/1.1
+CONNECT prelude before the TLS ClientHello. For a proxy on port 3128, select
+`--pcap-sni-ports 443,3128`. A hostname is emitted only from the complete inner
+ClientHello, after an observed successful `2xx` response. The CONNECT authority
+never supplies a hostname. SNI evidence retains the actual client-to-proxy
+tuple and the inner ClientHello's first-byte capture time; it does not replace
+the recorded proxy endpoint with the requested destination.
+
+Tunnel admission requires the first observed active-open TCP epoch, its server
+SYN/ACK, and the complete request. The response must acknowledge the whole
+request and arrive contiguously from the server's initial sequence, with
+identical retransmission overlaps. Reused/recovered tuples, unanchored HTTP
+preludes, response gaps, conflicting overlaps and failed responses cannot
+enable tunnel attribution. Existing first-epoch client reordering remains
+bounded, and ordinary direct TLS retains its existing recovery rules.
+
+Each HTTP header section is limited to 16 KiB. These temporary buffers and any
+pending inner ClientHello share the existing 4 MiB allocation cap and
+30-second idle limit. Request headers are discarded once validated, response
+headers after the successful status is validated; neither authority nor header
+credentials enter mapping messages, logs or persistent records. A complete
+ClientHello coalesced with the request waits for the response before emission.
+An unfinished prelude or a ClientHello awaiting its response contributes to
+the existing incomplete-stream rejection accounting at retirement or shutdown.
+
+This bounded decoder accepts ASCII HTTP header syntax without folded fields.
+It rejects request bodies, transfer encodings, informational/failed responses
+and body-framing headers on successful responses. As with discarded DNS
+frames, a retransmission spanning discarded request bytes cannot introduce
+unverifiable new bytes. Response reordering, authentication retries on the
+same connection, HTTP/2 or HTTP/3 CONNECT, nested tunnels and TLS-encrypted
+proxy preludes remain unsupported. Encrypted proxy traffic can expose only
+its outer visible SNI. No application payload is decrypted.
 
 ## Integration with Main Loop
 

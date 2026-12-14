@@ -47,6 +47,7 @@ const TLS_CLIENT_HELLO_MAX_BYTES: usize = 256 * 1024;
 const TLS_CLIENT_HELLO_MAX_RECORDS: usize = 256;
 const TLS_CLIENT_HELLO_MAX_WIRE_BYTES: usize =
     TLS_CLIENT_HELLO_MAX_BYTES + 5 * TLS_CLIENT_HELLO_MAX_RECORDS;
+const HTTP_CONNECT_MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Parse the same bounded SNI port list for CLI, config and preset inputs.
 pub fn parse_sni_ports(value: &str) -> Result<Vec<u16>, String> {
@@ -1689,8 +1690,169 @@ impl TlsHandshakeProgress {
 #[derive(PartialEq)]
 enum TcpStreamState {
     Reading,
+    AwaitingConnectResponse,
     Blocked,
     Complete,
+}
+
+/// Only protocol framing is retained. Neither the authority nor header values
+/// become hostname evidence; an established tunnel still needs a ClientHello.
+#[cfg(feature = "pcap")]
+#[derive(Default)]
+struct HttpConnectPrelude {
+    request_end: Option<u32>,
+    response: Vec<u8>,
+    established: bool,
+}
+
+/// Append through the first header terminator, within both the protocol and
+/// shared allocation bounds. Search only new bytes and the preceding suffix so
+/// one-byte segments do not repeatedly scan an ever-growing header.
+#[cfg(feature = "pcap")]
+fn append_connect_header(
+    buffer: &mut Vec<u8>,
+    payload: &[u8],
+    byte_budget: usize,
+) -> Option<(usize, bool)> {
+    let available = HTTP_CONNECT_MAX_HEADER_BYTES.checked_sub(buffer.len())?;
+    let mut take = available.min(payload.len());
+    let mut suffix = buffer[buffer.len().saturating_sub(3)..]
+        .iter()
+        .fold(0_u32, |value, byte| (value << 8) | u32::from(*byte));
+    let mut complete = false;
+    for (offset, byte) in payload[..take].iter().enumerate() {
+        suffix = (suffix << 8) | u32::from(*byte);
+        if suffix == 0x0d0a_0d0a {
+            take = offset + 1;
+            complete = true;
+            break;
+        }
+    }
+    let desired = buffer.len() + take;
+    if desired > byte_budget || (!complete && desired == HTTP_CONNECT_MAX_HEADER_BYTES) {
+        return None;
+    }
+    if desired > buffer.capacity() {
+        let capacity = desired
+            .max(buffer.capacity().saturating_mul(2))
+            .min(HTTP_CONNECT_MAX_HEADER_BYTES)
+            .min(byte_budget);
+        if buffer.try_reserve_exact(capacity - buffer.len()).is_err()
+            || buffer.capacity() > byte_budget
+        {
+            return None;
+        }
+    }
+    buffer.extend_from_slice(&payload[..take]);
+    Some((take, complete))
+}
+
+#[cfg(feature = "pcap")]
+fn valid_connect_header(bytes: &[u8], response: bool) -> bool {
+    let Some(text) = std::str::from_utf8(bytes).ok() else {
+        return false;
+    };
+    let Some(text) = text.strip_suffix("\r\n\r\n") else {
+        return false;
+    };
+    let mut lines = text.split("\r\n");
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if response {
+        let Some(status) = first
+            .strip_prefix("HTTP/1.1 ")
+            .or_else(|| first.strip_prefix("HTTP/1.0 "))
+        else {
+            return false;
+        };
+        let code = status.as_bytes();
+        if code.len() < 4
+            || code[0] != b'2'
+            || !code[1..3].iter().all(u8::is_ascii_digit)
+            || code[3] != b' '
+            || !code[4..]
+                .iter()
+                .all(|byte| *byte == b'\t' || (b' '..=b'~').contains(byte))
+        {
+            return false;
+        }
+    } else {
+        let mut fields = first.split(' ');
+        if fields.next() != Some("CONNECT") {
+            return false;
+        }
+        let Some(authority) = fields.next() else {
+            return false;
+        };
+        if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) || fields.next().is_some() {
+            return false;
+        }
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        if host.is_empty()
+            || !host.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'-' | b'_' | b'[' | b']' | b':')
+            })
+            || port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || !port.parse::<u16>().is_ok_and(|port| port != 0)
+            || (host.contains(':')
+                && host
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .and_then(|host| host.parse::<std::net::Ipv6Addr>().ok())
+                    .is_none())
+            || (!host.contains(':') && (host.contains('[') || host.contains(']')))
+        {
+            return false;
+        }
+    }
+    let mut content_length = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        if name.is_empty()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+            || !value
+                .bytes()
+                .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            // CONNECT requests have no supported body. Successful responses
+            // switch protocols at the empty line, without HTTP body framing.
+            if response || content_length || value.trim_matches([' ', '\t']) != "0" {
+                return false;
+            }
+            content_length = true;
+        }
+    }
+    true
 }
 
 #[cfg(feature = "pcap")]
@@ -1850,6 +2012,7 @@ struct TcpStream {
     pending: Vec<PendingTcpSegment>,
     reorder_allowed: bool,
     tls: TlsHandshakeProgress,
+    connect: Option<HttpConnectPrelude>,
     frame_captured_at: Option<SystemTime>,
     last_captured_at: SystemTime,
     last_seen: Instant,
@@ -1882,6 +2045,7 @@ impl TcpStream {
             pending: Vec::new(),
             reorder_allowed: false,
             tls: TlsHandshakeProgress::default(),
+            connect: None,
             frame_captured_at: None,
             last_captured_at: captured_at,
             last_seen: now,
@@ -1946,9 +2110,73 @@ impl TcpStream {
         }
     }
 
+    fn accept_connect_response(&mut self, packet: TransportPacket<'_>, byte_budget: usize) -> bool {
+        let response_budget = byte_budget
+            .saturating_sub(self.buffer.capacity())
+            .saturating_sub(self.pending_bytes());
+        let request_range = self.ack_range();
+        let Some(connect) = &mut self.connect else {
+            return true;
+        };
+        if connect.established {
+            return true;
+        }
+        let (Some(request_end), Some(server_syn)) = (connect.request_end, self.peer_syn_sequence)
+        else {
+            return packet.payload.is_empty() && packet.tcp_flags & 0x01 == 0;
+        };
+        // A response can confirm only the fully observed CONNECT request in
+        // this handshake. Later client TLS bytes may already be buffered.
+        if !request_range.contains(packet.tcp_acknowledgement)
+            || packet.tcp_acknowledgement.wrapping_sub(request_range.first)
+                < request_end.wrapping_sub(request_range.first)
+        {
+            return false;
+        }
+        let offset = packet.tcp_sequence.wrapping_sub(server_syn.wrapping_add(1)) as usize;
+        if offset > connect.response.len() {
+            return false;
+        }
+        let overlap = packet.payload.len().min(connect.response.len() - offset);
+        if packet.payload[..overlap] != connect.response[offset..offset + overlap] {
+            return false;
+        }
+        let Some((_, complete)) = append_connect_header(
+            &mut connect.response,
+            &packet.payload[overlap..],
+            response_budget,
+        ) else {
+            return false;
+        };
+        if complete {
+            if !valid_connect_header(&connect.response, true) {
+                return false;
+            }
+            connect.established = true;
+            connect.response = Vec::new();
+        }
+        complete || packet.tcp_flags & 0x01 == 0
+    }
+
+    fn complete_tls(&mut self, captured_at: SystemTime, emit: &mut impl FnMut(&[u8], SystemTime)) {
+        if self
+            .connect
+            .as_ref()
+            .is_some_and(|connect| !connect.established)
+        {
+            self.state = TcpStreamState::AwaitingConnectResponse;
+            return;
+        }
+        emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
+        self.buffer = Vec::new();
+        self.frame_captured_at = None;
+        self.state = TcpStreamState::Complete;
+    }
+
     fn block(&mut self) {
         self.buffer = Vec::new();
         self.pending = Vec::new();
+        self.connect = None;
         self.frame_captured_at = None;
         self.state = TcpStreamState::Blocked;
     }
@@ -1961,11 +2189,18 @@ impl TcpStream {
     }
 
     fn allocated_bytes(&self) -> usize {
-        self.buffer.capacity() + self.pending_bytes()
+        self.buffer.capacity()
+            + self.pending_bytes()
+            + self
+                .connect
+                .as_ref()
+                .map_or(0, |connect| connect.response.capacity())
     }
 
     fn has_incomplete_bytes(&self) -> bool {
-        !self.buffer.is_empty() || !self.pending.is_empty()
+        !self.buffer.is_empty()
+            || !self.pending.is_empty()
+            || (self.connect.is_some() && self.state != TcpStreamState::Complete)
     }
 
     /// Keep disjoint ranges with their original capture times. Validate every
@@ -2128,7 +2363,57 @@ impl TcpStream {
         byte_budget: usize,
         emit: &mut impl FnMut(&[u8], SystemTime),
     ) -> bool {
+        let byte_budget = byte_budget.saturating_sub(
+            self.connect
+                .as_ref()
+                .map_or(0, |connect| connect.response.capacity()),
+        );
         while !payload.is_empty() {
+            if matches!(self.kind, TcpStreamKind::Tls)
+                && self.contiguous_bytes == 0
+                && self.buffer.is_empty()
+                && self.connect.is_none()
+                && payload[0] == b'C'
+            {
+                // HTTP upgrades need the first observed active-open epoch.
+                // Recovered/reused tuples keep their existing TLS-only policy.
+                if !self.reorder_allowed || self.syn_acknowledgement.is_some() {
+                    self.block();
+                    return false;
+                }
+                self.connect = Some(HttpConnectPrelude::default());
+            }
+            if self
+                .connect
+                .as_ref()
+                .is_some_and(|connect| connect.request_end.is_none())
+            {
+                let Some((take, complete)) =
+                    append_connect_header(&mut self.buffer, payload, byte_budget)
+                else {
+                    self.block();
+                    return false;
+                };
+                if !b"CONNECT ".starts_with(&self.buffer[..self.buffer.len().min(8)])
+                    || (complete && !valid_connect_header(&self.buffer, false))
+                {
+                    self.block();
+                    return false;
+                }
+                self.next_sequence = self.next_sequence.wrapping_add(take as u32);
+                self.contiguous_bytes = self.contiguous_bytes.saturating_add(take as u32);
+                payload = &payload[take..];
+                if !complete {
+                    return true;
+                }
+                self.connect.as_mut().unwrap().request_end = Some(self.next_sequence);
+                // Drop authority and authentication headers immediately. As
+                // with consumed DNS frames, a later overlap cannot introduce
+                // new bytes from an unverifiable discarded request prefix.
+                self.buffer = Vec::new();
+                self.frame_captured_at = None;
+                continue;
+            }
             if self.buffer.is_empty() {
                 // Each DNS frame gets its own first-byte capture time, even
                 // when the previous frame ended inside this TCP segment.
@@ -2199,10 +2484,7 @@ impl TcpStream {
                         // one bounded ClientHello, retaining its first timestamp.
                         continue;
                     }
-                    emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
-                    self.buffer = Vec::new();
-                    self.frame_captured_at = None;
-                    self.state = TcpStreamState::Complete;
+                    self.complete_tls(captured_at, emit);
                     return true;
                 }
                 emit(&self.buffer, self.frame_captured_at.unwrap_or(captured_at));
@@ -2457,26 +2739,89 @@ impl TcpReassembly {
                 }
             }
         }
+        let connect_reply = self
+            .flows
+            .get(&reverse)
+            .is_some_and(|peer| peer.connect.is_some());
         let kind = if packet.src_port == DNS_PORT || packet.dst_port == DNS_PORT {
             TcpStreamKind::Dns
-        } else if self.sni_ports.contains(&packet.dst_port) {
+        } else if self.sni_ports.contains(&packet.dst_port) && !connect_reply {
             TcpStreamKind::Tls
         } else {
-            // TLS response payload is opaque here, but its observed contiguous
-            // sequence space bounds the ACKs a ClientHello may legitimately
-            // carry. Gaps and an ACK beyond captured client bytes cannot enlarge
-            // that evidence. No response payload buffers are retained.
-            if !syn
-                && packet.tcp_flags & 0x10 != 0
-                && let Some(peer) = self.flows.get_mut(&reverse)
-                && matches!(peer.kind, TcpStreamKind::Tls)
-                && peer.state == TcpStreamState::Reading
-                && peer.ack_range().contains(packet.tcp_acknowledgement)
-                && captured_at
-                    .duration_since(peer.last_captured_at)
-                    .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
+            // Direct TLS response payload remains opaque. A CONNECT tunnel
+            // additionally needs a bounded, contiguous successful HTTP reply
+            // anchored to this server SYN/ACK and the complete client request.
+            if let Some(mut peer) = self.remove(&reverse) {
+                let reading = matches!(
+                    peer.state,
+                    TcpStreamState::Reading | TcpStreamState::AwaitingConnectResponse
+                );
+                if !syn && matches!(peer.kind, TcpStreamKind::Tls) && reading {
+                    let pending_connect = peer
+                        .connect
+                        .as_ref()
+                        .is_some_and(|connect| !connect.established);
+                    let valid = packet.tcp_flags & 0x10 != 0
+                        && peer.ack_range().contains(packet.tcp_acknowledgement)
+                        && captured_at
+                            .duration_since(peer.last_captured_at)
+                            .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL);
+                    if pending_connect
+                        && (!packet.payload.is_empty() || fin)
+                        && (!valid
+                            || !peer.accept_connect_response(
+                                packet,
+                                self.max_bytes.saturating_sub(self.allocated_bytes),
+                            ))
+                    {
+                        peer.block();
+                        counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                    } else if valid {
+                        peer.observe_peer_segment(
+                            packet.tcp_sequence,
+                            packet.payload.len() as u32,
+                            fin,
+                        );
+                        if pending_connect && !packet.payload.is_empty() {
+                            peer.last_seen = now;
+                            peer.last_captured_at = captured_at;
+                        }
+                        if peer.state == TcpStreamState::AwaitingConnectResponse
+                            && peer
+                                .connect
+                                .as_ref()
+                                .is_some_and(|connect| connect.established)
+                        {
+                            peer.complete_tls(captured_at, &mut |payload, first_byte| {
+                                handle_transport_packet(
+                                    TransportPacket {
+                                        src_ip: reverse.local_ip,
+                                        src_port: reverse.local_port,
+                                        dst_ip: reverse.remote_ip,
+                                        dst_port: reverse.remote_port,
+                                        payload,
+                                        ..packet
+                                    },
+                                    &self.sni_ports,
+                                    first_byte,
+                                    sender,
+                                    stop,
+                                    counters,
+                                );
+                            });
+                        }
+                    }
+                }
+                self.allocated_bytes += peer.allocated_bytes();
+                self.flows.insert(reverse, peer);
+            } else if !packet.payload.is_empty()
+                && b"HTTP/1.".starts_with(&packet.payload[..packet.payload.len().min(7)])
             {
-                peer.observe_peer_segment(packet.tcp_sequence, packet.payload.len() as u32, fin);
+                // A visible HTTP prelude cannot become unanchored direct TLS
+                // simply because its corresponding handshake was not captured.
+                self.remember(flow);
+                self.remember(reverse);
+                counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
             }
             return;
         };
@@ -2544,6 +2889,18 @@ impl TcpReassembly {
             // Missing payload state may instead mean a known stream was closed,
             // rejected, completed, expired, evicted or invalidated by its peer.
             if self.history_complete && !self.known_flows.contains(&flow) {
+                if matches!(kind, TcpStreamKind::Tls)
+                    && !packet.payload.is_empty()
+                    && (b"CONNECT ".starts_with(&packet.payload[..packet.payload.len().min(8)])
+                        || (self.sni_ports.contains(&packet.src_port)
+                            && b"HTTP/1."
+                                .starts_with(&packet.payload[..packet.payload.len().min(7)])))
+                {
+                    self.remember(flow);
+                    self.remember(reverse);
+                    counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 handle_transport_packet(
                     packet,
                     &self.sni_ports,
@@ -7866,6 +8223,587 @@ mod tests {
             remote_ip: flow.local_ip,
             remote_port: flow.local_port,
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    fn connect_test_capture(client: FlowKey, captured: SystemTime, now: Instant) -> TcpTestCapture {
+        let mut capture = TcpTestCapture::new();
+        capture.streams.sni_ports = vec![client.remote_port];
+        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+        capture.feed(
+            reverse_test_flow(client),
+            (5000, 1001, 0x12),
+            &[],
+            captured,
+            now,
+        );
+        capture
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_split_headers_and_tls_keep_inner_name_flow_and_time() {
+        let request = b"CONNECT authority.test:443 HTTP/1.1\r\nHost: authority.test:443\r\nProxy-Authorization: Basic ZmFrZTpmYWtl\r\n\r\n";
+        let response = b"HTTP/1.1 200 Connection established\r\nProxy-Agent: fixture\r\n\r\n";
+        let hello = fragment_client_hello(&build_tls_client_hello("inner.test"), &[1, 2, 23]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for port in [443, 3128] {
+            let client = flow("203.0.113.1".parse().unwrap(), port, 40001);
+            let server = reverse_test_flow(client);
+            for (phase, length) in [(0, request.len()), (1, response.len()), (2, hello.len())] {
+                for split in 0..=length {
+                    let mut capture = connect_test_capture(client, captured, now);
+                    let request_split = if phase == 0 { split } else { request.len() / 2 };
+                    let response_split = if phase == 1 {
+                        split
+                    } else {
+                        response.len() / 2
+                    };
+                    let hello_split = if phase == 2 { split } else { hello.len() / 2 };
+                    let request_end = 1001 + request.len() as u32;
+                    let response_end = 5001 + response.len() as u32;
+                    for (offset, bytes) in [
+                        (0, &request[..request_split]),
+                        (request_split, &request[request_split..]),
+                    ] {
+                        assert!(
+                            capture
+                                .feed(
+                                    client,
+                                    (1001 + offset as u32, 5001, 0x18),
+                                    bytes,
+                                    captured,
+                                    now
+                                )
+                                .is_empty()
+                        );
+                    }
+                    // Request headers, including fake credentials, are dropped
+                    // before the server responds and never become a mapping.
+                    assert!(capture.streams.flows[&client].buffer.is_empty());
+                    for (offset, bytes) in [
+                        (0, &response[..response_split]),
+                        (response_split, &response[response_split..]),
+                    ] {
+                        assert!(
+                            capture
+                                .feed(
+                                    server,
+                                    (5001 + offset as u32, request_end, 0x18),
+                                    bytes,
+                                    captured,
+                                    now
+                                )
+                                .is_empty()
+                        );
+                    }
+                    let mut messages = capture.feed(
+                        client,
+                        (request_end, response_end, 0x18),
+                        &hello[..hello_split],
+                        captured + Duration::from_secs(1),
+                        now,
+                    );
+                    messages.extend(capture.feed(
+                        client,
+                        (request_end + hello_split as u32, response_end, 0x18),
+                        &hello[hello_split..],
+                        captured + Duration::from_secs(2),
+                        now,
+                    ));
+                    let expected_time =
+                        captured + Duration::from_secs(if hello_split == 0 { 2 } else { 1 });
+                    assert!(matches!(messages.as_slice(),
+                        [PcapMsg::SniMapping { hostname, flow, captured_at, offline: true }]
+                        if hostname == "inner.test" && *flow == client && *captured_at == expected_time));
+                    capture.streams.finish(&capture.counters);
+                    assert_eq!(capture.streams.allocated_bytes, 0);
+                    assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_coalesced_hello_waits_for_response_and_emits_once() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 8443);
+        let server = reverse_test_flow(client);
+        let request = b"CONNECT [2001:db8::1]:443 HTTP/1.0\r\n\r\n";
+        let response = b"HTTP/1.0 201 Tunnel\r\n\r\n";
+        let hello = build_tls_client_hello("coalesced-inner.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        // A client port can also be a configured service port; the observed
+        // request still determines which direction carries the HTTP response.
+        capture.streams.sni_ports = vec![3128, 8443];
+        capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+        capture.feed(server, (5000, 1001, 0x12), &[], captured, now);
+        let mut coalesced = request.to_vec();
+        coalesced.extend_from_slice(&hello);
+        assert!(
+            capture
+                .feed(client, (1001, 5001, 0x18), &coalesced, captured, now)
+                .is_empty()
+        );
+        assert!(capture.streams.flows[&client].state == TcpStreamState::AwaitingConnectResponse);
+        assert_eq!(capture.streams.flows[&client].buffer, hello);
+        let mut server_bytes = response.to_vec();
+        server_bytes.extend_from_slice(b"opaque tunnel response");
+        let messages = capture.feed(
+            server,
+            (5001, 1001 + coalesced.len() as u32, 0x18),
+            &server_bytes,
+            captured + Duration::from_secs(1),
+            now,
+        );
+        assert!(
+            matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, flow, captured_at, .. }]
+            if hostname == "coalesced-inner.test" && *flow == client && *captured_at == captured)
+        );
+        assert!(
+            capture
+                .feed(
+                    server,
+                    (5001, 1001 + coalesced.len() as u32, 0x18),
+                    &server_bytes,
+                    captured + Duration::from_secs(2),
+                    now
+                )
+                .is_empty()
+        );
+        assert_eq!(capture.streams.allocated_bytes, 0);
+        assert_eq!(capture.counters.snapshot().mappings, 1);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 0);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_rejects_failed_and_malformed_preludes_without_fallback() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let valid_request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n";
+        let valid_response = b"HTTP/1.1 200 Established\r\n\r\n";
+        let hello = build_tls_client_hello("must-not-appear.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for request in [
+            &b"GET / HTTP/1.1\r\nHost: authority.test\r\n\r\n"[..],
+            &b"CONNECT authority.test HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT authority.test:0 HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT authority.test:65536 HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT authority.test:443 HTTP/2.0\r\n\r\n"[..],
+            &b"CONNECT user:secret@authority.test:443 HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT authority.test:443 HTTP/1.1\r\nBad Name: value\r\n\r\n"[..],
+            &b"CONNECT authority.test:443 HTTP/1.1\r\n Folded: value\r\n\r\n"[..],
+            &b"CONNECT authority.test:443 HTTP/1.1\r\nContent-Length: 1\r\n\r\n"[..],
+            &b"CONNECT authority.test:443 HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"CONNECT authority.test:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        ] {
+            let mut capture = connect_test_capture(client, captured, now);
+            assert!(capture.feed(client, (1001, 5001, 0x18), request, captured, now).is_empty());
+            assert!(capture.feed(server, (5001, 1001 + request.len() as u32, 0x18), valid_response, captured, now).is_empty());
+            assert!(capture.feed(client, (1001 + request.len() as u32, 5001, 0x18), &hello, captured, now).is_empty());
+            assert!(capture.streams.flows[&client].state == TcpStreamState::Blocked);
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert!(capture.counters.snapshot().rejected_frames > 0);
+        }
+        for response in [
+            &b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"[..],
+            &b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..],
+            &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],
+            &b"HTTP/2.0 200 Established\r\n\r\n"[..],
+            &b"HTTP/1.1 200Established\r\n\r\n"[..],
+            &b"HTTP/1.1 2xx Established\r\n\r\n"[..],
+            &b"HTTP/1.1 200 Established\r\nBad Name: value\r\n\r\n"[..],
+            &b"HTTP/1.1 200 Established\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 Established\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        ] {
+            let mut capture = connect_test_capture(client, captured, now);
+            capture.feed(client, (1001, 5001, 0x18), valid_request, captured, now);
+            assert!(
+                capture
+                    .feed(
+                        server,
+                        (5001, 1001 + valid_request.len() as u32, 0x18),
+                        response,
+                        captured,
+                        now
+                    )
+                    .is_empty()
+            );
+            assert!(
+                capture
+                    .feed(
+                        client,
+                        (1001 + valid_request.len() as u32, 5001, 0x18),
+                        &hello,
+                        captured,
+                        now
+                    )
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&client].state == TcpStreamState::Blocked);
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+        assert!(valid_connect_header(
+            b"CONNECT authority.test:443 HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            false
+        ));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_requires_handshake_contiguous_response_and_request_ack() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n";
+        let response = b"HTTP/1.1 200 Established\r\n\r\n";
+        let hello = build_tls_client_hello("verified-inner.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let request_end = 1001 + request.len() as u32;
+        for case in [
+            "no-synack",
+            "wrong-ack",
+            "future-ack",
+            "gap",
+            "no-ack",
+            "clock",
+            "replacement",
+        ] {
+            let mut capture = if case == "no-synack" {
+                let mut capture = TcpTestCapture::new();
+                capture.streams.sni_ports = vec![3128];
+                capture.feed(client, (1000, 0, 0x02), &[], captured, now);
+                capture
+            } else {
+                connect_test_capture(client, captured, now)
+            };
+            capture.feed(client, (1001, 5001, 0x18), request, captured, now);
+            if case == "replacement" {
+                capture.feed(server, (6000, 1001, 0x12), &[], captured, now);
+            }
+            let sequence = if case == "gap" { 5002 } else { 5001 };
+            let ack = match case {
+                "wrong-ack" => request_end - 1,
+                "future-ack" => request_end + 1,
+                _ => request_end,
+            };
+            let flags = if case == "no-ack" { 0x08 } else { 0x18 };
+            let response_time = if case == "clock" {
+                captured - Duration::from_secs(1)
+            } else {
+                captured
+            };
+            assert!(
+                capture
+                    .feed(server, (sequence, ack, flags), response, response_time, now)
+                    .is_empty(),
+                "{case}"
+            );
+            assert!(
+                capture
+                    .feed(client, (request_end, 5001, 0x18), &hello, captured, now)
+                    .is_empty(),
+                "{case}"
+            );
+            assert_eq!(capture.streams.allocated_bytes, 0, "{case}");
+            assert!(capture.counters.snapshot().rejected_frames > 0, "{case}");
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_missing_and_partial_preludes_finish_as_unresolved() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n";
+        let response = b"HTTP/1.1 200 Established\r\n\r\n";
+        let hello = build_tls_client_hello("pending-inner.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for case in [
+            "request",
+            "missing-response",
+            "response",
+            "missing-hello",
+            "partial-hello",
+        ] {
+            let mut capture = connect_test_capture(client, captured, now);
+            let request_bytes = if case == "request" {
+                &request[..8]
+            } else {
+                &request[..]
+            };
+            capture.feed(client, (1001, 5001, 0x18), request_bytes, captured, now);
+            if case == "response" {
+                capture.feed(
+                    server,
+                    (5001, 1001 + request.len() as u32, 0x18),
+                    &response[..12],
+                    captured,
+                    now,
+                );
+            }
+            if matches!(case, "missing-hello" | "partial-hello") {
+                capture.feed(
+                    server,
+                    (5001, 1001 + request.len() as u32, 0x18),
+                    response,
+                    captured,
+                    now,
+                );
+            }
+            if case == "missing-response" {
+                assert!(
+                    capture
+                        .feed(
+                            client,
+                            (1001 + request.len() as u32, 5001, 0x18),
+                            &hello,
+                            captured,
+                            now
+                        )
+                        .is_empty()
+                );
+                assert!(
+                    capture.streams.flows[&client].state == TcpStreamState::AwaitingConnectResponse
+                );
+            }
+            if case == "partial-hello" {
+                capture.feed(
+                    client,
+                    (
+                        1001 + request.len() as u32,
+                        5001 + response.len() as u32,
+                        0x18,
+                    ),
+                    &hello[..10],
+                    captured,
+                    now,
+                );
+            }
+            assert_eq!(capture.counters.snapshot().mappings, 0, "{case}");
+            assert_eq!(capture.counters.snapshot().rejected_frames, 0, "{case}");
+            capture.streams.finish(&capture.counters);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 1, "{case}");
+            assert_eq!(capture.streams.allocated_bytes, 0, "{case}");
+            capture.streams.finish(&capture.counters);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 1, "{case}");
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_header_and_shared_memory_bounds_are_enforced() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n";
+        let hello = build_tls_client_hello("bounded-inner.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for response in [false, true] {
+            let mut capture = connect_test_capture(client, captured, now);
+            if response {
+                capture.feed(client, (1001, 5001, 0x18), request, captured, now);
+            }
+            let prefix: &[u8] = if response {
+                b"HTTP/1.1 200 Established\r\nPad: "
+            } else {
+                b"CONNECT authority.test:443 HTTP/1.1\r\nPad: "
+            };
+            let mut header = prefix.to_vec();
+            header.resize(HTTP_CONNECT_MAX_HEADER_BYTES, b'x');
+            let (direction, sequence, ack) = if response {
+                (server, 5001, 1001 + request.len() as u32)
+            } else {
+                (client, 1001, 5001)
+            };
+            assert!(
+                capture
+                    .feed(direction, (sequence, ack, 0x18), &header, captured, now)
+                    .is_empty()
+            );
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert!(capture.streams.flows[&client].state == TcpStreamState::Blocked);
+            header[HTTP_CONNECT_MAX_HEADER_BYTES - 4..].copy_from_slice(b"\r\n\r\n");
+            let mut buffer = Vec::new();
+            assert_eq!(
+                append_connect_header(&mut buffer, &header, HTTP_CONNECT_MAX_HEADER_BYTES),
+                Some((HTTP_CONNECT_MAX_HEADER_BYTES, true))
+            );
+            assert!(valid_connect_header(&buffer, response));
+        }
+        let mut capture = connect_test_capture(client, captured, now);
+        capture.streams.max_bytes = 64;
+        capture.feed(client, (1001, 5001, 0x18), request, captured, now);
+        let response = b"HTTP/1.1 200 Established\r\nPad: 01234567890123456789\r\n\r\n";
+        capture.feed(
+            server,
+            (5001, 1001 + request.len() as u32, 0x18),
+            &response[..32],
+            captured,
+            now,
+        );
+        capture.feed(
+            client,
+            (1001 + request.len() as u32, 5033, 0x18),
+            &hello[..30],
+            captured,
+            now,
+        );
+        assert!(capture.streams.allocated_bytes > 32);
+        assert!(
+            capture
+                .feed(
+                    server,
+                    (5033, 1031 + request.len() as u32, 0x18),
+                    &response[32..],
+                    captured,
+                    now
+                )
+                .is_empty()
+        );
+        assert_eq!(capture.streams.allocated_bytes, 0);
+        assert!(capture.streams.flows[&client].state == TcpStreamState::Blocked);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_response_overlap_is_verified_before_inner_sni() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n";
+        let response = b"HTTP/1.1 200 Established\r\n\r\n";
+        let hello = build_tls_client_hello("overlap-inner.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for conflict in [false, true] {
+            let mut capture = connect_test_capture(client, captured, now);
+            capture.feed(client, (1001, 5001, 0x18), request, captured, now);
+            capture.feed(
+                server,
+                (5001, 1001 + request.len() as u32, 0x18),
+                &response[..16],
+                captured,
+                now,
+            );
+            let mut overlap = response[8..].to_vec();
+            if conflict {
+                overlap[0] = b'\t';
+            }
+            assert!(
+                capture
+                    .feed(
+                        server,
+                        (5009, 1001 + request.len() as u32, 0x18),
+                        &overlap,
+                        captured,
+                        now
+                    )
+                    .is_empty()
+            );
+            let messages = capture.feed(
+                client,
+                (
+                    1001 + request.len() as u32,
+                    5001 + response.len() as u32,
+                    0x18,
+                ),
+                &hello,
+                captured,
+                now,
+            );
+            assert_eq!(messages.len(), usize::from(!conflict));
+            assert_eq!(capture.streams.allocated_bytes, 0);
+            assert_eq!(
+                capture.counters.snapshot().rejected_frames,
+                u64::from(conflict)
+            );
+        }
+        let mut capture = connect_test_capture(client, captured, now);
+        capture.feed(client, (1001, 5001, 0x18), request, captured, now);
+        capture.feed(
+            server,
+            (5001, 1001 + request.len() as u32, 0x19),
+            &response[..16],
+            captured,
+            now,
+        );
+        assert!(capture.streams.flows[&client].state == TcpStreamState::Blocked);
+        assert_eq!(capture.streams.allocated_bytes, 0);
+        assert_eq!(capture.counters.snapshot().rejected_frames, 1);
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn connect_tunnel_reused_and_unanchored_epochs_do_not_enable_tunnel_fallback() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n";
+        let response = b"HTTP/1.1 200 Established\r\n\r\n";
+        let hello = build_tls_client_hello("direct-control.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for first_response in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.streams.sni_ports = vec![3128, 40001];
+            if first_response {
+                capture.feed(server, (5001, 1001, 0x18), response, captured, now);
+            } else {
+                capture.feed(client, (1001, 5001, 0x18), request, captured, now);
+            }
+            assert!(
+                capture
+                    .feed(client, (2000, 5001, 0x18), &hello, captured, now)
+                    .is_empty()
+            );
+            capture.feed(client, (3000, 0, 0x02), &[], captured, now);
+            capture.feed(server, (6000, 3001, 0x12), &[], captured, now);
+            assert!(
+                capture
+                    .feed(client, (3001, 6001, 0x18), request, captured, now)
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&client].state == TcpStreamState::Blocked);
+            // Ordinary direct TLS still recovers in a new ordered epoch.
+            capture.feed(client, (7000, 0, 0x02), &[], captured, now);
+            capture.feed(server, (8000, 7001, 0x12), &[], captured, now);
+            let messages = capture.feed(client, (7001, 8001, 0x18), &hello, captured, now);
+            assert!(
+                matches!(messages.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "direct-control.test")
+            );
+        }
+        let mut unconfigured = TcpTestCapture::new();
+        unconfigured.feed(client, (1000, 0, 0x02), &[], captured, now);
+        unconfigured.feed(server, (5000, 1001, 0x12), &[], captured, now);
+        unconfigured.feed(client, (1001, 5001, 0x18), request, captured, now);
+        unconfigured.feed(
+            server,
+            (5001, 1001 + request.len() as u32, 0x18),
+            response,
+            captured,
+            now,
+        );
+        assert!(
+            unconfigured
+                .feed(
+                    client,
+                    (
+                        1001 + request.len() as u32,
+                        5001 + response.len() as u32,
+                        0x18
+                    ),
+                    &hello,
+                    captured,
+                    now
+                )
+                .is_empty()
+        );
+        assert!(unconfigured.streams.flows.is_empty());
     }
 
     #[cfg(feature = "pcap")]

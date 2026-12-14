@@ -510,6 +510,16 @@ acknowledgement changes up to and including the server's FIN. Rejected payloads 
 buffers, including pending-only streams at shutdown, are counted in
 `rejected_frames`. These limits are separate from the DNS/SNI cache controlled by
 `--pcap-cache-max`.
+
+On configured TLS ports, rano also recognizes plaintext HTTP/1.0 and HTTP/1.1
+CONNECT upgrades in a first observed, SYN-anchored TCP epoch. A valid request and
+a contiguous successful (2xx) proxy response must be observed before the inner
+TLS ClientHello can supply SNI. Request and response headers are each limited to
+16 KiB and share the capture payload budget. CONNECT authorities and header
+values are never used as hostnames or written to output. Incomplete, rejected or
+reused tunnel preludes remain unresolved and contribute to capture rejection
+accounting. TLS-encrypted proxy headers remain opaque.
+
 Examples:
 
 ```bash
@@ -522,6 +532,9 @@ rano --pcap --pcap-interface any
 
 # Include an HTTPS proxy on an alternate port
 rano --pcap --pcap-sni-ports 443,8443
+
+# Include a plaintext HTTP CONNECT proxy listening on port 3128
+rano --pcap --pcap-sni-ports 443,3128
 
 # Force PTR mode (no packet capture)
 rano --domain-mode ptr

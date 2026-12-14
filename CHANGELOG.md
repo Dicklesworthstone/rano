@@ -16,6 +16,12 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Attribute inner TLS SNI through observed plaintext HTTP/1.x CONNECT tunnels on
+  configured capture ports. Require a bounded, valid request and a successful
+  response tied to the observed TCP handshake; preserve the inner ClientHello's
+  flow and timestamp without logging proxy headers or using CONNECT authorities
+  as hostname evidence.
+
 - Discover recorded runs with `rano sessions`, including empty, all-loss and
   legacy event-only sessions. The read-only catalog provides bounded pagination,
   exact-name filtering, full run IDs, recorded lifecycle and quality, and JSON
