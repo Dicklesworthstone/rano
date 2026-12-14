@@ -1604,6 +1604,7 @@ struct TransportPacket<'a> {
     tcp_sequence: u32,
     tcp_acknowledgement: u32,
     tcp_flags: u8,
+    tcp_timestamp: Option<u32>,
     payload: &'a [u8],
 }
 
@@ -1989,6 +1990,69 @@ impl TcpAckRange {
     }
 }
 
+/// A negotiated timestamp can rule out bytes older than this direction's
+/// observed SYN even when both TCP sequence spaces repeat. Keep the original
+/// floor: advancing it to the last packet would reject valid reordered bytes.
+#[cfg(feature = "pcap")]
+struct TcpTimestampEvidence {
+    syn: Option<u32>,
+    // None means the peer handshake has not been observed; Some(None) means
+    // it explicitly declined timestamps. Retransmissions cannot renegotiate.
+    peer_syn: Option<Option<u32>>,
+    unconfirmed_invalid: bool,
+}
+
+#[cfg(feature = "pcap")]
+impl TcpTimestampEvidence {
+    fn new(syn: Option<u32>) -> Self {
+        Self {
+            syn,
+            peer_syn: None,
+            unconfirmed_invalid: false,
+        }
+    }
+
+    fn at_or_after(timestamp: Option<u32>, floor: u32) -> bool {
+        // Exactly half the serial space has no unambiguous ordering. Zero is
+        // a valid timestamp, including immediately after the clock wraps.
+        timestamp.is_some_and(|value| value.wrapping_sub(floor) < (1u32 << 31))
+    }
+
+    fn rejects(&self, timestamp: Option<u32>) -> bool {
+        self.syn.is_some_and(|floor| {
+            self.peer_syn.flatten().is_some() && !Self::at_or_after(timestamp, floor)
+        })
+    }
+
+    fn rejects_peer(&self, timestamp: Option<u32>) -> bool {
+        self.syn.is_some()
+            && self
+                .peer_syn
+                .flatten()
+                .is_some_and(|floor| !Self::at_or_after(timestamp, floor))
+    }
+
+    fn observe_unconfirmed(&mut self, timestamp: Option<u32>) {
+        if self.peer_syn.is_none()
+            && self
+                .syn
+                .is_some_and(|floor| !Self::at_or_after(timestamp, floor))
+        {
+            self.unconfirmed_invalid = true;
+        }
+    }
+
+    fn rejects_offer(&self, peer_syn: Option<u32>) -> bool {
+        self.syn.is_some()
+            && self.peer_syn.unwrap_or(peer_syn).is_some()
+            && self.unconfirmed_invalid
+    }
+
+    fn confirm_peer(&mut self, peer_syn: Option<u32>) {
+        self.peer_syn.get_or_insert(peer_syn);
+    }
+}
+
 #[cfg(feature = "pcap")]
 struct TcpStream {
     kind: TcpStreamKind,
@@ -2003,6 +2067,7 @@ struct TcpStream {
     // ClientHello bytes and DNS requests can arrive before the server's
     // SYN/ACK. Keep the ACK span even after consuming a complete request.
     observed_peer_acks: Option<TcpAckRange>,
+    timestamps: TcpTimestampEvidence,
     // The client holds early questions only until a matching SYN/ACK.
     // The server owns them thereafter so a client FIN cannot erase them.
     dns: DnsTransactions,
@@ -2026,6 +2091,7 @@ impl TcpStream {
         syn_sequence: u32,
         syn_acknowledgement: Option<u32>,
         syn_payload_len: u32,
+        syn_timestamp: Option<u32>,
         captured_at: SystemTime,
         now: Instant,
     ) -> Self {
@@ -2038,6 +2104,7 @@ impl TcpStream {
             peer_ack_range: None,
             peer_data_limit: None,
             observed_peer_acks: None,
+            timestamps: TcpTimestampEvidence::new(syn_timestamp),
             dns: DnsTransactions::default(),
             next_sequence: syn_sequence.wrapping_add(1),
             contiguous_bytes: 0,
@@ -2647,6 +2714,29 @@ impl TcpReassembly {
         }
         let syn = packet.tcp_flags & 0x02 != 0;
         let fin = packet.tcp_flags & 0x01 != 0;
+        let syn_acknowledgement =
+            (packet.tcp_flags & 0x10 != 0).then_some(packet.tcp_acknowledgement);
+        // RST remains exempt. Every other negotiated segment, including FIN,
+        // must pass before it can advance either direction's ACK evidence.
+        // A timestamp rejection drops this packet, preserving a good prefix
+        // for a subsequent valid retransmission at the same sequence position.
+        let invalid_timestamp = self.flows.get(&flow).is_some_and(|stream| {
+            (!syn || stream.matches_syn(packet.tcp_sequence, syn_acknowledgement))
+                && stream.timestamps.rejects(packet.tcp_timestamp)
+        }) || self.flows.get(&reverse).is_some_and(|peer| {
+            let same_peer_syn_ack = syn
+                && packet.tcp_flags & 0x10 != 0
+                && peer.peer_syn_sequence == Some(packet.tcp_sequence)
+                && packet
+                    .tcp_acknowledgement
+                    .wrapping_sub(peer.syn_sequence.wrapping_add(1))
+                    <= peer.syn_payload_len;
+            (!syn || same_peer_syn_ack) && peer.timestamps.rejects_peer(packet.tcp_timestamp)
+        });
+        if invalid_timestamp {
+            counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // The first observed reply SYN may join a still-tracked first client
         // epoch. A repeated/recovered direction or exhausted history cannot
         // inherit eligibility, even if its sequence happens to match.
@@ -2669,8 +2759,6 @@ impl TcpReassembly {
             self.remember(flow);
             self.remember(reverse);
         }
-        let syn_acknowledgement =
-            (packet.tcp_flags & 0x10 != 0).then_some(packet.tcp_acknowledgement);
         if syn
             && packet.tcp_flags & 0x10 == 0
             && self
@@ -2685,6 +2773,7 @@ impl TcpReassembly {
         }
         let mut handshake_request_range = None;
         let mut handshake_dns = None;
+        let mut handshake_peer_timestamp = None;
         if syn && packet.tcp_flags & 0x10 != 0 {
             let incompatible = self.flows.get(&reverse).is_some_and(|peer| {
                 packet
@@ -2704,7 +2793,14 @@ impl TcpReassembly {
                             !range.contains_range(observed)
                         }))
             });
-            if incompatible {
+            if !incompatible {
+                handshake_peer_timestamp = self.flows.get(&reverse).map(|peer| peer.timestamps.syn);
+            }
+            let invalid_timestamp_offer = self
+                .flows
+                .get(&reverse)
+                .is_some_and(|peer| peer.timestamps.rejects_offer(packet.tcp_timestamp));
+            if incompatible || invalid_timestamp_offer {
                 // A changed SYN/ACK epoch can reveal a missed replacement SYN.
                 // Its ACK may cover SYN data (Fast Open), not just the SYN bit.
                 // A completed but unconfirmed request no longer has a frame
@@ -2725,6 +2821,7 @@ impl TcpReassembly {
                     handshake_dns = Some(std::mem::take(&mut peer.dns));
                 }
                 peer.peer_syn_sequence = Some(packet.tcp_sequence);
+                peer.timestamps.confirm_peer(packet.tcp_timestamp);
                 if matches!(peer.kind, TcpStreamKind::Tls) {
                     let first = packet.tcp_sequence.wrapping_add(1);
                     peer.peer_ack_range.get_or_insert(TcpAckRange {
@@ -2855,6 +2952,7 @@ impl TcpReassembly {
                 packet.tcp_sequence,
                 syn_acknowledgement,
                 packet.payload.len() as u32,
+                packet.tcp_timestamp,
                 captured_at,
                 now,
             );
@@ -2918,6 +3016,12 @@ impl TcpReassembly {
             return;
         };
         stream.last_seen = now;
+        if let Some(timestamp) = handshake_peer_timestamp {
+            stream.timestamps.confirm_peer(timestamp);
+        }
+        if !syn || !packet.payload.is_empty() {
+            stream.timestamps.observe_unconfirmed(packet.tcp_timestamp);
+        }
         if handshake_request_range.is_some() {
             stream.peer_ack_range = handshake_request_range;
         }
@@ -3307,6 +3411,7 @@ fn parse_udp_datagram(
         tcp_sequence: 0,
         tcp_acknowledgement: 0,
         tcp_flags: 0,
+        tcp_timestamp: None,
         payload,
     })
 }
@@ -3337,8 +3442,41 @@ fn parse_tcp_segment(
         tcp_sequence: u32::from_be_bytes(data[offset + 4..offset + 8].try_into().ok()?),
         tcp_acknowledgement: u32::from_be_bytes(data[offset + 8..offset + 12].try_into().ok()?),
         tcp_flags: data[offset + 13],
+        tcp_timestamp: parse_tcp_timestamp(&data[offset + 20..offset + data_offset])?,
         payload,
     })
+}
+
+#[cfg(feature = "pcap")]
+fn parse_tcp_timestamp(options: &[u8]) -> Option<Option<u32>> {
+    let mut timestamp = None;
+    let mut offset = 0;
+    // The TCP data offset bounds this walk to at most 40 option bytes. Other
+    // well-framed options are opaque; EOL ends parsing even with padded bytes.
+    while let Some(&kind) = options.get(offset) {
+        match kind {
+            0 => break,
+            1 => offset += 1,
+            _ => {
+                let len = usize::from(*options.get(offset + 1)?);
+                if len < 2 || len > options.len() - offset {
+                    return None;
+                }
+                if kind == 8 {
+                    if len != 10 || timestamp.is_some() {
+                        return None;
+                    }
+                    // TSecr is not an authentication token or an observed-byte
+                    // bound. This check uses only this direction's TSval.
+                    timestamp = Some(u32::from_be_bytes(
+                        options[offset + 2..offset + 6].try_into().ok()?,
+                    ));
+                }
+                offset += len;
+            }
+        }
+    }
+    Some(timestamp)
 }
 
 #[cfg(feature = "pcap")]
@@ -8169,6 +8307,23 @@ mod tests {
             captured_at: SystemTime,
             now: Instant,
         ) -> Vec<PcapMsg> {
+            self.feed_options(
+                flow,
+                (header.0, header.1, header.2, &[]),
+                payload,
+                captured_at,
+                now,
+            )
+        }
+
+        fn feed_options(
+            &mut self,
+            flow: FlowKey,
+            header: (u32, u32, u8, &[u8]),
+            payload: &[u8],
+            captured_at: SystemTime,
+            now: Instant,
+        ) -> Vec<PcapMsg> {
             let mut bytes = build_test_tcp_packet_ipv4();
             let (IpAddr::V4(src), IpAddr::V4(dst)) = (flow.local_ip, flow.remote_ip) else {
                 panic!("this fixture uses IPv4")
@@ -8179,7 +8334,10 @@ mod tests {
             bytes[36..38].copy_from_slice(&flow.remote_port.to_be_bytes());
             bytes[38..42].copy_from_slice(&header.0.to_be_bytes());
             bytes[42..46].copy_from_slice(&header.1.to_be_bytes());
+            assert!(header.3.len() <= 40 && header.3.len().is_multiple_of(4));
+            bytes[46] = ((20 + header.3.len()) / 4) as u8 * 16;
             bytes[47] = header.2;
+            bytes.extend_from_slice(header.3);
             bytes.extend_from_slice(payload);
             let total = u16::try_from(bytes.len() - 14).unwrap();
             bytes[16..18].copy_from_slice(&total.to_be_bytes());
@@ -8223,6 +8381,539 @@ mod tests {
             remote_ip: flow.local_ip,
             remote_port: flow.local_port,
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    fn tcp_timestamp_options(value: u32, echo: u32) -> [u8; 12] {
+        let mut options = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        options[4..8].copy_from_slice(&value.to_be_bytes());
+        options[8..12].copy_from_slice(&echo.to_be_bytes());
+        options
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_options_validate_framing_without_interpreting_other_options() {
+        for value in [0, 1, u32::MAX] {
+            let options = tcp_timestamp_options(value, 0x12345678);
+            assert_eq!(parse_tcp_timestamp(&options), Some(Some(value)));
+            let mut prefixed = vec![30, 4, 8, 10];
+            prefixed.extend_from_slice(&options);
+            assert_eq!(parse_tcp_timestamp(&prefixed), Some(Some(value)));
+            let mut duplicate = options.to_vec();
+            duplicate.extend_from_slice(&options);
+            assert_eq!(parse_tcp_timestamp(&duplicate), None);
+            for size in 3..options.len() {
+                assert_eq!(parse_tcp_timestamp(&options[..size]), None);
+            }
+        }
+        for options in [&[][..], &[1, 1, 1, 1], &[0, 8, 1, 255], &[30, 2, 0, 0]] {
+            assert_eq!(parse_tcp_timestamp(options), Some(None));
+        }
+        for options in [
+            &[8][..],
+            &[8, 0],
+            &[8, 1],
+            &[8, 2],
+            &[30, 1],
+            &[30, 5, 0, 0],
+        ] {
+            assert_eq!(parse_tcp_timestamp(options), None);
+        }
+        // The real TCP data offset determines exactly which bytes are options.
+        let mut packet = build_test_tcp_packet_ipv4();
+        packet[46] = 0x80;
+        packet.extend_from_slice(&tcp_timestamp_options(77, 88));
+        packet.extend_from_slice(&[9, 8, 7]);
+        let length = u16::try_from(packet.len() - 14).unwrap();
+        packet[16..18].copy_from_slice(&length.to_be_bytes());
+        let parsed = parse_transport_packet(&packet).unwrap();
+        assert_eq!(parsed.tcp_timestamp, Some(77));
+        assert_eq!(parsed.payload, [9, 8, 7]);
+        packet[37 + 20] = 9; // Timestamp length byte, after Ethernet/IP/TCP/NOPs.
+        assert!(parse_transport_packet(&packet).is_none());
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_floors_handle_wrap_opt_out_and_late_negotiation() {
+        for floor in [0, 1000, u32::MAX - 3] {
+            let mut evidence = TcpTimestampEvidence::new(Some(floor));
+            assert!(!evidence.rejects(None));
+            evidence.confirm_peer(Some(6000));
+            for valid in [floor, floor.wrapping_add(1), floor.wrapping_add(10)] {
+                assert!(!evidence.rejects(Some(valid)));
+            }
+            for invalid in [
+                None,
+                Some(floor.wrapping_sub(1)),
+                Some(floor.wrapping_add(1 << 31)),
+            ] {
+                assert!(evidence.rejects(invalid));
+            }
+            assert!(evidence.rejects_peer(Some(5999)));
+            assert!(!evidence.rejects_peer(Some(6000)));
+            evidence.confirm_peer(Some(7000));
+            assert!(!evidence.rejects_peer(Some(6001)));
+        }
+        let mut declined = TcpTimestampEvidence::new(Some(1000));
+        declined.observe_unconfirmed(None);
+        assert!(declined.rejects_offer(Some(6000)));
+        assert!(!declined.rejects_offer(None));
+        declined.confirm_peer(None);
+        declined.confirm_peer(Some(6000));
+        assert!(!declined.rejects(None));
+        assert!(!declined.rejects_offer(Some(6000)));
+        let mut absent = TcpTimestampEvidence::new(None);
+        absent.confirm_peer(Some(6000));
+        assert!(!absent.rejects(Some(0)) && !absent.rejects_peer(None));
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_reused_tuple_rejects_stale_tail_and_accepts_fresh_retry() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let old = build_tls_client_hello("old-epoch.test");
+        let mut fresh = build_tls_client_hello("new-epoch.test");
+        fresh[11] ^= 0x40;
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for negotiated in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed_options(
+                client,
+                (1000, 0, 0x02, &tcp_timestamp_options(1000, 0)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (5000, 1001, 0x12, &tcp_timestamp_options(5000, 1000)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                client,
+                (1001, 5001, 0x18, &tcp_timestamp_options(1001, 5000)),
+                &old[..20],
+                captured,
+                now,
+            );
+            capture.feed(client, (1021, 5001, 0x04), &[], captured, now);
+            capture.feed_options(
+                client,
+                (1000, 0, 0x02, &tcp_timestamp_options(2000, 0)),
+                &[],
+                captured,
+                now,
+            );
+            let reply = tcp_timestamp_options(6000, 2000);
+            capture.feed_options(
+                server,
+                (5000, 1001, 0x12, if negotiated { &reply } else { &[] }),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                client,
+                (1001, 5001, 0x18, &tcp_timestamp_options(2001, 6000)),
+                &fresh[..20],
+                captured,
+                now,
+            );
+            let before = capture.counters.snapshot().rejected_frames;
+            let stale = capture.feed_options(
+                client,
+                (1021, 5001, 0x18, &tcp_timestamp_options(1001, 5000)),
+                &old[20..],
+                captured,
+                now,
+            );
+            if negotiated {
+                assert!(stale.is_empty());
+                assert_eq!(capture.counters.snapshot().rejected_frames, before + 1);
+                let retry = capture.feed_options(
+                    client,
+                    (1021, 5001, 0x18, &tcp_timestamp_options(2002, 6000)),
+                    &fresh[20..],
+                    captured,
+                    now,
+                );
+                assert!(
+                    matches!(retry.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "new-epoch.test")
+                );
+            } else {
+                // The no-negotiation control exposes the remaining ambiguity.
+                assert!(
+                    matches!(stale.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "old-epoch.test")
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_reordering_keeps_original_floor_and_drops_missing_option() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let hello = build_tls_client_hello("timestamp.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for floor in [1000_u32, u32::MAX - 3] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed_options(
+                client,
+                (1000, 0, 0x02, &tcp_timestamp_options(floor, 0)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (5000, 1001, 0x12, &tcp_timestamp_options(6000, floor)),
+                &[],
+                captured,
+                now,
+            );
+            // A later SYN retransmission must not move the original floor.
+            capture.feed_options(
+                client,
+                (
+                    1000,
+                    0,
+                    0x02,
+                    &tcp_timestamp_options(floor.wrapping_add(8), 0),
+                ),
+                &[],
+                captured,
+                now,
+            );
+            assert!(
+                capture
+                    .feed_options(
+                        client,
+                        (
+                            1021,
+                            5001,
+                            0x18,
+                            &tcp_timestamp_options(floor.wrapping_add(4), 6000)
+                        ),
+                        &hello[20..],
+                        captured,
+                        now
+                    )
+                    .is_empty()
+            );
+            let before = capture.counters.snapshot().rejected_frames;
+            assert!(
+                capture
+                    .feed(client, (1001, 5001, 0x18), &hello[..20], captured, now)
+                    .is_empty()
+            );
+            assert_eq!(capture.counters.snapshot().rejected_frames, before + 1);
+            let result = capture.feed_options(
+                client,
+                (1001, 5001, 0x18, &tcp_timestamp_options(floor, 6000)),
+                &hello[..20],
+                captured,
+                now,
+            );
+            assert!(
+                matches!(result.as_slice(), [PcapMsg::SniMapping { hostname, .. }] if hostname == "timestamp.test")
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_late_reply_checks_pending_bytes_and_preserves_opt_out() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let hello = build_tls_client_hello("late-timestamp.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for negotiated in [false, true] {
+            for valid in [false, true] {
+                let mut capture = TcpTestCapture::new();
+                capture.feed_options(
+                    client,
+                    (1000, 0, 0x02, &tcp_timestamp_options(2000, 0)),
+                    &[],
+                    captured,
+                    now,
+                );
+                capture.feed_options(
+                    client,
+                    (
+                        1001,
+                        5001,
+                        0x18,
+                        &tcp_timestamp_options(if valid { 2001 } else { 1001 }, 6000),
+                    ),
+                    &hello[..20],
+                    captured,
+                    now,
+                );
+                let reply = tcp_timestamp_options(6000, 2000);
+                capture.feed_options(
+                    server,
+                    (5000, 1001, 0x12, if negotiated { &reply } else { &[] }),
+                    &[],
+                    captured,
+                    now,
+                );
+                let result = capture.feed_options(
+                    client,
+                    (1021, 5001, 0x18, &tcp_timestamp_options(2002, 6000)),
+                    &hello[20..],
+                    captured,
+                    now,
+                );
+                assert_eq!(result.len(), usize::from(valid || !negotiated));
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_rejected_peer_data_cannot_expand_tls_ack_evidence() {
+        let client = flow("203.0.113.1".parse().unwrap(), 443, 40001);
+        let server = reverse_test_flow(client);
+        let hello = build_tls_client_hello("peer-timestamp.test");
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for valid_peer in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed_options(
+                client,
+                (1000, 0, 0x02, &tcp_timestamp_options(2000, 0)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (5000, 1001, 0x12, &tcp_timestamp_options(6000, 2000)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                client,
+                (1001, 5001, 0x18, &tcp_timestamp_options(2001, 6000)),
+                &hello[..20],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (
+                    5001,
+                    1021,
+                    0x18,
+                    &tcp_timestamp_options(if valid_peer { 6001 } else { 5001 }, 2001),
+                ),
+                &[1, 2, 3, 4],
+                captured,
+                now,
+            );
+            let result = capture.feed_options(
+                client,
+                (1021, 5005, 0x18, &tcp_timestamp_options(2002, 6001)),
+                &hello[20..],
+                captured,
+                now,
+            );
+            assert_eq!(result.len(), usize::from(valid_peer));
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_dns_reply_retries_missing_stale_and_wrapped_values() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let dns = dns_response_with_records(
+            "timestamp.test",
+            1,
+            &[("timestamp.test", 1, 60, vec![203, 0, 113, 11])],
+        );
+        let response = frame_tcp_dns(&[&dns]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for floor in [6000_u32, u32::MAX - 3] {
+            let mut capture = TcpTestCapture::new();
+            capture.feed_options(
+                client,
+                (1000, 0, 0x02, &tcp_timestamp_options(2000, 0)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (5000, 1001, 0x12, &tcp_timestamp_options(floor, 2000)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (5001, 1001, 0x18, &tcp_timestamp_options(floor, 2000)),
+                &response[..20],
+                captured,
+                now,
+            );
+            let before = capture.counters.snapshot().rejected_frames;
+            assert!(
+                capture
+                    .feed(server, (5021, 1001, 0x19), &response[20..], captured, now)
+                    .is_empty()
+            );
+            assert!(
+                capture
+                    .feed_options(
+                        server,
+                        (
+                            5021,
+                            1001,
+                            0x18,
+                            &tcp_timestamp_options(floor.wrapping_sub(1), 2000)
+                        ),
+                        &response[20..],
+                        captured,
+                        now
+                    )
+                    .is_empty()
+            );
+            assert_eq!(capture.counters.snapshot().rejected_frames, before + 2);
+            let result = capture.feed_options(
+                server,
+                (
+                    5021,
+                    1001,
+                    0x18,
+                    &tcp_timestamp_options(floor.wrapping_add(4), 2000),
+                ),
+                &response[20..],
+                captured,
+                now,
+            );
+            assert!(
+                matches!(result.as_slice(), [PcapMsg::DnsMapping { hostname, .. }] if hostname == "timestamp.test")
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn tcp_timestamp_dns_request_cannot_advance_peer_after_stale_or_retired_evidence() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let dns = dns_response_with_records(
+            "request-timestamp.test",
+            1,
+            &[("request-timestamp.test", 1, 60, vec![203, 0, 113, 11])],
+        );
+        let response = frame_tcp_dns(&[&dns]);
+        let mut question = dns;
+        question[2] &= 0x7f;
+        question[6..8].copy_from_slice(&[0, 0]);
+        let mut end = 12;
+        parse_dns_name(&question, &mut end, 0).unwrap();
+        question.truncate(end + 4);
+        let request = frame_tcp_dns(&[&question]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = TcpTestCapture::new();
+        // Establish a known replacement so request/response correlation and
+        // both directional ACK bounds participate in the acceptance decision.
+        capture.feed(client, (9000, 0, 0x02), &[], captured, now);
+        capture.feed(client, (9001, 0, 0x04), &[], captured, now);
+        capture.feed_options(
+            client,
+            (1000, 0, 0x02, &tcp_timestamp_options(2000, 0)),
+            &[],
+            captured,
+            now,
+        );
+        capture.feed_options(
+            server,
+            (5000, 1001, 0x12, &tcp_timestamp_options(6000, 2000)),
+            &[],
+            captured,
+            now,
+        );
+        let before = capture.counters.snapshot().rejected_frames;
+        capture.feed_options(
+            client,
+            (1001, 5001, 0x18, &tcp_timestamp_options(1999, 6000)),
+            &request,
+            captured,
+            now,
+        );
+        assert_eq!(capture.counters.snapshot().rejected_frames, before + 1);
+        assert_eq!(capture.streams.flows[&client].next_sequence, 1001);
+        assert_eq!(
+            capture.streams.flows[&server]
+                .peer_ack_range
+                .unwrap()
+                .contiguous,
+            0
+        );
+        capture.feed_options(
+            client,
+            (1001, 5001, 0x18, &tcp_timestamp_options(2001, 6000)),
+            &request,
+            captured,
+            now,
+        );
+        let request_end = 1001 + request.len() as u32;
+        assert_eq!(
+            capture.streams.flows[&server]
+                .peer_ack_range
+                .unwrap()
+                .contiguous,
+            request.len() as u32
+        );
+        capture.feed_options(
+            server,
+            (5001, request_end, 0x18, &tcp_timestamp_options(6001, 2001)),
+            &response[..20],
+            captured,
+            now,
+        );
+        capture.streams.discard(&client, &capture.counters);
+        let before = capture.counters.snapshot().rejected_frames;
+        capture.feed_options(
+            client,
+            (request_end, 5021, 0x11, &tcp_timestamp_options(1999, 6001)),
+            &[],
+            captured,
+            now,
+        );
+        assert_eq!(capture.counters.snapshot().rejected_frames, before + 1);
+        assert_eq!(
+            capture.streams.flows[&server]
+                .peer_ack_range
+                .unwrap()
+                .contiguous,
+            request.len() as u32
+        );
+        let result = capture.feed_options(
+            server,
+            (5021, request_end, 0x18, &tcp_timestamp_options(6002, 2001)),
+            &response[20..],
+            captured,
+            now,
+        );
+        assert!(
+            matches!(result.as_slice(), [PcapMsg::DnsMapping { hostname, .. }] if hostname == "request-timestamp.test")
+        );
     }
 
     #[cfg(feature = "pcap")]
@@ -8808,6 +9499,102 @@ mod tests {
 
     #[cfg(feature = "pcap")]
     #[test]
+    fn connect_tunnel_timestamps_gate_request_reply_and_pending_inner_sni() {
+        let client = flow("203.0.113.1".parse().unwrap(), 3128, 40001);
+        let server = reverse_test_flow(client);
+        let mut request = b"CONNECT authority.test:443 HTTP/1.1\r\n\r\n".to_vec();
+        let hello = build_tls_client_hello("timestamp-inner.test");
+        request.extend_from_slice(&hello);
+        let request_end = 1001 + request.len() as u32;
+        let response = b"HTTP/1.1 200 Established\r\n\r\n";
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for missing in [false, true] {
+            let mut capture = TcpTestCapture::new();
+            capture.streams.sni_ports = vec![3128];
+            capture.feed_options(
+                client,
+                (1000, 0, 0x02, &tcp_timestamp_options(2000, 0)),
+                &[],
+                captured,
+                now,
+            );
+            capture.feed_options(
+                server,
+                (5000, 1001, 0x12, &tcp_timestamp_options(6000, 2000)),
+                &[],
+                captured,
+                now,
+            );
+            let old_request = tcp_timestamp_options(1999, 6000);
+            let old_response = tcp_timestamp_options(5999, 2001);
+            assert!(
+                capture
+                    .feed_options(
+                        client,
+                        (1001, 5001, 0x18, if missing { &[] } else { &old_request }),
+                        &request,
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+            assert!(capture.streams.flows[&client].connect.is_none());
+            assert_eq!(capture.streams.flows[&client].contiguous_bytes, 0);
+            assert!(
+                capture
+                    .feed_options(
+                        client,
+                        (1001, 5001, 0x18, &tcp_timestamp_options(2001, 6000)),
+                        &request,
+                        captured,
+                        now,
+                    )
+                    .is_empty()
+            );
+            assert!(
+                capture.streams.flows[&client].state == TcpStreamState::AwaitingConnectResponse
+            );
+            assert!(
+                capture
+                    .feed_options(
+                        server,
+                        (
+                            5001,
+                            request_end,
+                            0x18,
+                            if missing { &[] } else { &old_response },
+                        ),
+                        response,
+                        captured + Duration::from_secs(1),
+                        now,
+                    )
+                    .is_empty()
+            );
+            let pending = &capture.streams.flows[&client];
+            assert!(pending.state == TcpStreamState::AwaitingConnectResponse);
+            assert_eq!(pending.buffer, hello);
+            assert!(pending.connect.as_ref().unwrap().response.is_empty());
+            assert_eq!(pending.peer_ack_range.as_ref().unwrap().contiguous, 0);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 2);
+            let messages = capture.feed_options(
+                server,
+                (5001, request_end, 0x18, &tcp_timestamp_options(6001, 2001)),
+                response,
+                captured + Duration::from_secs(2),
+                now,
+            );
+            assert!(matches!(messages.as_slice(),
+                [PcapMsg::SniMapping { hostname, flow, captured_at, .. }]
+                if hostname == "timestamp-inner.test" && *flow == client && *captured_at == captured));
+            assert_eq!(capture.counters.snapshot().mappings, 1);
+            assert_eq!(capture.counters.snapshot().rejected_frames, 2);
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
     fn only_resolver_direction_dns_answers_supply_hostname_evidence() {
         let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
         let server = reverse_test_flow(client);
@@ -8841,6 +9628,7 @@ mod tests {
                 tcp_sequence: 0,
                 tcp_acknowledgement: 0,
                 tcp_flags: 0,
+                tcp_timestamp: None,
                 payload: &dns,
             };
             capture.streams.handle_packet(
@@ -9476,6 +10264,7 @@ mod tests {
             tcp_sequence: 0,
             tcp_acknowledgement: 0,
             tcp_flags: 0x18,
+            tcp_timestamp: None,
             payload: &hello,
         };
         handle_transport_packet(
@@ -9494,7 +10283,15 @@ mod tests {
     fn tcp_peer_ack_range_tracks_contiguous_bytes_across_wrap() {
         let captured = SystemTime::now();
         let syn = u32::MAX - 2;
-        let mut peer = TcpStream::new(TcpStreamKind::Dns, syn, None, 0, captured, Instant::now());
+        let mut peer = TcpStream::new(
+            TcpStreamKind::Dns,
+            syn,
+            None,
+            0,
+            None,
+            captured,
+            Instant::now(),
+        );
         assert!(peer.ack_range().contains(syn + 1));
         assert!(!peer.ack_range().contains(syn) && !peer.ack_range().contains(0));
         assert!(peer.accept(syn + 1, &[0, 8, 1, 2], captured, 32, |_, _| {}));
@@ -11552,6 +12349,7 @@ mod tests {
                 tcp_sequence: 0,
                 tcp_acknowledgement: 0,
                 tcp_flags: 0,
+                tcp_timestamp: None,
                 payload: &dns,
             },
             captured,
@@ -11628,8 +12426,15 @@ mod tests {
     #[test]
     fn tcp_reassembly_one_byte_segments_have_bounded_growth_and_protocol_frame_capacity() {
         let captured = SystemTime::now();
-        let mut stream =
-            TcpStream::new(TcpStreamKind::Dns, 1000, None, 0, captured, Instant::now());
+        let mut stream = TcpStream::new(
+            TcpStreamKind::Dns,
+            1000,
+            None,
+            0,
+            None,
+            captured,
+            Instant::now(),
+        );
         let mut frame = vec![0xff, 0xff];
         frame.extend(vec![0; 65_535]);
         let mut growths = 0;

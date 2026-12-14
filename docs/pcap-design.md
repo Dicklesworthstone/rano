@@ -107,6 +107,44 @@ First-epoch reordering, response-only captures and streams without a
 reassembled question retain their existing transport checks. Overlapping
 sequence ranges with identical IDs and questions can still be ambiguous.
 
+### TCP timestamp evidence
+
+When both observed SYN directions negotiate the TCP Timestamp option, each
+direction's original SYN timestamp supplies another check on later segments.
+A segment must contain a timestamp at or after that floor in the forward half
+of the 32-bit serial space. Equal timestamps and ordinary wrap through zero
+are accepted. This can distinguish an old delayed TLS/DNS suffix from a new
+connection even when its sequence and acknowledgement positions overlap.
+A timestamp inside the accepted range is compatible evidence, not proof of
+connection membership; an old segment with a compatible value can still pass.
+
+The floor stays at the original SYN rather than following the most recently
+arrived packet, so supported out-of-order delivery remains usable. Repeated
+SYNs cannot raise the floor or renegotiate an observed opt-out. A missing,
+older or half-space-ambiguous timestamp increments `rejected_frames` and drops
+that segment before it can advance ACK evidence, extend an opaque TLS peer
+range, or retire a direction with FIN. A valid buffered prefix remains available
+for a later valid retransmission. RST remains exempt from timestamp-value
+checks. The negotiation, missing-option and reset rules follow
+[RFC 7323 sections 3.2 and 5.2](https://www.rfc-editor.org/rfc/rfc7323.html).
+
+TCP option parsing is bounded by the header's 40-byte option area. NOP, EOL
+and correctly framed unknown options remain supported; truncated option
+lengths, malformed timestamps and duplicate timestamps cannot supply hostname
+evidence. The timestamp echo field is not used as authentication or as an
+observed-byte bound. Existing sequence, ACK, DNS-transaction and capture-time
+checks still apply independently.
+
+An absent or explicitly declined negotiation retains the previous transport
+behavior. When the peer handshake arrives late, contradictory timestamp
+evidence in the pending direction invalidates its buffered frame. This change
+does not retract a hostname already published before that handshake arrived.
+It also cannot distinguish overlapping epochs with identical timestamp
+evidence or no negotiated timestamps. The fixed floor is an epoch check, not
+a complete PAWS implementation: a continuously active stream that advances
+by half the timestamp clock space cannot establish ordering against that
+original floor. The idle timeout does not impose a total connection lifetime.
+
 # Pcap Domain Attribution Design
 
 Status: implemented capture contract with historical design sketches for bead rust_agent_network_observer-35w.1.1. Per-flow correlation and capture-health repairs are tracked by reality-check tasks .9/.10; independent verification remains open. Code blocks below illustrate the design and are not substitute source definitions.
@@ -349,7 +387,7 @@ TLS ClientHello (first packet of TLS handshake):
 
 ### What to Extract
 
-1. Filter: TCP packets on port 443; other SNI-port selection remains deferred
+1. Filter: TCP packets on configured `--pcap-sni-ports` (port 443 by default)
 2. Match: Content Type = 0x16, Handshake Type = 0x01
 3. Parse: Find SNI extension (type 0x0000) in extensions
 4. Extract: Hostname from SNI

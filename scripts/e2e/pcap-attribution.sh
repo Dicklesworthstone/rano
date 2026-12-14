@@ -50,9 +50,10 @@ def held_pair(name, listener=None):
     assert min(local[1], remote[1]) > 1024, (local, remote)
     pairs.append((local, remote, name))
 
-def tcp_frame(local, remote, sequence, acknowledgement, flags, payload=b''):
+def tcp_frame(local, remote, sequence, acknowledgement, flags, payload=b'', *, timestamp=None):
+    options = b'' if timestamp is None else b'\x01\x01\x08\x0a' + struct.pack('!II', *timestamp)
     tcp = struct.pack('!HHIIBBHHH', local[1], remote[1], sequence, acknowledgement,
-                      5 << 4, flags, 65535, 0, 0) + payload
+                      ((20 + len(options)) // 4) << 4, flags, 65535, 0, 0) + options + payload
     ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 1, 0x4000, 64, 6, 0,
                      socket.inet_aton(local[0]), socket.inet_aton(remote[0]))
     return bytes(12) + b'\x08\x00' + ip + tcp
@@ -74,7 +75,7 @@ def write_capture(label, frames):
         seconds = int(timestamp)
         data.extend(struct.pack('<IIII', seconds, int((timestamp - seconds) * 1000000), len(frame), len(frame)))
         data.extend(frame)
-    path = root / f'{label}.pcap'
+    path = root / (label + '.pcap')
     path.write_bytes(data)
     return path
 
@@ -101,6 +102,28 @@ def fixture(segmented):
                      socket.inet_aton('192.0.2.53'), socket.inet_aton('127.0.0.1'))
     frames.append(bytes(12) + b'\x08\x00' + ip + udp)
     return write_capture('segmented' if segmented else 'whole', frames)
+
+def timestamp_fixture(label, *, negotiated, retry):
+    frames, names = [], {}
+    for index, (local, remote, _) in enumerate(pairs):
+        old_name, fresh_name = f'old-epoch-{index}.test', f'new-epoch-{index}.test'
+        old, fresh = hello(old_name), hello(fresh_name)
+        assert len(old) == len(fresh), 'fixture requires equal framing lengths'
+        frames.extend([
+            tcp_frame(local, remote, 1000, 0, 2, timestamp=(1000, 0)),
+            tcp_frame(remote, local, 5000, 1001, 0x12, timestamp=(5000, 1000)),
+            tcp_frame(local, remote, 1001, 5001, 0x18, old[:20], timestamp=(1001, 5000)),
+            tcp_frame(local, remote, 1021, 5001, 4),
+            tcp_frame(local, remote, 1000, 0, 2, timestamp=(2000, 0)),
+            tcp_frame(remote, local, 5000, 1001, 0x12, timestamp=(6000, 2000) if negotiated else None),
+            tcp_frame(local, remote, 1001, 5001, 0x18, fresh[:20], timestamp=(2001, 6000)),
+            tcp_frame(local, remote, 1021, 5001, 0x18, old[20:], timestamp=(1001, 5000)),
+        ])
+        if retry:
+            frames.append(tcp_frame(local, remote, 1021, 5001, 0x18, fresh[20:], timestamp=(2002, 6000)))
+        if retry or not negotiated:
+            names[remote[1]] = fresh_name if negotiated else old_name
+    return write_capture(label, frames), names
 
 def observe(executable, label, capture, ports, expected, *, expected_names=None,
             extra_mappings=1, rejected=0):
@@ -158,35 +181,45 @@ def observe(executable, label, capture, ports, expected, *, expected_names=None,
             assert row[4:] == (expected_name or 'unknown', 'sni' if expected_name else None), (label, row)
     receipt = {'label': label, 'command': command, 'binary_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
                'capture_sha256': hashlib.sha256(capture.read_bytes()).hexdigest(), 'expected_sni_ports': sorted(expected),
+               'expected_names': [[*endpoint, name] for endpoint, name in sorted(expected_peers.items())],
+               'expected_rejected_frames': rejected,
                'summary': summary, 'durable': rows}
     (root / f'{label}.receipt.json').write_text(json.dumps(receipt, indent=2))
-    print(f'PASS {label}: {len(expected_peers)} selected TLS peers, {len(endpoints)} real endpoints, extra mappings={extra_mappings}', flush=True)
+    print(f'PASS {label}: {len(expected_peers)} selected TLS peers, {len(endpoints)} real endpoints, {extra_mappings} extra mappings, {rejected} rejected frames', flush=True)
     return receipt
 
 connect_authority = 'authority-only.connect.fixture.test'
 connect_credential = 'ZmFrZTpmYWtl'
 
-def connect_fixture(label, response):
+def connect_fixture(label, response, *, timestamped=False):
     local, remote, name = pairs[0]
+    client_options = {'timestamp': (2001, 6000)} if timestamped else {}
+    server_options = {'timestamp': (6001, 2001)} if timestamped else {}
     request = (f'CONNECT {connect_authority}:443 HTTP/1.1\r\n'
                f'Host: {connect_authority}:443\r\n'
                f'Proxy-Authorization: Basic {connect_credential}\r\n\r\n').encode('ascii')
-    frames = [tcp_frame(local, remote, 1000, 0, 0x02),
-              tcp_frame(remote, local, 5000, 1001, 0x12)]
+    frames = [tcp_frame(local, remote, 1000, 0, 0x02, timestamp=(2000, 0) if timestamped else None),
+              tcp_frame(remote, local, 5000, 1001, 0x12, timestamp=(6000, 2000) if timestamped else None)]
     # Segment the method, response header, and inner OpenSSL ClientHello
     # independently; no network proxy or external destination is contacted.
-    frames.extend([tcp_frame(local, remote, 1001, 5001, 0x18, request[:7]),
-                   tcp_frame(local, remote, 1008, 5001, 0x18, request[7:])])
+    frames.extend([tcp_frame(local, remote, 1001, 5001, 0x18, request[:7], **client_options),
+                   tcp_frame(local, remote, 1008, 5001, 0x18, request[7:], **client_options)])
     request_end = 1001 + len(request)
     acknowledgement = 5001
     if response is not None:
-        frames.extend([tcp_frame(remote, local, 5001, request_end, 0x18, response[:12]),
-                       tcp_frame(remote, local, 5013, request_end, 0x18, response[12:])])
+        if timestamped:
+            # An old failure response must be dropped before it can poison
+            # the tunnel state; a valid response at the same position recovers.
+            frames.append(tcp_frame(remote, local, 5001, request_end, 0x18,
+                                    b'HTTP/1.1 407 Proxy Authentication Required\r\n\r\n',
+                                    timestamp=(5999, 2001)))
+        frames.extend([tcp_frame(remote, local, 5001, request_end, 0x18, response[:12], **server_options),
+                       tcp_frame(remote, local, 5013, request_end, 0x18, response[12:], **server_options)])
         acknowledgement += len(response)
     payload = hello(name)
     offset = 0
     for part in [payload[:11], payload[11:77], payload[77:]]:
-        frames.append(tcp_frame(local, remote, request_end + offset, acknowledgement, 0x18, part))
+        frames.append(tcp_frame(local, remote, request_end + offset, acknowledgement, 0x18, part, **client_options))
         offset += len(part)
     # Every negative case must still attribute an independently held direct
     # TLS flow; a disabled capture engine cannot satisfy these assertions.
@@ -211,6 +244,7 @@ def connect_case(executable, label, capture, ports, successful, rejected):
         assert connect_credential.encode() not in output, (label, suffix, 'CONNECT credential leaked')
     return receipt
 
+
 try:
     held_pair('first.proxy.fixture.test'); held_pair('second.proxy.fixture.test')
     ports = [remote[1] for _, remote, _ in pairs]
@@ -223,7 +257,20 @@ try:
         observe(binary, kind + '-two-ports', capture, f'{ports[1]},443,{ports[0]},{ports[1]}', set(ports))
         observe(binary, kind + '-443-only', capture, '443', set())
         if baseline: observe(baseline, kind + '-baseline-default', capture, None, set())
-
+    # Repeat both sequence spaces. Stale suffixes must not be spliced into a
+    # new ClientHello once timestamps are negotiated, and a valid retransmit
+    # must still recover. The explicit opt-out control records the remaining
+    # ambiguity when the handshake supplies no timestamp discriminator.
+    for label, negotiated, retry, rejected in [
+        ('timestamp-stale-only', True, False, 6),
+        ('timestamp-fresh-retry', True, True, 4),
+        ('timestamp-opt-out-control', False, False, 2),
+    ]:
+        capture, names = timestamp_fixture(label, negotiated=negotiated, retry=retry)
+        expected_names = {(*local, *remote): names[remote[1]]
+                          for local, remote, _ in pairs if remote[1] in names}
+        observe(binary, label, capture, ','.join(map(str, ports)), set(names),
+                expected_names=expected_names, rejected=rejected, extra_mappings=0)
     # A second held socket to the same proxy IP and port has no matching
     # captured ClientHello. It must never inherit the first flow's inner SNI.
     held_pair('unmatched-held-flow.fixture.test', listeners[0])
@@ -235,6 +282,9 @@ try:
     missing = connect_fixture('connect-missing-response', None)
     connect_case(binary, 'connect-missing-response', missing, ports, False, 1)
     connect_case(binary, 'connect-unselected-port', successful, [ports[1]], False, 0)
+    timestamped = connect_fixture('connect-timestamp-retry',
+                                  b'HTTP/1.1 200 Connection established\r\n\r\n', timestamped=True)
+    connect_case(binary, 'connect-timestamp-retry', timestamped, ports, True, 1)
     if os.environ.get('RANO_CONNECT_BASELINE'):
         connect_case(str(Path(os.environ['RANO_CONNECT_BASELINE']).resolve()),
                      'connect-baseline', successful, ports, False, 1)
@@ -334,7 +384,7 @@ def exercise(label, names, candidate_count, primary_count=0, primary=None, coold
         definitive = [row for row in alerts if row.get('kind') == 'domain_match']
         assert len(openings) == 2 and len(alerts) == expected_alerts, (label, openings, alerts)
         assert len(candidates) == candidate_count and len(definitive) == primary_count, (label, alerts)
-        ids = {row['observation_id'] for row in openings}
+        ids = {json.loads(row['ownership_json'])['observation_id'] for row in openings}
         assert all(row['observation_id'] in ids for row in alerts), (label, alerts, ids)
         for row in candidates:
             assert row['candidate_domain'] == watched and row['severity'] == 'warning', row

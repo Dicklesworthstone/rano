@@ -34251,37 +34251,46 @@ mod tests {
 
     #[test]
     fn direct_unique_provider_wins_and_nested_origins_stay_distinct() {
+        // Monitoring excludes its own PID, including when it is a test harness.
+        let observer_pid = std::process::id();
+        let [init, claude, codex, helper, gemini, unrelated] =
+            [1, 2, 3, 4, 5, 6].map(|offset| observer_pid + offset);
         let mut snapshot = topology_fixture(&[
-            (1, 0, 1, "init"),
-            (2, 1, 2, "claude"),
-            (3, 2, 3, "codex"),
-            (4, 3, 4, "helper"),
-            (5, 2, 5, "gemini"),
-            (6, 1, 6, "unrelated"),
+            (init, 0, 1, "init"),
+            (claude, init, 2, "claude"),
+            (codex, claude, 3, "codex"),
+            (helper, codex, 4, "helper"),
+            (gemini, claude, 5, "gemini"),
+            (unrelated, init, 6, "unrelated"),
         ]);
         classify_fixture(&mut snapshot, &ProviderMatcher::default());
-        let monitored = monitored_roots(&[2, 3, 6], false, &snapshot, &HashSet::new());
+        let monitored = monitored_roots(
+            &[claude, codex, unrelated],
+            false,
+            &snapshot,
+            &HashSet::new(),
+        );
         let resolved = resolve_provider_meta(&monitored, &snapshot);
-        assert_eq!(resolved[&3].provider, Provider::OpenAI);
+        assert_eq!(resolved[&codex].provider, Provider::OpenAI);
         assert_eq!(
-            resolved[&3].provider_origin,
-            Some(snapshot.stat[&3].identity)
+            resolved[&codex].provider_origin,
+            Some(snapshot.stat[&codex].identity)
         );
-        assert_eq!(resolved[&4].provider, Provider::OpenAI);
+        assert_eq!(resolved[&helper].provider, Provider::OpenAI);
         assert_eq!(
-            resolved[&4].provider_origin,
-            Some(snapshot.stat[&3].identity)
+            resolved[&helper].provider_origin,
+            Some(snapshot.stat[&codex].identity)
         );
-        assert_eq!(resolved[&5].provider, Provider::Google);
+        assert_eq!(resolved[&gemini].provider, Provider::Google);
         assert_eq!(
-            resolved[&5].provider_origin,
-            Some(snapshot.stat[&5].identity)
+            resolved[&gemini].provider_origin,
+            Some(snapshot.stat[&gemini].identity)
         );
-        assert_eq!(resolved[&6].provider, Provider::Unknown);
-        assert_eq!(resolved[&6].provider_origin, None);
-        let isolated = monitored_roots(&[4], true, &snapshot, &HashSet::new());
+        assert_eq!(resolved[&unrelated].provider, Provider::Unknown);
+        assert_eq!(resolved[&unrelated].provider_origin, None);
+        let isolated = monitored_roots(&[helper], true, &snapshot, &HashSet::new());
         assert_eq!(
-            resolve_provider_meta(&isolated, &snapshot)[&4].provider,
+            resolve_provider_meta(&isolated, &snapshot)[&helper].provider,
             Provider::Unknown,
             "unmonitored ancestors cannot supply provider attribution"
         );
