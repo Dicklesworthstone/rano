@@ -649,6 +649,7 @@ rano report --since 2026-01-17 --until 2026-01-18
 rano report --latest --json                # JSON output
 rano report --latest --strict --json       # Verify the archive before reporting
 rano report --latest --peers --top 30      # Rank peer openings by provider and process
+rano report --latest --processes --top 20 # Discover recorded owners and monitored roots
 rano report --since 24h --alerts --json    # Count stored alert emissions by kind and severity
 rano report --latest --top 5               # Top 5 domains/IPs
 rano report --sqlite /path/to/rano.sqlite  # Custom database
@@ -658,6 +659,21 @@ rano report --latest --color always
 ```
 
 **Investigating one recorded process tree**
+
+Start with `rano report --latest --processes` to discover the recorded primary
+owners and monitored roots. Each group includes the run ID, owner PID and start
+value, root PID and start value, provider, and process name. Reused PIDs and
+different root generations stay separate. An exec or provider change can create
+separate label groups for the same process generation. The report reads stored
+identities without consulting live processes or exposing command lines; it
+works even when ancestry capture was disabled.
+
+Start values are canonical decimal strings covering the full unsigned 64-bit
+range, not UTC timestamps. Missing or invalid ownership evidence leaves the
+corresponding generation/root fields null, with explicit completeness flags
+and unknown counters. Events without a usable run/owner identity remain in the
+unattributed count. A legacy archive without the PID column reports the whole
+inventory as unavailable.
 
 Reports and exports accept the same identity selectors:
 
@@ -707,6 +723,15 @@ metadata never establishes a root match.
   includes `classified` and `unclassified` opening counts and `distinct_groups`
   before the global `--top` limit. Its `groups` list is ranked by openings.
   Missing peer or process columns produce `available: false`.
+- **Recorded process inventory** (`--processes`) groups primary owners and
+  monitored-root generations with event/connect/close counts, endpoint domain/IP
+  diversity, alert flags, and first/last event times. Local-only sockets do not
+  inflate endpoint metrics. Unknown and unattributed counts, distinct groups,
+  and distinct complete root identities cover the whole selection before
+  `--top` limits the displayed list; `--top 0` retains these totals. JSON uses
+  the optional `processes` object. Invalid timestamps make the affected group's
+  first/last times unavailable. See [the inventory schema](docs/report-design.md#recorded-process-inventory)
+  for identity validation and legacy behavior.
 - **Hourly Activity**: UTC hour bins with event counts per provider
 - **Stored alerts** (`--alerts`) count emissions by kind and severity within the
   requested window. A hostname can resolve after the opening, so the alert

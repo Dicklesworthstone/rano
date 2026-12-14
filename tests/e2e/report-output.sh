@@ -264,6 +264,330 @@ if [ "${RANO_HISTORY_SELECTION_ONLY:-0}" = "1" ]; then
   exit 0
 fi
 
+# BEGIN PROCESS_INVENTORY_REGRESSION
+e2e_section "Recorded process generations and monitored-root inventory"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY'
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+binary = str(Path(sys.argv[1]).resolve())
+directory = Path(sys.argv[2]) / 'process-inventory'
+directory.mkdir()
+database = directory / 'history.sqlite'
+schema = '''
+CREATE TABLE events (
+ id INTEGER PRIMARY KEY, ts TEXT, run_id, observation_id TEXT, event TEXT,
+ provider TEXT, pid, comm TEXT, cmdline TEXT, proto TEXT, local_ip TEXT,
+ local_port INTEGER, remote_ip TEXT, remote_port INTEGER, domain TEXT,
+ domain_source TEXT, ancestry_path TEXT, duration_ms INTEGER, alert INTEGER,
+ alert_json TEXT, ownership_json TEXT, retry_count INTEGER
+);
+CREATE TABLE sessions (
+ run_id TEXT PRIMARY KEY, start_ts TEXT, end_ts TEXT, host TEXT, user TEXT,
+ patterns TEXT, domain_mode TEXT, args TEXT, interval_ms INTEGER,
+ stats_interval_ms INTEGER, connects INTEGER, closes INTEGER,
+ sampled_peak_active INTEGER, alerts_emitted INTEGER, alerts_suppressed INTEGER
+);
+CREATE TABLE session_sqlite_outcomes (
+ run_id TEXT PRIMARY KEY, observed INTEGER, persisted INTEGER,
+ queue_lost INTEGER, write_lost INTEGER, metadata_lost INTEGER, failed INTEGER
+);
+CREATE TABLE session_observation_outcomes (
+ run_id TEXT PRIMARY KEY, polls INTEGER, incomplete_polls INTEGER,
+ observation_errors INTEGER, failed INTEGER, pcap_json TEXT, ptr_json TEXT
+);
+'''
+
+def timestamp(second):
+    return f'2026-01-01T00:00:{second:02d}Z'
+
+def ownership(pid, start, root, root_start, kind='endpoint'):
+    return {'pid': pid, 'start_time': start, 'root_pid': root, 'root_start_time': root_start,
+            'socket_kind': kind, 'remote_present': kind == 'endpoint',
+            'owners': [{'pid': pid, 'start_time': start}, {'pid': 9999, 'start_time': '999'}]}
+
+def insert(conn, *, run='alpha', observation='fixture', event='connect', second=0,
+           pid=111, start='11', root=10, root_start='1', provider='anthropic',
+           comm='worker', domain='a.test', ip='192.0.2.1', kind='endpoint', alert=False,
+           metadata='default', ts=None):
+    if metadata == 'default':
+        metadata = json.dumps(ownership(pid, start, root, root_start, kind))
+    receipt = json.dumps({'type': 'alert', 'kind': 'domain_match', 'severity': 'warning',
+        'ts': timestamp(second), 'observation_id': observation, 'domain': domain}) if alert else None
+    record = {
+        'ts': timestamp(second) if ts is None else ts, 'run_id': run,
+        'observation_id': observation, 'event': event, 'provider': provider, 'pid': pid,
+        'comm': comm, 'cmdline': 'DO_NOT_EXPOSE_PROCESS_INVENTORY_COMMAND_LINE',
+        'proto': 'udp' if kind == 'bound_udp' else 'tcp', 'local_ip': '127.0.0.1',
+        'local_port': 40000 + second, 'remote_ip': ip, 'remote_port': 443 if kind == 'endpoint' else 0,
+        'domain': domain, 'domain_source': 'sni', 'ancestry_path': None,
+        'duration_ms': 2000 if event == 'close' else None, 'alert': int(alert),
+        'alert_json': receipt, 'ownership_json': metadata, 'retry_count': 0,
+    }
+    conn.execute(f"INSERT INTO events ({','.join(record)}) VALUES ({','.join('?' for _ in record)})",
+                 tuple(record.values()))
+
+beta = 'beta"\\\n'
+hostile_comm = 'worker"\\\n\x1b[31m'
+hostile_provider = 'custom"\\\n'
+maximum = '18446744073709551615'
+conn = sqlite3.connect(database)
+conn.executescript(schema)
+# Two endpoint episodes plus a stored receipt share one recorded owner/root.
+for observation, opened, closed, domain, ip in (
+    ('a1', 1, 3, 'a.test', '192.0.2.1'),
+    ('a2', 5, 7, 'b.test', '192.0.2.2'),
+):
+    insert(conn, observation=observation, second=opened, domain=domain, ip=ip)
+    insert(conn, observation=observation, event='close', second=closed, domain=domain, ip=ip)
+insert(conn, observation='a2', event='alert', second=6, domain='b.test', ip='192.0.2.2', alert=True)
+# Reused primary PID, then reused root PID. Neither can alias an older generation.
+for observation, start, root_start, opened in (('pid-reused', '111', '1', 8), ('root-reused', '111', '99', 11)):
+    insert(conn, observation=observation, start=start, root_start=root_start, second=opened)
+    insert(conn, observation=observation, start=start, root_start=root_start, second=opened + 2, event='close')
+# Same owner/root generation, but separate labels after exec/provider changes.
+insert(conn, observation='child', pid=222, start='22', root_start='99', second=14)
+insert(conn, observation='exec', pid=222, start='22', root_start='99', second=15, comm='worker-exec')
+insert(conn, observation='provider', pid=222, start='22', root_start='99', second=16,
+       comm='worker-exec', provider='openai')
+# JSON decimal strings retain the full u64 range and normalize leading zeroes.
+for event, second, ticks in (('connect', 17, '000' + maximum), ('close', 19, maximum)):
+    insert(conn, observation='huge', pid=4294967295, start=ticks, root=4294967294,
+           root_start=ticks, second=second, event=event, comm=hostile_comm, provider=hostile_provider)
+# Local sockets remain visible as process events, without invented peers/durations.
+for observation, kind, opened in (('listener', 'listener', 20), ('bound', 'bound_udp', 23)):
+    insert(conn, observation=observation, pid=333, start='33', root=30, root_start='3',
+           comm='local', kind=kind, second=opened, event='listen' if kind == 'listener' else 'bind',
+           domain='local-only-must-not-count.test', ip='0.0.0.0')
+    insert(conn, observation=observation, pid=333, start='33', root=30, root_start='3',
+           comm='local', kind=kind, second=opened + 2, event='close',
+           domain='local-only-must-not-count.test', ip='0.0.0.0')
+# Identical numeric identities from another run remain separate.
+insert(conn, run=beta, observation='other-run', second=2)
+insert(conn, run=beta, observation='other-run', second=4, event='close')
+for run, start, events, connects, closes, peak, alerts, failed in (
+    ('alpha', 0, 18, 8, 5, 4, 1, 0), (beta, 1, 2, 1, 1, 1, 0, 1),
+):
+    conn.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (run, timestamp(start), timestamp(30), 'fixture', 'fixture', 'claude', 'pcap',
+         'rano', 20, 0, connects, closes, peak, alerts, 0))
+    conn.execute('INSERT INTO session_sqlite_outcomes VALUES (?,?,?,0,0,0,0)', (run, events, events))
+    conn.execute('INSERT INTO session_observation_outcomes VALUES (?,?,?,?,?,NULL,NULL)',
+        (run, 20, failed, failed, failed))
+conn.commit()
+conn.close()
+invocation = 0
+archive_hashes = {}
+
+def invoke(arguments, *, db=database, success=True):
+    global invocation
+    invocation += 1
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    archive_hashes.setdefault(str(db), before)
+    assert before == archive_hashes[str(db)], 'an earlier read changed the archive'
+    result = subprocess.run([binary, 'report', '--sqlite', str(db), *arguments],
+                            text=True, capture_output=True, timeout=20)
+    prefix = directory / f'{invocation:03d}-report'
+    prefix.with_suffix('.stdout').write_text(result.stdout)
+    prefix.with_suffix('.stderr').write_text(result.stderr)
+    prefix.with_suffix('.command.json').write_text(json.dumps(result.args, indent=2))
+    assert (result.returncode == 0) == success, (result.args, result.returncode, result.stderr)
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before, 'report migrated or changed its input database'
+    assert 'DO_NOT_EXPOSE_PROCESS_INVENTORY_COMMAND_LINE' not in result.stdout
+    return result
+
+def report(arguments=(), *, db=database):
+    return json.loads(invoke(['--json', '--processes', '--top', '100', *arguments], db=db).stdout)
+
+def group_key(group):
+    return (group['run_id'], group['pid'], group['start_time'], group['root_pid'],
+            group['root_start_time'], group['provider'], group['comm'])
+
+plain = json.loads(invoke(['--json']).stdout)
+assert 'processes' not in plain, 'process inventory changed default report output'
+whole = report()
+inventory = whole['processes']
+assert inventory['available'] is True
+assert {key: inventory[key] for key in ('total_events', 'attributed_events', 'unattributed_events',
+    'identity_unknown_events', 'root_unknown_events', 'distinct_groups', 'distinct_roots')} == {
+    'total_events': 20, 'attributed_events': 20, 'unattributed_events': 0,
+    'identity_unknown_events': 0, 'root_unknown_events': 0, 'distinct_groups': 9, 'distinct_roots': 5,
+}
+assert whole['quality'] == plain['quality'] and whole['quality']['degraded_sessions'] == 1
+expected_keys = [
+    ('alpha', 111, '11', 10, '1', 'anthropic', 'worker'),
+    ('alpha', 111, '111', 10, '1', 'anthropic', 'worker'),
+    ('alpha', 111, '111', 10, '99', 'anthropic', 'worker'),
+    ('alpha', 4294967295, maximum, 4294967294, maximum, hostile_provider, hostile_comm),
+    (beta, 111, '11', 10, '1', 'anthropic', 'worker'),
+    ('alpha', 222, '22', 10, '99', 'anthropic', 'worker'),
+    ('alpha', 222, '22', 10, '99', 'anthropic', 'worker-exec'),
+    ('alpha', 222, '22', 10, '99', 'openai', 'worker-exec'),
+    ('alpha', 333, '33', 30, '3', 'anthropic', 'local'),
+]
+assert list(map(group_key, inventory['groups'])) == expected_keys, inventory['groups']
+assert all(group['identity_complete'] is True and group['root_identity_complete'] is True
+           for group in inventory['groups'])
+first = inventory['groups'][0]
+assert tuple(first[key] for key in ('events', 'connects', 'closes', 'domains', 'ips', 'alerts')) == (5, 2, 2, 2, 2, 1)
+assert datetime.fromisoformat(first['first_event_ts'].replace('Z', '+00:00')) == datetime.fromisoformat(timestamp(1).replace('Z', '+00:00'))
+assert datetime.fromisoformat(first['last_event_ts'].replace('Z', '+00:00')) == datetime.fromisoformat(timestamp(7).replace('Z', '+00:00'))
+local = inventory['groups'][-1]
+assert tuple(local[key] for key in ('events', 'connects', 'closes', 'domains', 'ips', 'alerts')) == (4, 0, 0, 0, 0, 0)
+for top in (0, 1, 3, 100):
+    bounded = report(['--top', str(top)])['processes']
+    assert {key: value for key, value in bounded.items() if key != 'groups'} == {
+        key: value for key, value in inventory.items() if key != 'groups'}
+    assert list(map(group_key, bounded['groups'])) == expected_keys[:top]
+assert report()['processes'] == inventory, 'equal-score group order is unstable'
+pretty = invoke(['--processes', '--top', '100', '--no-color']).stdout
+assert 'Recorded process inventory' in pretty and 'PID 4294967295' in pretty and maximum in pretty
+assert '\x1b' not in pretty, 'stored process label injected terminal controls'
+
+for flags, count, groups, roots in (
+    (['--pid', '111'], 11, 4, 3),
+    (['--root-pid', '10'], 14, 7, 3),
+    (['--pid', '222', '--root-pid', '10'], 3, 3, 1),
+    (['--observation-id', 'a1'], 2, 1, 1),
+    (['--pid', '9999'], 0, 0, 0),
+    (['--pid', '111', '--root-pid', '30'], 0, 0, 0),
+    (['--pid', '111', '--pid', '222', '--observation-id', 'a2', '--observation-id', 'child'], 4, 2, 2),
+    (['--root-pid', '10', '--root-pid', '30'], 18, 8, 4),
+    (['--observation-id', 'A1'], 0, 0, 0),
+    (['--observation-id', "a1' OR 1=1--"], 0, 0, 0),
+):
+    selected = report(flags)
+    section = selected['processes']
+    assert (section['total_events'], section['attributed_events'], section['distinct_groups'], section['distinct_roots']) == (count, count, groups, roots), (flags, section)
+    assert selected['quality'] == whole['quality'], 'identity filtering hid failed session evidence'
+    assert selected['summary']['total_events'] == count
+selected = report(['--run-id', 'alpha', '--root-pid', '10'])
+assert (selected['processes']['total_events'], selected['processes']['distinct_groups'], selected['processes']['distinct_roots']) == (12, 6, 2)
+assert selected['session']['connects'] == 8, 'inventory filtering narrowed full-session totals'
+assert report(['--run-id', beta])['processes']['groups'] == [inventory['groups'][4]]
+assert report(['--latest'])['processes']['groups'] == [inventory['groups'][4]]
+window = report(['--since', timestamp(5), '--until', timestamp(11), '--pid', '111'])
+assert (window['processes']['total_events'], window['processes']['distinct_groups'], window['processes']['distinct_roots']) == (5, 2, 1)
+assert [group['events'] for group in window['processes']['groups']] == [3, 2]
+assert window['quality'] == report(['--since', timestamp(5), '--until', timestamp(11)])['quality']
+assert not invoke(['--json', '--processes', '--strict', '--pid', '9999'], success=False).stdout
+report(['--run-id', 'alpha', '--strict'])
+
+# Preserve SQLite storage types here: INTEGER affinity would silently convert
+# the string PID negative control into a valid primary owner before rano reads it.
+imports = directory / 'imported.sqlite'
+conn = sqlite3.connect(imports)
+conn.executescript(schema)
+bad_objects = [None, '{', 'null', '[]', '"object"']
+for wrong_pid in (42, '41', 41.0, True):
+    bad_objects.append(json.dumps(ownership(wrong_pid, '11', 10, '2')))
+for index, value in enumerate(bad_objects):
+    insert(conn, run='imported', pid=41, second=index, comm='bad-metadata', metadata=value)
+for index, value in enumerate((11, '18446744073709551616', '-1', '1.0', '١١', ''), start=9):
+    insert(conn, run='imported', pid=41, second=index, comm='bad-start',
+           metadata=json.dumps(ownership(41, value, 10, '2')))
+for index, value in enumerate((2, '', '18446744073709551616', '-1', 'not-ticks'), start=15):
+    insert(conn, run='imported', pid=41, second=index, comm='bad-root-start',
+           metadata=json.dumps(ownership(41, '11', 10, value)))
+for index, value in enumerate(('10', True, 10.0, 0, -1, 4294967296), start=20):
+    insert(conn, run='imported', pid=41, second=index, comm='bad-root-pid',
+           metadata=json.dumps(ownership(41, '11', value, '2')))
+for index, ticks in enumerate(('00011', '11'), start=26):
+    insert(conn, run='imported', pid=41, second=index, comm='canonical',
+           metadata=json.dumps(ownership(41, ticks, 10, '0002')))
+insert(conn, run=' ', pid=41, second=28, comm='whitespace', metadata=json.dumps(ownership(41, '11', 10, '2')))
+for index, run in enumerate((None, ''), start=29):
+    insert(conn, run=run, pid=41, second=index)
+for index, pid in enumerate((None, 0, -1, '41', 41.5, 4294967296), start=31):
+    insert(conn, run='imported', pid=pid, second=index)
+conn.commit()
+conn.close()
+imported = report(db=imports)['processes']
+assert (imported['total_events'], imported['attributed_events'], imported['unattributed_events'],
+        imported['identity_unknown_events'], imported['root_unknown_events'],
+        imported['distinct_groups'], imported['distinct_roots']) == (37, 29, 8, 15, 20, 6, 2), imported
+by_comm = {group['comm']: group for group in imported['groups']}
+assert by_comm['bad-metadata']['events'] == 9
+assert all(by_comm['bad-metadata'][key] is None for key in ('start_time', 'root_pid', 'root_start_time'))
+assert by_comm['bad-start']['events'] == 6 and by_comm['bad-start']['start_time'] is None
+assert by_comm['bad-start']['root_identity_complete'] is True
+assert by_comm['bad-root-start']['events'] == 5 and by_comm['bad-root-start']['root_pid'] == 10
+assert by_comm['bad-root-start']['root_start_time'] is None
+assert by_comm['bad-root-pid']['events'] == 6 and by_comm['bad-root-pid']['root_pid'] is None
+assert by_comm['bad-root-pid']['identity_complete'] is True and by_comm['bad-root-pid']['root_identity_complete'] is False
+assert (by_comm['canonical']['events'], by_comm['canonical']['start_time'], by_comm['canonical']['root_start_time']) == (2, '11', '2')
+assert by_comm['whitespace']['run_id'] == ' ', 'a nonempty literal run identity was silently trimmed'
+
+# Non-text run IDs already violate the report quality contract. Reject the
+# corrupt archive explicitly; do not invent an actor or narrow away its quality.
+for label, run in (('numeric-run', 7), ('blob-run', b'opaque-run')):
+    corrupt = directory / f'{label}.sqlite'
+    conn = sqlite3.connect(corrupt)
+    conn.executescript(schema)
+    insert(conn, run=run)
+    conn.commit()
+    conn.close()
+    rejected = invoke(['--json', '--processes'], db=corrupt, success=False)
+    assert not rejected.stdout and 'run identity' in rejected.stderr
+
+legacy = directory / 'legacy.sqlite'
+conn = sqlite3.connect(legacy)
+conn.executescript('''CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,
+ provider TEXT,pid INTEGER,comm TEXT,proto TEXT,remote_ip TEXT,remote_port INTEGER,domain TEXT);
+INSERT INTO events VALUES (1,'2026-01-01T00:00:00Z','legacy','connect','anthropic',41,NULL,'tcp','192.0.2.1',443,'legacy.test'),
+ (2,'2026-01-01T00:00:02Z','legacy','close','anthropic',41,NULL,'tcp','192.0.2.1',443,'legacy.test');''')
+conn.close()
+legacy_section = report(db=legacy)['processes']
+assert (legacy_section['total_events'], legacy_section['attributed_events'], legacy_section['identity_unknown_events'],
+        legacy_section['root_unknown_events'], legacy_section['distinct_roots']) == (2, 2, 2, 2, 0)
+assert len(legacy_section['groups']) == 1
+legacy_group = legacy_section['groups'][0]
+assert legacy_group['comm'] == 'unknown' and legacy_group['alerts'] is None
+assert all(legacy_group[key] is None for key in ('start_time', 'root_pid', 'root_start_time'))
+assert not legacy_group['identity_complete'] and not legacy_group['root_identity_complete']
+
+missing_pid = directory / 'missing-pid.sqlite'
+conn = sqlite3.connect(missing_pid)
+conn.executescript('''CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,
+ provider TEXT,comm TEXT,proto TEXT,remote_ip TEXT,remote_port INTEGER,domain TEXT);
+INSERT INTO events VALUES(1,'2026-01-01T00:00:00Z','legacy','connect','anthropic','worker','tcp','192.0.2.1',443,'legacy.test');''')
+conn.close()
+unavailable = report(db=missing_pid)['processes']
+assert unavailable['available'] is False and unavailable['groups'] == []
+assert all(value is None for key, value in unavailable.items() if key not in ('available', 'groups'))
+assert 'inventory unavailable' in invoke(['--processes', '--no-color'], db=missing_pid).stdout
+
+invalid_time = directory / 'invalid-time.sqlite'
+conn = sqlite3.connect(invalid_time)
+conn.executescript(schema)
+insert(conn, run='bad-time', observation='clock', second=0)
+insert(conn, run='bad-time', observation='clock', event='close', second=2, ts='not-a-timestamp')
+conn.commit()
+conn.close()
+timeless = report(db=invalid_time)['processes']['groups']
+assert len(timeless) == 1 and timeless[0]['events'] == 2
+assert timeless[0]['first_event_ts'] is None and timeless[0]['last_event_ts'] is None
+assert not invoke(['--json', '--processes', '--since', timestamp(0)], db=invalid_time, success=False).stdout
+empty = directory / 'empty.sqlite'
+conn = sqlite3.connect(empty)
+conn.executescript(schema)
+conn.close()
+empty_section = report(db=empty)['processes']
+assert empty_section['available'] is True and empty_section['groups'] == []
+assert all(value == 0 for key, value in empty_section.items() if key not in ('available', 'groups'))
+(directory / 'archive-sha256.json').write_text(json.dumps(archive_hashes, indent=2))
+print(f'PASS: {invocation} independent process-inventory CLI checks; all input hashes unchanged; evidence={directory}', flush=True)
+PY
+# END PROCESS_INVENTORY_REGRESSION
+if [ "${RANO_PROCESS_INVENTORY_ONLY:-0}" = "1" ]; then
+  exit 0
+fi
+
 DB_PATH="${TMP_DIR}/report.sqlite"
 
 sqlite3 "${DB_PATH}" <<'SQL'

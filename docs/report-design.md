@@ -74,6 +74,9 @@ rano report --latest --json
 # Limit top-N entries in lists
 rano report --latest --top 10
 
+# Discover recorded owners and monitored roots before selecting a process tree
+rano report --latest --processes --top 20
+
 # Specify SQLite file (if not default)
 rano report --sqlite /path/to/rano.sqlite --latest
 ```
@@ -84,6 +87,7 @@ rano report --sqlite /path/to/rano.sqlite --latest
 |------|-------------|---------|
 | `--latest` | Report on most recent session | - |
 | `--peers` | Rank attributed TCP and UDP peer openings in the selected window | false |
+| `--processes` | Inventory stored primary owners and monitored-root generations | false |
 | `--run-id <id>` | Report on specific session | - |
 | `--since <ts>` | Start of time range (UTC or relative) | - |
 | `--until <ts>` | End of time range (UTC, exclusive) | no upper bound |
@@ -136,6 +140,72 @@ ordinary legacy reports without those selectors remain available. Root matches
 require valid object metadata containing an integer root PID. Missing, malformed,
 string, floating-point and boolean root identities do not match. Values are
 bound as SQL parameters rather than interpolated into query text.
+
+## Recorded Process Inventory
+
+`--processes` adds a **Recorded process inventory** section and a JSON
+`processes` object. It discovers the owner and monitored-root PIDs needed by
+`--pid` and `--root-pid` from the archive itself. It does not require
+`--show-ancestry`, inspect live processes, expose command lines, or count
+secondary shared socket holders as additional owners.
+
+Every group is keyed by the stored run ID, primary owner PID, owner start value,
+monitored-root PID and root start value, provider, and process name (`comm`).
+Equal process names do not combine different recorded owners. PID reuse and
+root-generation changes remain separate. An exec or attribution change can
+produce several label groups for one process generation; `distinct_groups` is
+not a count of unique running processes. `distinct_roots` counts only complete
+`(run_id, root_pid, root_start_time)` identities, independently of their owners
+and labels.
+
+Ownership metadata must be a valid JSON object whose integer `pid` matches the
+event's positive 32-bit owner PID. Root PIDs must also be positive 32-bit
+integers. Start values must be decimal text within the full unsigned 64-bit
+range. Leading zeroes are normalized; values remain JSON strings and never pass
+through SQLite's signed integer conversion. These are recorded kernel generation
+values, not UTC timestamps. Malformed, wrongly typed, or mismatched metadata
+cannot establish a generation or root. An absent start value leaves
+`identity_complete=false`; an absent root PID or root start value leaves
+`root_identity_complete=false`. Partially known identities use JSON nulls for
+their unavailable components. The inventory does not infer those components
+from ancestry display strings.
+
+Rows with a missing or empty run ID, or an unusable owner PID, remain in
+`unattributed_events` and do not form groups. Anonymous histories cannot be
+merged into an invented common session. Non-text imported run IDs cannot
+establish an inventory identity either; the report's existing quality query
+rejects such malformed run identities before producing output. A legacy
+archive with a usable run and PID still supplies groups with unknown generations
+and roots. Without the PID column, `available=false`, the counters are null, and
+`groups` is empty.
+
+When available, the section contains `total_events`, `attributed_events`,
+`unattributed_events`, `identity_unknown_events`, `root_unknown_events`,
+`distinct_groups`, `distinct_roots`, and `groups`. The first three counts reconcile
+as `total_events = attributed_events + unattributed_events`. The two unknown
+counts describe attributed events missing owner-generation or complete-root
+evidence. These counters and distinct totals are computed before `--top` limits
+the displayed groups; `--top 0` retains the totals with an empty list.
+
+Each group includes its identity fields, provider, `comm`, completeness flags,
+`events`, `connects`, `closes`, `domains`, `ips`, `alerts`, `first_event_ts`, and
+`last_event_ts`. All stored event kinds contribute to `events`; only endpoint
+connects and closes contribute to those respective counts. Known-domain and
+peer-IP diversity use the same endpoint classification as ordinary reports,
+excluding listeners, bound UDP sockets, absent peers, and synthesized threshold
+alerts. `alerts` counts flagged rows and is null when the archive has no alert
+column. This inventory uses event timestamps, independently of the optional
+alert section's receipt-time window. First and last timestamps are normalized
+UTC event times; both are null if any selected event in that group has an
+unorderable timestamp. The inventory does not report current activity or infer
+unobserved lifetimes.
+
+Run, time, and recorded identity selectors apply before grouping. Sorting is by
+connects descending, events descending, then binary run ID, numeric owner PID,
+binary owner start text, numeric root PID, binary root start text, provider, and
+process name. SQLite performs aggregation and limiting; Rust retains at most the
+requested number of groups. Quality and session receipts retain the report's
+full run/time scope. Reports without `--processes` keep their existing output.
 
 ## Time Range Semantics
 

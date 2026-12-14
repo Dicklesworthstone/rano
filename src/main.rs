@@ -1342,6 +1342,7 @@ struct ReportArgs {
     strict: bool,
     alerts: bool,
     peers: bool,
+    processes: bool,
     top: usize,
     color: ColorMode,
 }
@@ -1359,6 +1360,7 @@ impl Default for ReportArgs {
             strict: false,
             alerts: false,
             peers: false,
+            processes: false,
             top: 10,
             color: ColorMode::Auto,
         }
@@ -5578,6 +5580,10 @@ fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
                 args.peers = true;
                 i += 1;
             }
+            "--processes" => {
+                args.processes = true;
+                i += 1;
+            }
             "--strict" => {
                 args.strict = true;
                 i += 1;
@@ -6707,6 +6713,7 @@ OPTIONS:\n\
   --latest          Report on most recent session\n\
   --alerts          Summarize stored emitted alerts by kind and severity\n\
   --peers           Rank TCP/UDP peer openings by provider and process name\n\
+  --processes       Inventory recorded owner and monitored-root identities\n\
   --run-id <id>     Report on a session by run ID or name\n\
   --pid <n>         Select recorded primary owner PID (repeatable)\n\
   --root-pid <n>    Select recorded monitored-root PID (repeatable)\n\
@@ -6727,6 +6734,7 @@ SELECTION:\n\
   Quality and session totals retain their full run/time scope.\n\n\
 EXAMPLES:\n\
   rano report --latest                # Most recent session\n\
+  rano report --latest --processes    # Discover recorded owner/root PIDs\n\
   rano report --latest --root-pid 1234 --peers --alerts\n\
   rano report --since 24h             # Last 24 hours\n\
   rano report --run-id xyz --json     # Specific session as JSON\n"
@@ -16899,6 +16907,10 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
             .peers
             .then(|| ReportPeers::query(conn, &filter, args.top))
             .transpose()?,
+        processes: args
+            .processes
+            .then(|| ReportProcesses::query(conn, &filter, args.top))
+            .transpose()?,
     };
 
     if args.json {
@@ -16952,6 +16964,7 @@ impl ReportFilter {
 struct ReportSections {
     alerts: Option<ReportAlerts>,
     peers: Option<ReportPeers>,
+    processes: Option<ReportProcesses>,
 }
 
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
@@ -17405,6 +17418,9 @@ fn format_report_json(
     if let Some(peers) = &sections.peers {
         out.push_str(&format!("  \"peers\": {},\n", peers.json()));
     }
+    if let Some(processes) = &sections.processes {
+        out.push_str(&format!("  \"processes\": {},\n", processes.json()));
+    }
 
     // Summary statistics
     let summary = query_summary(conn, filter)?;
@@ -17706,6 +17722,9 @@ fn output_report_pretty(
     }
     if let Some(peers) = &sections.peers {
         print!("{}", peers.pretty());
+    }
+    if let Some(processes) = &sections.processes {
+        print!("{}", processes.pretty());
     }
 
     // Summary
@@ -18158,6 +18177,805 @@ fn append_time_bounds(
     if let Some(until) = until {
         sql.push_str(&format!(" AND {timestamp} < rano_utc(?)"));
         params.push(until.clone());
+    }
+}
+
+/// Stored primary owners, without consulting a current process tree. Labels
+/// remain part of each group because an exec can change them within a generation.
+#[derive(Default)]
+struct ReportProcesses {
+    available: bool,
+    total_events: u64,
+    attributed_events: u64,
+    unattributed_events: u64,
+    identity_unknown_events: u64,
+    root_unknown_events: u64,
+    distinct_groups: u64,
+    distinct_roots: u64,
+    groups: Vec<ReportProcessGroup>,
+}
+
+struct ReportProcessGroup {
+    run_id: String,
+    pid: u32,
+    start_time: Option<String>,
+    root_pid: Option<u32>,
+    root_start_time: Option<String>,
+    provider: String,
+    comm: String,
+    events: u64,
+    connects: u64,
+    closes: u64,
+    domains: u64,
+    ips: u64,
+    alerts: Option<u64>,
+    first_event_ts: Option<String>,
+    last_event_ts: Option<String>,
+}
+
+impl ReportProcessGroup {
+    fn identity_complete(&self) -> bool {
+        self.start_time.is_some()
+    }
+
+    fn root_identity_complete(&self) -> bool {
+        self.root_pid.is_some() && self.root_start_time.is_some()
+    }
+}
+
+impl ReportProcesses {
+    fn query(conn: &Connection, filter: &ReportFilter, top: usize) -> Result<Self, String> {
+        if !column_exists(conn, "events", "pid")? {
+            return Ok(Self::default());
+        }
+        // Kernel generation values are stored as decimal u64 text. Converting
+        // them through SQLite INTEGER would merge values above i64::MAX.
+        conn.create_scalar_function(
+            "rano_process_ticks",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| {
+                let rusqlite::types::ValueRef::Text(bytes) = context.get_raw(0) else {
+                    return Ok(None);
+                };
+                Ok(std::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|value| {
+                        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|value| value.to_string()))
+            },
+        )
+        .map_err(|error| format!("Failed to configure process inventory: {error}"))?;
+
+        let ownership = if column_exists(conn, "events", "ownership_json")? {
+            "CASE WHEN typeof(ownership_json)='text' THEN \
+             CASE WHEN json_valid(ownership_json) THEN \
+             CASE WHEN json_type(ownership_json)='object' THEN ownership_json END END END"
+        } else {
+            "NULL"
+        };
+        let comm = if column_exists(conn, "events", "comm")? {
+            "CASE WHEN typeof(comm)='text' AND comm<>'' COLLATE BINARY THEN comm ELSE 'unknown' END"
+        } else {
+            "'unknown'"
+        };
+        let alerts = if column_exists(conn, "events", "alert")? {
+            "CASE WHEN alert=1 THEN 1 ELSE 0 END"
+        } else {
+            "NULL"
+        };
+        let endpoint = report_endpoint_predicate(conn)?;
+        let mut sql = format!(
+            "WITH selected AS (SELECT \
+             CASE WHEN typeof(run_id)='text' AND run_id<>'' COLLATE BINARY THEN run_id END AS run_id,\
+             CASE WHEN typeof(pid)='integer' AND pid BETWEEN 1 AND 4294967295 THEN pid END AS pid,\
+             {ownership} AS ownership,{comm} AS comm,\
+             CASE WHEN typeof(provider)='text' THEN provider ELSE 'unknown' END AS provider,\
+             rano_report_utc(ts) AS event_ts,\
+             CASE WHEN ({endpoint}) AND event='connect' THEN 1 ELSE 0 END AS connects,\
+             CASE WHEN ({endpoint}) AND event='close' THEN 1 ELSE 0 END AS closes,\
+             CASE WHEN ({endpoint}) AND typeof(domain)='text' AND domain NOT IN ('','unknown') \
+             THEN domain END AS domain,\
+             CASE WHEN ({endpoint}) AND typeof(remote_ip)='text' AND remote_ip NOT IN ('','0.0.0.0','::') \
+             THEN remote_ip END AS remote_ip,{alerts} AS alerts FROM events WHERE 1=1"
+        );
+        let mut params = Vec::new();
+        append_report_filter(&mut sql, &mut params, filter);
+        sql.push_str(
+            "), recorded AS (SELECT *,\
+             CASE WHEN json_type(ownership,'$.pid')='integer' \
+             THEN json_extract(ownership,'$.pid') END AS ownership_pid,\
+             CASE WHEN json_type(ownership,'$.start_time')='text' \
+             THEN rano_process_ticks(json_extract(ownership,'$.start_time')) END AS recorded_start,\
+             CASE WHEN json_type(ownership,'$.root_pid')='integer' \
+             AND json_extract(ownership,'$.root_pid') BETWEEN 1 AND 4294967295 \
+             THEN json_extract(ownership,'$.root_pid') END AS recorded_root,\
+             CASE WHEN json_type(ownership,'$.root_start_time')='text' \
+             THEN rano_process_ticks(json_extract(ownership,'$.root_start_time')) END AS recorded_root_start \
+             FROM selected), identified AS (SELECT *,\
+             CASE WHEN ownership_pid=pid THEN recorded_start END AS start_time,\
+             CASE WHEN ownership_pid=pid THEN recorded_root END AS root_pid,\
+             CASE WHEN ownership_pid=pid AND recorded_root IS NOT NULL THEN recorded_root_start END AS root_start_time \
+             FROM recorded), grouped AS (SELECT \
+             run_id,pid,start_time,root_pid,root_start_time,provider,comm,COUNT(*) AS events,\
+             SUM(connects) AS connects,SUM(closes) AS closes,\
+             COUNT(DISTINCT domain COLLATE BINARY) AS domains,\
+             COUNT(DISTINCT remote_ip COLLATE BINARY) AS ips,SUM(alerts) AS alerts,\
+             CASE WHEN COUNT(*)=COUNT(event_ts) THEN MIN(event_ts) END AS first_event_ts,\
+             CASE WHEN COUNT(*)=COUNT(event_ts) THEN MAX(event_ts) END AS last_event_ts \
+             FROM identified WHERE pid IS NOT NULL AND run_id IS NOT NULL \
+             GROUP BY run_id COLLATE BINARY,pid,start_time COLLATE BINARY,root_pid,\
+             root_start_time COLLATE BINARY,provider COLLATE BINARY,comm COLLATE BINARY) ",
+        );
+        let mut result = conn
+            .query_row(
+                &format!(
+                    "{sql}SELECT COUNT(*),COALESCE(SUM(pid IS NOT NULL AND run_id IS NOT NULL),0),\
+                     COALESCE(SUM(pid IS NULL OR run_id IS NULL),0),\
+                     COALESCE(SUM(pid IS NOT NULL AND run_id IS NOT NULL AND start_time IS NULL),0),\
+                     COALESCE(SUM(pid IS NOT NULL AND run_id IS NOT NULL AND (root_pid IS NULL OR root_start_time IS NULL)),0),\
+                     (SELECT COUNT(*) FROM grouped),\
+                     (SELECT COUNT(*) FROM (SELECT DISTINCT run_id COLLATE BINARY,root_pid,root_start_time COLLATE BINARY \
+                     FROM identified WHERE pid IS NOT NULL AND run_id IS NOT NULL AND root_pid IS NOT NULL AND root_start_time IS NOT NULL)) \
+                     FROM identified"
+                ),
+                rusqlite::params_from_iter(&params),
+                |row| {
+                    Ok(Self {
+                        available: true,
+                        total_events: decode_sqlite_count(0, row.get(0)?)?,
+                        attributed_events: decode_sqlite_count(1, row.get(1)?)?,
+                        unattributed_events: decode_sqlite_count(2, row.get(2)?)?,
+                        identity_unknown_events: decode_sqlite_count(3, row.get(3)?)?,
+                        root_unknown_events: decode_sqlite_count(4, row.get(4)?)?,
+                        distinct_groups: decode_sqlite_count(5, row.get(5)?)?,
+                        distinct_roots: decode_sqlite_count(6, row.get(6)?)?,
+                        groups: Vec::new(),
+                    })
+                },
+            )
+            .map_err(|error| format!("Failed to count process inventory: {error}"))?;
+        // SQLite owns grouping and sorting; retain only the requested page of
+        // groups in Rust even for a large, long-running history archive.
+        let limit = i64::try_from(top).unwrap_or(i64::MAX);
+        sql.push_str(&format!(
+            "SELECT run_id,pid,start_time,root_pid,root_start_time,provider,comm,\
+             events,connects,closes,domains,ips,alerts,first_event_ts,last_event_ts FROM grouped \
+             ORDER BY connects DESC,events DESC,run_id COLLATE BINARY,pid,start_time COLLATE BINARY,\
+             root_pid,root_start_time COLLATE BINARY,provider COLLATE BINARY,comm COLLATE BINARY LIMIT {limit}"
+        ));
+        let mut statement = conn
+            .prepare(&sql)
+            .map_err(|error| format!("Failed to prepare process inventory: {error}"))?;
+        result.groups = statement
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok(ReportProcessGroup {
+                    run_id: row.get(0)?,
+                    pid: row.get(1)?,
+                    start_time: row.get(2)?,
+                    root_pid: row.get(3)?,
+                    root_start_time: row.get(4)?,
+                    provider: row.get(5)?,
+                    comm: row.get(6)?,
+                    events: decode_sqlite_count(7, row.get(7)?)?,
+                    connects: decode_sqlite_count(8, row.get(8)?)?,
+                    closes: decode_sqlite_count(9, row.get(9)?)?,
+                    domains: decode_sqlite_count(10, row.get(10)?)?,
+                    ips: decode_sqlite_count(11, row.get(11)?)?,
+                    alerts: row
+                        .get::<_, Option<i64>>(12)?
+                        .map(|value| decode_sqlite_count(12, value))
+                        .transpose()?,
+                    first_event_ts: row.get(13)?,
+                    last_event_ts: row.get(14)?,
+                })
+            })
+            .map_err(|error| format!("Failed to query process inventory: {error}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| format!("Failed to read process inventory: {error}"))?;
+        Ok(result)
+    }
+
+    fn json(&self) -> String {
+        if !self.available {
+            return r#"{"available":false,"total_events":null,"attributed_events":null,"unattributed_events":null,"identity_unknown_events":null,"root_unknown_events":null,"distinct_groups":null,"distinct_roots":null,"groups":[]}"#.into();
+        }
+        let quoted = |value: &Option<String>| {
+            value.as_ref().map_or_else(
+                || "null".to_string(),
+                |value| format!("\"{}\"", escape_json(value)),
+            )
+        };
+        let mut out = format!(
+            r#"{{"available":true,"total_events":{},"attributed_events":{},"unattributed_events":{},"identity_unknown_events":{},"root_unknown_events":{},"distinct_groups":{},"distinct_roots":{},"groups":["#,
+            self.total_events,
+            self.attributed_events,
+            self.unattributed_events,
+            self.identity_unknown_events,
+            self.root_unknown_events,
+            self.distinct_groups,
+            self.distinct_roots,
+        );
+        for (index, group) in self.groups.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                r#"{{"run_id":"{}","pid":{},"start_time":{},"root_pid":{},"root_start_time":{},"provider":"{}","comm":"{}","identity_complete":{},"root_identity_complete":{},"events":{},"connects":{},"closes":{},"domains":{},"ips":{},"alerts":{},"first_event_ts":{},"last_event_ts":{}}}"#,
+                escape_json(&group.run_id),
+                group.pid,
+                quoted(&group.start_time),
+                group.root_pid.map_or_else(|| "null".into(), |pid| pid.to_string()),
+                quoted(&group.root_start_time),
+                escape_json(&group.provider),
+                escape_json(&group.comm),
+                group.identity_complete(),
+                group.root_identity_complete(),
+                group.events,
+                group.connects,
+                group.closes,
+                group.domains,
+                group.ips,
+                group.alerts.map_or_else(|| "null".into(), |count| count.to_string()),
+                quoted(&group.first_event_ts),
+                quoted(&group.last_event_ts),
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    fn pretty(&self) -> String {
+        if !self.available {
+            return "\nRecorded process inventory unavailable (archive has no owner PID column)\n"
+                .into();
+        }
+        let mut text = format!(
+            "\nRecorded process inventory\n  {} attributed events, {} without a usable run/owner identity. Showing {} of {} groups across {} known monitored-root identities.\n  Incomplete owner generations: {} events; incomplete root identities: {} events.\n",
+            self.attributed_events,
+            self.unattributed_events,
+            self.groups.len(),
+            self.distinct_groups,
+            self.distinct_roots,
+            self.identity_unknown_events,
+            self.root_unknown_events,
+        );
+        for group in &self.groups {
+            text.push_str(&format!(
+                "  PID {} start={} root={} root_start={} run={} provider={} comm={}\n    {} events; {} connects, {} closes; {} domains, {} IPs; alerts={}\n    First event: {}; last event: {}\n",
+                group.pid,
+                group.start_time.as_deref().unwrap_or("unavailable"),
+                group.root_pid.map_or_else(|| "unavailable".into(), |pid| pid.to_string()),
+                group.root_start_time.as_deref().unwrap_or("unavailable"),
+                display_text(&group.run_id),
+                display_text(&group.provider),
+                display_text(&group.comm),
+                group.events,
+                group.connects,
+                group.closes,
+                group.domains,
+                group.ips,
+                group.alerts.map_or_else(|| "unavailable".into(), |count| count.to_string()),
+                group.first_event_ts.as_deref().unwrap_or("unavailable"),
+                group.last_event_ts.as_deref().unwrap_or("unavailable"),
+            ));
+        }
+        text.push_str(
+            "  Stored event identities; numeric PID selectors include every recorded generation.\n",
+        );
+        text
+    }
+}
+
+#[cfg(test)]
+mod process_inventory_tests {
+    use super::*;
+
+    fn database() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id COLLATE NOCASE,\
+             event TEXT,provider,pid,comm COLLATE NOCASE,proto TEXT,remote_ip TEXT,\
+             remote_port INTEGER,domain TEXT,ownership_json,observation_id TEXT COLLATE NOCASE,alert INTEGER);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn all() -> ReportFilter {
+        ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+            selection: HistorySelection::default(),
+        }
+    }
+
+    fn seeded() -> Connection {
+        let conn = database();
+        conn.execute_batch(
+            r#"INSERT INTO events VALUES
+             (1,'2026-01-01T00:00:00Z','Run','connect','anthropic',10,'helper','tcp','203.0.113.1',443,'a.test','{"pid":10,"start_time":"100","root_pid":1,"root_start_time":"10"}','A',0),
+             (2,'2026-01-01T00:00:02Z','Run','close','anthropic',10,'helper','tcp','203.0.113.1',443,'a.test','{"pid":10,"start_time":"100","root_pid":1,"root_start_time":"10"}','A',1),
+             (3,'2026-01-01T00:00:03Z','Run','connect','anthropic',10,'helper','tcp','203.0.113.1',443,'b.test','{"pid":10,"start_time":"00100","root_pid":1,"root_start_time":"00010"}','B',0),
+             (4,'2026-01-01T00:00:04Z','Run','connect','google',20,'helper','tcp','203.0.113.2',443,'c.test','{"pid":20,"start_time":"101","root_pid":1,"root_start_time":"10"}','C',0),
+             (5,'2026-01-01T00:00:05Z','Run','connect','anthropic',10,'helper','tcp','203.0.113.1',443,'a.test','{"pid":10,"start_time":"200","root_pid":1,"root_start_time":"10"}','D',0),
+             (6,'2026-01-01T00:00:06Z','Run','connect','anthropic',10,'helper','tcp','203.0.113.1',443,'a.test','{"pid":10,"start_time":"200","root_pid":1,"root_start_time":"20"}','E',0),
+             (7,'2026-01-01T00:00:07Z','Run','connect','google',20,'renamed','tcp','203.0.113.2',443,'c.test','{"pid":20,"start_time":"101","root_pid":1,"root_start_time":"10"}','F',0),
+             (8,'2026-01-01T00:00:08Z','run','connect','anthropic',10,'helper','tcp','203.0.113.1',443,'a.test','{"pid":10,"start_time":"100","root_pid":1,"root_start_time":"10"}','G',0),
+             (9,'2026-01-01T00:00:09Z','Run','connect','openai',20,'helper','tcp','203.0.113.2',443,'c.test','{"pid":20,"start_time":"101","root_pid":1,"root_start_time":"10"}','H',0),
+             (10,'2026-01-01T00:00:10Z','Run','listen','unknown',30,'listener','tcp','203.0.113.9',443,'local.test','{"pid":30,"start_time":"300","root_pid":1,"root_start_time":"10","remote_present":false,"socket_kind":"listener"}','I',0),
+             (11,'2026-01-01T00:00:11Z','Run','close','unknown',30,'listener','tcp','203.0.113.9',443,'local.test','{"pid":30,"start_time":"300","root_pid":1,"root_start_time":"10","remote_present":false,"socket_kind":"listener"}','I',0),
+             (12,'2026-01-01T00:00:12Z','Run','bind','unknown',30,'listener','udp','203.0.113.9',443,'local.test','{"pid":30,"start_time":"300","root_pid":1,"root_start_time":"10","remote_present":false,"socket_kind":"bound_udp"}','J',0),
+             (13,'2026-01-01T00:00:13Z','Run','alert','unknown',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1);"#,
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn process_inventory_preserves_generations_labels_and_full_totals_before_top() {
+        let conn = seeded();
+        let report = ReportProcesses::query(&conn, &all(), 100).unwrap();
+        assert!(report.available);
+        assert_eq!(
+            (
+                report.total_events,
+                report.attributed_events,
+                report.unattributed_events
+            ),
+            (13, 12, 1)
+        );
+        assert_eq!(
+            (report.identity_unknown_events, report.root_unknown_events),
+            (0, 0)
+        );
+        assert_eq!((report.distinct_groups, report.distinct_roots), (8, 3));
+        let groups: Vec<_> = report
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.run_id.as_str(),
+                    group.pid,
+                    group.start_time.as_deref(),
+                    group.root_start_time.as_deref(),
+                    group.provider.as_str(),
+                    group.comm.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                ("Run", 10, Some("100"), Some("10"), "anthropic", "helper"),
+                ("Run", 10, Some("200"), Some("10"), "anthropic", "helper"),
+                ("Run", 10, Some("200"), Some("20"), "anthropic", "helper"),
+                ("Run", 20, Some("101"), Some("10"), "google", "helper"),
+                ("Run", 20, Some("101"), Some("10"), "google", "renamed"),
+                ("Run", 20, Some("101"), Some("10"), "openai", "helper"),
+                ("run", 10, Some("100"), Some("10"), "anthropic", "helper"),
+                ("Run", 30, Some("300"), Some("10"), "unknown", "listener"),
+            ]
+        );
+        let first = &report.groups[0];
+        assert_eq!(
+            (
+                first.events,
+                first.connects,
+                first.closes,
+                first.domains,
+                first.ips,
+                first.alerts
+            ),
+            (3, 2, 1, 2, 1, Some(1))
+        );
+        assert_eq!(
+            first.first_event_ts.as_deref(),
+            Some("2026-01-01T00:00:00.000000000Z")
+        );
+        assert_eq!(
+            first.last_event_ts.as_deref(),
+            Some("2026-01-01T00:00:03.000000000Z")
+        );
+        let local = report.groups.last().unwrap();
+        assert_eq!(
+            (
+                local.events,
+                local.connects,
+                local.closes,
+                local.domains,
+                local.ips
+            ),
+            (3, 0, 0, 0, 0)
+        );
+        assert!(
+            report
+                .groups
+                .iter()
+                .all(|group| group.identity_complete() && group.root_identity_complete())
+        );
+        for top in [0, 1] {
+            let limited = ReportProcesses::query(&conn, &all(), top).unwrap();
+            assert_eq!(limited.groups.len(), top);
+            assert_eq!(
+                (
+                    limited.total_events,
+                    limited.distinct_groups,
+                    limited.distinct_roots
+                ),
+                (13, 8, 3)
+            );
+            if top == 1 {
+                assert_eq!((limited.groups[0].pid, limited.groups[0].events), (10, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn process_inventory_filters_run_time_and_stored_identities_before_grouping() {
+        let conn = seeded();
+        let mut filter = ReportFilter::session("Run");
+        filter.selection.pids = vec![10];
+        filter.selection.root_pids = vec![1];
+        filter.since = Some("2026-01-01T00:00:02Z".into());
+        filter.until = Some("2026-01-01T00:00:06Z".into());
+        let report = ReportProcesses::query(&conn, &filter, 10).unwrap();
+        assert_eq!(
+            (
+                report.total_events,
+                report.distinct_groups,
+                report.distinct_roots
+            ),
+            (3, 2, 1)
+        );
+        assert_eq!(
+            (
+                report.groups[0].events,
+                report.groups[0].connects,
+                report.groups[0].closes
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            report.groups[0].first_event_ts.as_deref(),
+            Some("2026-01-01T00:00:02.000000000Z")
+        );
+        filter.selection.observation_ids = vec!["D".into()];
+        let episode = ReportProcesses::query(&conn, &filter, 10).unwrap();
+        assert_eq!(
+            (
+                episode.total_events,
+                episode.groups[0].start_time.as_deref()
+            ),
+            (1, Some("200"))
+        );
+        filter.selection.observation_ids = vec!["d".into()];
+        assert_eq!(
+            ReportProcesses::query(&conn, &filter, 10)
+                .unwrap()
+                .total_events,
+            0
+        );
+        filter.selection.observation_ids.clear();
+        filter.selection.root_pids = vec![99];
+        assert!(
+            ReportProcesses::query(&conn, &filter, 10)
+                .unwrap()
+                .groups
+                .is_empty()
+        );
+        filter.selection = HistorySelection::default();
+        filter.since = None;
+        filter.until = None;
+        filter.run_id = Some("run".into());
+        assert_eq!(
+            ReportProcesses::query(&conn, &filter, 10)
+                .unwrap()
+                .total_events,
+            1
+        );
+    }
+
+    #[test]
+    fn process_inventory_preserves_unsigned_generations_as_canonical_json_text() {
+        let conn = database();
+        for ownership in [
+            r#"{"pid":7,"start_time":"18446744073709551614","root_pid":1,"root_start_time":"9223372036854775808"}"#,
+            r#"{"pid":7,"start_time":"18446744073709551615","root_pid":1,"root_start_time":"9223372036854775808"}"#,
+            r#"{"pid":7,"start_time":"00018446744073709551615","root_pid":1,"root_start_time":"0009223372036854775808"}"#,
+            r#"{"pid":7,"start_time":"18446744073709551615","root_pid":1,"root_start_time":"18446744073709551615"}"#,
+        ] {
+            conn.execute(
+                "INSERT INTO events(ts,run_id,event,provider,pid,comm,proto,remote_ip,remote_port,domain,ownership_json,alert) \
+                 VALUES('2026-01-01T00:00:00Z','R','connect','google',7,'worker','tcp','203.0.113.7',443,'x.test',?1,0)",
+                [ownership],
+            ).unwrap();
+        }
+        let report = ReportProcesses::query(&conn, &all(), 10).unwrap();
+        assert_eq!(
+            (
+                report.total_events,
+                report.distinct_groups,
+                report.distinct_roots
+            ),
+            (4, 3, 2)
+        );
+        assert_eq!(report.groups[0].events, 2);
+        assert_eq!(
+            report.groups[0].start_time.as_deref(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(
+            report.groups[0].root_start_time.as_deref(),
+            Some("9223372036854775808")
+        );
+        assert!(
+            report
+                .groups
+                .iter()
+                .any(|group| group.start_time.as_deref() == Some("18446744073709551614"))
+        );
+        let json = report.json();
+        let encoded: (String, String, String) = conn.query_row(
+            "SELECT json_type(?1,'$.groups[0].start_time'),json_extract(?1,'$.groups[0].start_time'),json_extract(?1,'$.groups[0].root_start_time')",
+            [&json],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(
+            encoded,
+            (
+                "text".into(),
+                "18446744073709551615".into(),
+                "9223372036854775808".into()
+            )
+        );
+    }
+
+    #[test]
+    fn process_inventory_rejects_fabricated_owner_and_root_evidence() {
+        use rusqlite::types::Value;
+
+        let conn = database();
+        let cases = [
+            (
+                "overflow",
+                r#"{"pid":7,"start_time":"18446744073709551616","root_pid":1,"root_start_time":"20"}"#,
+                None,
+                Some(1_u32),
+                Some("20"),
+            ),
+            (
+                "numeric",
+                r#"{"pid":7,"start_time":10,"root_pid":1,"root_start_time":"20"}"#,
+                None,
+                Some(1),
+                Some("20"),
+            ),
+            (
+                "mismatch",
+                r#"{"pid":8,"start_time":"10","root_pid":1,"root_start_time":"20"}"#,
+                None,
+                None,
+                None,
+            ),
+            (
+                "text-pid",
+                r#"{"pid":"7","start_time":"10","root_pid":1,"root_start_time":"20"}"#,
+                None,
+                None,
+                None,
+            ),
+            ("malformed", "{broken", None, None, None),
+            (
+                "array",
+                r#"[{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}]"#,
+                None,
+                None,
+                None,
+            ),
+            (
+                "text-root",
+                r#"{"pid":7,"start_time":"10","root_pid":"1","root_start_time":"20"}"#,
+                Some("10"),
+                None,
+                None,
+            ),
+            (
+                "numeric-root-start",
+                r#"{"pid":7,"start_time":"10","root_pid":1,"root_start_time":20}"#,
+                Some("10"),
+                Some(1),
+                None,
+            ),
+            (
+                "secondary-holder",
+                r#"{"pid":8,"owners":[{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}]}"#,
+                None,
+                None,
+                None,
+            ),
+        ];
+        for (label, ownership, _, _, _) in &cases {
+            conn.execute(
+                "INSERT INTO events(ts,run_id,event,pid,comm,ownership_json) VALUES('2026-01-01T00:00:00Z','R','connect',7,?1,?2)",
+                rusqlite::params![label, ownership],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO events(ts,run_id,event,pid,comm,ownership_json) VALUES('2026-01-01T00:00:00Z','R','connect',7,'blob',?1)",
+            [vec![0xff_u8, 0xfe]],
+        ).unwrap();
+        for pid in [
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(-1),
+            Value::Integer(4_294_967_296),
+            Value::Text("7".into()),
+            Value::Real(7.5),
+        ] {
+            conn.execute(
+                "INSERT INTO events(ts,run_id,event,pid) VALUES('2026-01-01T00:00:00Z','R','connect',?1)",
+                [pid],
+            ).unwrap();
+        }
+        // The inventory never groups malformed run IDs. Whole-report quality
+        // validation independently rejects non-text run IDs before rendering.
+        for run in [
+            Value::Null,
+            Value::Text(String::new()),
+            Value::Integer(1),
+            Value::Blob(vec![1]),
+        ] {
+            conn.execute(
+                "INSERT INTO events(ts,run_id,event,pid) VALUES('2026-01-01T00:00:00Z',?1,'connect',7)",
+                [run],
+            ).unwrap();
+        }
+        let report = ReportProcesses::query(&conn, &all(), 100).unwrap();
+        assert_eq!(
+            (
+                report.total_events,
+                report.attributed_events,
+                report.unattributed_events
+            ),
+            (20, 10, 10)
+        );
+        assert_eq!(
+            (report.identity_unknown_events, report.root_unknown_events),
+            (8, 8)
+        );
+        assert_eq!((report.distinct_groups, report.distinct_roots), (10, 1));
+        for (label, _, start, root_pid, root_start) in cases {
+            let group = report
+                .groups
+                .iter()
+                .find(|group| group.comm == label)
+                .unwrap();
+            assert_eq!(
+                (
+                    group.start_time.as_deref(),
+                    group.root_pid,
+                    group.root_start_time.as_deref()
+                ),
+                (start, root_pid, root_start),
+                "{label}"
+            );
+        }
+        let blob = report
+            .groups
+            .iter()
+            .find(|group| group.comm == "blob")
+            .unwrap();
+        assert!(!blob.identity_complete());
+        assert!(!blob.root_identity_complete());
+    }
+
+    #[test]
+    fn process_inventory_keeps_legacy_identity_and_unorderable_time_explicit() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(ts TEXT,run_id TEXT,event TEXT,pid INTEGER,provider TEXT,remote_ip TEXT,remote_port INTEGER,domain TEXT);\
+             INSERT INTO events VALUES('2026-01-01T00:00:00Z','legacy','connect',42,NULL,'203.0.113.42',443,'known.test'),\
+                                      ('invalid-time','legacy','close',42,NULL,'203.0.113.42',443,'known.test');",
+        ).unwrap();
+        let report = ReportProcesses::query(&conn, &all(), 10).unwrap();
+        assert!(report.available);
+        assert_eq!(
+            (
+                report.attributed_events,
+                report.identity_unknown_events,
+                report.root_unknown_events
+            ),
+            (2, 2, 2)
+        );
+        assert_eq!((report.distinct_groups, report.distinct_roots), (1, 0));
+        let group = &report.groups[0];
+        assert_eq!(
+            (group.pid, group.provider.as_str(), group.comm.as_str()),
+            (42, "unknown", "unknown")
+        );
+        assert_eq!(
+            (group.connects, group.closes, group.domains, group.ips),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(group.start_time, None);
+        assert_eq!(group.root_pid, None);
+        assert_eq!(group.alerts, None);
+        assert_eq!(group.first_event_ts, None);
+        assert_eq!(group.last_event_ts, None);
+        let mut window = all();
+        window.since = Some("2026-01-01T00:00:00Z".into());
+        assert!(ReportProcesses::query(&conn, &window, 10).is_err());
+
+        let missing = Connection::open_in_memory().unwrap();
+        missing
+            .execute_batch("CREATE TABLE events(ts TEXT)")
+            .unwrap();
+        let unavailable = ReportProcesses::query(&missing, &all(), 10).unwrap();
+        assert!(!unavailable.available);
+        assert!(unavailable.groups.is_empty());
+        let unavailable_json = unavailable.json();
+        let counts: (i64, String, i64) = missing.query_row(
+            "SELECT json_extract(?1,'$.available'),json_type(?1,'$.total_events'),json_array_length(?1,'$.groups')",
+            [&unavailable_json],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(counts, (0, "null".into(), 0));
+        assert!(unavailable.pretty().contains("no owner PID column"));
+
+        let empty = ReportProcesses::query(&database(), &all(), 0).unwrap();
+        assert!(empty.available);
+        assert_eq!(
+            (
+                empty.total_events,
+                empty.distinct_groups,
+                empty.distinct_roots
+            ),
+            (0, 0, 0)
+        );
+        assert!(empty.groups.is_empty());
+    }
+
+    #[test]
+    fn process_inventory_is_opt_in_and_escapes_stored_labels() {
+        assert!(!parse_report_args(&[]).unwrap().processes);
+        let selected =
+            parse_report_args(&["--processes".into(), "--top".into(), "0".into()]).unwrap();
+        assert!(selected.processes);
+        assert_eq!(selected.top, 0);
+        let consumed =
+            parse_report_args(&["--observation-id".into(), "--processes".into()]).unwrap();
+        assert!(!consumed.processes);
+        assert_eq!(consumed.selection.observation_ids, ["--processes"]);
+
+        let conn = database();
+        let run = "run\"\n\u{1b}[31m";
+        let provider = "provider\\\t";
+        let comm = "name\"\r\n\u{1b}[2J";
+        conn.execute(
+            "INSERT INTO events(ts,run_id,event,provider,pid,comm,ownership_json) VALUES('2026-01-01T00:00:00Z',?1,'connect',?2,7,?3,?4)",
+            rusqlite::params![run, provider, comm, r#"{"pid":7,"start_time":"10","cmdline":"secret-command"}"#],
+        ).unwrap();
+        let report = ReportProcesses::query(&conn, &all(), 10).unwrap();
+        let json = report.json();
+        let decoded: (String, String, String, i64, i64) = conn.query_row(
+            "SELECT json_extract(?1,'$.groups[0].run_id'),json_extract(?1,'$.groups[0].provider'),json_extract(?1,'$.groups[0].comm'),json_extract(?1,'$.groups[0].identity_complete'),json_extract(?1,'$.groups[0].root_identity_complete')",
+            [&json],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(decoded, (run.into(), provider.into(), comm.into(), 1, 0));
+        assert!(!json.contains("secret-command"));
+        assert!(!json.contains('\u{1b}'));
+        let pretty = report.pretty();
+        assert!(!pretty.contains('\u{1b}'));
+        assert!(!pretty.contains("secret-command"));
+        assert!(pretty.contains("root=unavailable"));
     }
 }
 
@@ -25731,6 +26549,7 @@ mod tests {
             &ReportSections {
                 alerts: Some(alerts),
                 peers: Some(peers),
+                processes: None,
             },
         )
         .unwrap();
