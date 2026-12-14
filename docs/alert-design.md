@@ -19,6 +19,45 @@
 > and compiled CLI define the implemented contract. Task .11's independent
 > verification and whole-project qualification remain open.
 
+## Watched DNS candidates
+
+`--alert-domain` also checks every retained, unexpired DNS candidate for a
+positively observed peer IP. The eight names sampled in ownership metadata do
+not limit matching. When a matching candidate differs from the socket's
+selected hostname, `dns_candidate_match` emits a warning with
+`candidate_scope: "host-ip"`. This is evidence that a captured DNS answer
+associated the watched name with the peer IP. It does not establish that the
+monitored process queried or contacted that hostname. Independent SNI or PTR
+attribution remains unchanged, and the primary `domain_match` rule keeps its
+existing behavior.
+
+The immutable receipt includes `candidate_domain`, `pattern`, the candidate's
+original capture time and live/offline kind, retained candidate count,
+sampled count, sample truncation and cache incompleteness. Expired answers and
+answers captured after the socket's last positive sample cannot contribute.
+Late capture delivery at close or shutdown uses that same historical boundary.
+An unavailable capture cache supplies no candidate warning or completeness
+claim. Cache eviction may discard a matching candidate; `dns_incomplete`
+continues to expose that limitation.
+
+As with the primary-domain rule, the first matching configured glob is used
+for each candidate. Cooldown is independent of primary-domain alerts and uses
+the canonical peer IP, candidate hostname and matched pattern. Positive polls
+can warn again after the cooldown. Close and shutdown reconciliation inspect
+only DNS evidence delivered since that observation's last candidate check;
+an unchanged cache cannot duplicate a warning, even with cooldown zero.
+One generation watermark per active observation is removed at retirement;
+the observer does not retain per-socket lists of candidate names.
+Local-only listeners/bound UDP do not participate. Every emission
+gets a separate `event='alert'` row sharing the observation ID, preserving
+simultaneous primary, unknown-domain, new-peer and duration receipts without
+inventing another opening. The usual emitted/suppressed and SQLite delivery
+counters include these warnings. Reports group the new kind automatically;
+exports can select `alert_candidate_domain`, `alert_candidate_scope` and
+`alert_pattern`. Export `--domain` keeps its primary-hostname semantics: the
+immutable receipt's hostname in `--alerts` mode, and the event's current
+hostname otherwise. It does not match the separate candidate fields.
+
 ## Live peer comparison
 
 `--alert-new-peer <session>` or `alert_new_peer` resolves a run ID or

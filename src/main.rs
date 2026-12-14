@@ -982,6 +982,16 @@ enum AlertKind {
     },
     /// Domain matched a pattern
     DomainMatch { domain: String, pattern: String },
+    /// A watched DNS answer shares the peer IP; it is not a flow attribution.
+    DnsCandidateMatch {
+        candidate: String,
+        pattern: String,
+        captured_at: SystemTime,
+        offline: bool,
+        candidate_count: usize,
+        sampled_count: usize,
+        incomplete: bool,
+    },
     /// Total connections exceeded threshold
     MaxConnections { current: u64, threshold: u64 },
     /// Provider connections exceeded threshold
@@ -1018,12 +1028,28 @@ impl AlertSeverity {
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum AlertSignature {
     NewPeer(AttributedPeer),
-    DomainMatch { domain: String, pattern: String },
+    DomainMatch {
+        domain: String,
+        pattern: String,
+    },
+    DnsCandidateMatch {
+        remote_ip: IpAddr,
+        candidate: String,
+        pattern: String,
+    },
     MaxConnections,
-    MaxPerProvider { provider: Provider },
-    LongDuration { conn_key: ConnKey },
-    ActiveDuration { observation_id: String },
-    UnknownDomain { remote_ip: IpAddr },
+    MaxPerProvider {
+        provider: Provider,
+    },
+    LongDuration {
+        conn_key: ConnKey,
+    },
+    ActiveDuration {
+        observation_id: String,
+    },
+    UnknownDomain {
+        remote_ip: IpAddr,
+    },
 }
 
 /// State for tracking alert cooldowns and counts.
@@ -1033,6 +1059,9 @@ struct AlertState {
     /// extends a cooldown, so each live signature occurs in the queue once.
     cooling: HashSet<Rc<AlertSignature>>,
     emitted: VecDeque<(Instant, Rc<AlertSignature>)>,
+    /// Last fully inspected cache generation for each active observation.
+    /// Retirement removes the entry; no per-socket candidate name list is kept.
+    dns_candidates_reviewed: HashMap<String, u64>,
     /// Total alerts triggered this session
     alert_count: u64,
     /// Alerts suppressed due to cooldown
@@ -4382,6 +4411,27 @@ fn main() {
                     );
                 }
             }
+            // A watched name can lie outside the bounded evidence sample.
+            // Inspect the full cache on each positive socket observation,
+            // even when the selected hostname and sampled names did not change.
+            if let Some(cache) = domain_cache.as_ref()
+                && !args.alert.domain_patterns.is_empty()
+                && let Some(info) = active.get(&key)
+            {
+                publish_dns_candidate_alerts(
+                    &args,
+                    &run_ctx.run_id,
+                    &key,
+                    info,
+                    Some(cache),
+                    false,
+                    &mut stats,
+                    &mut alert_state,
+                    style,
+                    log_writer.as_ref(),
+                    sqlite_writer.as_ref(),
+                );
+            }
         }
 
         let stale_keys: Vec<ConnKey> = active
@@ -4460,6 +4510,19 @@ fn main() {
                         sqlite_writer.as_ref(),
                     );
                 }
+                publish_dns_candidate_alerts(
+                    &args,
+                    &run_ctx.run_id,
+                    &key,
+                    &info,
+                    domain_cache.as_ref(),
+                    true,
+                    &mut stats,
+                    &mut alert_state,
+                    style,
+                    log_writer.as_ref(),
+                    sqlite_writer.as_ref(),
+                );
                 let continuation = seen_sockets.get(&observed_socket_key(&key));
                 let socket_continues = continuation.is_some();
                 retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
@@ -6500,7 +6563,8 @@ OPTIONS:\n\
   --domain <glob>   Filter by domain glob pattern (repeatable)\n\
   --fields <list>   Comma-separated field list override\n\
                     Optional: observation_id,alert_ts,alert_kind,alert_severity,\n\
-                    alert_domain,alert_baseline_run_id\n\
+                    alert_domain,alert_candidate_domain,alert_candidate_scope,\n\
+                    alert_pattern,alert_baseline_run_id\n\
   --no-header       Omit header row (CSV only)\n\
   --alerts          Only emitted alerts, ordered and filtered by alert time\n\
                     Match receipt domains and keep the original event fields\n\
@@ -7042,6 +7106,28 @@ fn format_json_alert(
                 escape_json(domain)
             ),
         ),
+        AlertKind::DnsCandidateMatch {
+            candidate,
+            pattern,
+            captured_at,
+            offline,
+            candidate_count,
+            sampled_count,
+            incomplete,
+        } => (
+            "dns_candidate_match",
+            format!(
+                ",\"candidate_domain\":\"{}\",\"pattern\":\"{}\",\"candidate_scope\":\"host-ip\",\"candidate_source\":\"dns\",\"candidate_captured_at\":\"{}\",\"candidate_capture_kind\":\"{}\",\"dns_candidate_count\":{},\"dns_candidates_sampled\":{},\"dns_candidates_truncated\":{},\"dns_incomplete\":{}",
+                escape_json(candidate),
+                escape_json(pattern),
+                escape_json(&system_time_to_rfc3339(*captured_at)),
+                if *offline { "offline" } else { "live" },
+                candidate_count,
+                sampled_count,
+                candidate_count > sampled_count,
+                incomplete
+            ),
+        ),
         AlertKind::MaxConnections { current, threshold } => (
             "max_connections",
             format!(",\"threshold\":{},\"actual\":{}", threshold, current),
@@ -7164,6 +7250,19 @@ fn format_pretty_alert(
                 display_text(pattern)
             )
         }
+        AlertKind::DnsCandidateMatch {
+            candidate,
+            pattern,
+            candidate_count,
+            incomplete,
+            ..
+        } => format!(
+            "dns_candidate_match | {} matched {} among {} retained DNS candidates{} for the peer IP; host-IP evidence does not establish this process queried or contacted that hostname",
+            display_text(candidate),
+            display_text(pattern),
+            candidate_count,
+            if *incomplete { " (incomplete set)" } else { "" }
+        ),
         AlertKind::MaxConnections { current, threshold } => {
             format!(
                 "max_connections | {}/{} active connections",
@@ -7315,6 +7414,134 @@ fn check_connection_alerts(
             }
         }
     }
+}
+
+/// Inspect every retained DNS answer, not just the eight names sampled in
+/// ownership metadata. DNS is host-IP evidence even when this socket has an
+/// independent SNI or PTR name. Keep that distinction in the alert kind and
+/// receipt instead of changing the connection's selected hostname.
+fn check_dns_candidate_alerts(
+    config: &AlertConfig,
+    state: &mut AlertState,
+    key: &ConnKey,
+    info: &ConnInfo,
+    cache: Option<&pcap_capture::DomainCache>,
+    reconcile_only: bool,
+    json_mode: bool,
+    style: OutputStyle,
+    log_writer: Option<&Arc<LogWriter>>,
+    mut publish: impl FnMut(AlertReceipt),
+) {
+    // Final reconciliation may inspect late deliveries, but it is not another
+    // positive socket observation. Forget its watermark even if capture or
+    // clock evidence is no longer usable, keeping retained state per-active-ID.
+    let reviewed = if reconcile_only {
+        state.dns_candidates_reviewed.remove(&info.observation_id)
+    } else {
+        None
+    };
+    if !config.is_enabled()
+        || config.domain_patterns.is_empty()
+        || key.socket_kind != SocketKind::Connection
+        || info.last_seen < info.opened_at.max(info.capture_floor)
+        || info.last_seen > SystemTime::now()
+    {
+        return;
+    }
+    let Some(cache) = cache else {
+        return;
+    };
+    let evidence = cache.lookup_dns_observed(key.remote_ip, info.last_seen);
+    cache.visit_dns_candidates_observed(
+        key.remote_ip,
+        info.last_seen,
+        |candidate, captured_at, offline, generation| {
+            // A saturated sequence no longer distinguishes later deliveries.
+            // Preserve possible new evidence instead of silently suppressing it.
+            if generation != u64::MAX && reviewed.is_some_and(|previous| generation <= previous) {
+                return;
+            }
+            // The primary-domain rule already handles this hostname. A
+            // suppressed primary alert must not reappear as a weaker kind.
+            if info
+                .domain
+                .as_deref()
+                .is_some_and(|primary| primary.eq_ignore_ascii_case(candidate))
+            {
+                return;
+            }
+            let Some(pattern) = check_domain_patterns(Some(candidate), &config.domain_patterns)
+            else {
+                return;
+            };
+            let signature = AlertSignature::DnsCandidateMatch {
+                remote_ip: key.remote_ip.to_canonical(),
+                candidate: candidate.to_string(),
+                pattern: pattern.clone(),
+            };
+            if should_emit_alert(state, &signature, config.cooldown_ms) {
+                publish(emit_alert(
+                    &AlertKind::DnsCandidateMatch {
+                        candidate: candidate.to_string(),
+                        pattern,
+                        captured_at,
+                        offline,
+                        candidate_count: evidence.dns_candidate_count,
+                        sampled_count: evidence.dns_candidates.len(),
+                        incomplete: evidence.dns_incomplete,
+                    },
+                    AlertSeverity::Warning,
+                    Some(key),
+                    Some(info),
+                    config.bell,
+                    json_mode,
+                    style,
+                    log_writer,
+                ));
+            }
+        },
+    );
+    if !reconcile_only {
+        state
+            .dns_candidates_reviewed
+            .insert(info.observation_id.clone(), cache.dns_generation());
+    }
+}
+
+/// Candidate warnings get independent immutable rows. They cannot replace a
+/// primary-domain, unknown-domain, peer or duration receipt on the same socket.
+fn publish_dns_candidate_alerts(
+    args: &MonitorArgs,
+    run_id: &str,
+    key: &ConnKey,
+    info: &ConnInfo,
+    cache: Option<&pcap_capture::DomainCache>,
+    reconcile_only: bool,
+    stats: &mut Stats,
+    alert_state: &mut AlertState,
+    style: OutputStyle,
+    log_writer: Option<&Arc<LogWriter>>,
+    sqlite_writer: Option<&SqliteWriter>,
+) {
+    check_dns_candidate_alerts(
+        &args.alert,
+        alert_state,
+        key,
+        info,
+        cache,
+        reconcile_only,
+        args.json,
+        style,
+        log_writer,
+        |receipt| {
+            if stats.sqlite_enabled {
+                stats.sqlite_outcome.observed += 1;
+            }
+            if let Some(writer) = sqlite_writer {
+                writer.enqueue(socket_alert_row(run_id, key, info, receipt));
+            }
+        },
+    );
 }
 
 /// Check threshold-level alerts (max connections, max per provider). Returns one
@@ -11547,6 +11774,19 @@ fn finish_domain_observations(
                 sqlite_writer,
             );
         }
+        publish_dns_candidate_alerts(
+            args,
+            run_id,
+            key,
+            info,
+            domain_cache.as_ref().filter(|_| capture_usable),
+            true,
+            stats,
+            alert_state,
+            style,
+            log_writer,
+            sqlite_writer,
+        );
     }
 }
 
@@ -12947,6 +13187,9 @@ const ALERT_EXPORT_FIELDS: &[(&str, &str)] = &[
     ("alert_kind", "kind"),
     ("alert_severity", "severity"),
     ("alert_domain", "domain"),
+    ("alert_candidate_domain", "candidate_domain"),
+    ("alert_candidate_scope", "candidate_scope"),
+    ("alert_pattern", "pattern"),
     ("alert_baseline_run_id", "baseline_run_id"),
 ];
 
@@ -29769,6 +30012,560 @@ mod tests {
             alert_recorded: false,
         };
         (opening, info)
+    }
+
+    fn dns_candidate_receipts(
+        config: &AlertConfig,
+        state: &mut AlertState,
+        key: &ConnKey,
+        info: &ConnInfo,
+        cache: Option<&pcap_capture::DomainCache>,
+    ) -> Vec<AlertReceipt> {
+        let mut receipts = Vec::new();
+        check_dns_candidate_alerts(
+            config,
+            state,
+            key,
+            info,
+            cache,
+            false,
+            true,
+            OutputStyle {
+                color: false,
+                theme: Theme::Mono,
+            },
+            None,
+            |receipt| receipts.push(receipt),
+        );
+        receipts
+    }
+
+    fn dns_candidate_final_receipts(
+        config: &AlertConfig,
+        state: &mut AlertState,
+        key: &ConnKey,
+        info: &ConnInfo,
+        cache: Option<&pcap_capture::DomainCache>,
+    ) -> Vec<AlertReceipt> {
+        let mut receipts = Vec::new();
+        check_dns_candidate_alerts(
+            config,
+            state,
+            key,
+            info,
+            cache,
+            true,
+            true,
+            OutputStyle {
+                color: false,
+                theme: Theme::Mono,
+            },
+            None,
+            |receipt| receipts.push(receipt),
+        );
+        receipts
+    }
+
+    #[test]
+    fn dns_candidate_finalization_does_not_repeat_observed_or_replayed_evidence() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            cooldown_ms: 0,
+            ..AlertConfig::default()
+        };
+        let (opening, mut info) = alert_test_connection();
+        let captured_at = SystemTime::now() - Duration::from_secs(10);
+        info.last_seen = captured_at + Duration::from_secs(5);
+        let mut cache = pcap_capture::DomainCache::with_max_entries(16);
+        let mapping = pcap_capture::PcapMsg::DnsMapping {
+            ip: opening.key.remote_ip,
+            hostname: "candidate.watched.test".to_string(),
+            captured_at,
+            ttl_seconds: 300,
+            offline: true,
+        };
+        cache.apply_msg(mapping);
+        for replay in [false, true] {
+            let mut state = AlertState::default();
+            assert_eq!(
+                dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache))
+                    .len(),
+                1
+            );
+            assert_eq!(state.dns_candidates_reviewed.len(), 1);
+            if replay {
+                cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                    ip: opening.key.remote_ip,
+                    hostname: "candidate.watched.test".to_string(),
+                    captured_at,
+                    ttl_seconds: 300,
+                    offline: true,
+                });
+            }
+            assert!(
+                dns_candidate_final_receipts(
+                    &config,
+                    &mut state,
+                    &opening.key,
+                    &info,
+                    Some(&cache)
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                state.alert_count, 1,
+                "--once with cooldown zero must not double an unchanged warning"
+            );
+            assert!(state.dns_candidates_reviewed.is_empty());
+        }
+        let mut state = AlertState::default();
+        for _ in 0..2 {
+            assert_eq!(
+                dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache))
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(
+            state.alert_count, 2,
+            "positive polls still obey the requested zero cooldown"
+        );
+        assert!(
+            dns_candidate_final_receipts(&config, &mut state, &opening.key, &info, None).is_empty()
+        );
+        assert!(
+            state.dns_candidates_reviewed.is_empty(),
+            "failed capture must not retain a retired ID"
+        );
+    }
+
+    #[test]
+    fn dns_candidate_finalization_recovers_late_unsampled_names() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            cooldown_ms: 0,
+            ..AlertConfig::default()
+        };
+        let (opening, mut info) = alert_test_connection();
+        let captured_at = SystemTime::now() - Duration::from_secs(20);
+        info.last_seen = captured_at + Duration::from_secs(10);
+        let mut cache = pcap_capture::DomainCache::with_max_entries(32);
+        for hostname in (0..8)
+            .map(|index| format!("a-{index}.ordinary.test"))
+            .chain(["y-ordinary.test".to_string()])
+        {
+            cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                ip: opening.key.remote_ip,
+                hostname,
+                captured_at,
+                ttl_seconds: 300,
+                offline: true,
+            });
+        }
+        let before = cache.lookup_dns_observed(opening.key.remote_ip, info.last_seen);
+        let mut state = AlertState::default();
+        assert!(
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache))
+                .is_empty()
+        );
+        cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+            ip: opening.key.remote_ip,
+            hostname: "y-ordinary.test".to_string(),
+            captured_at: captured_at + Duration::from_secs(5),
+            ttl_seconds: 0,
+            offline: true,
+        });
+        cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+            ip: opening.key.remote_ip,
+            hostname: "z-late.watched.test".to_string(),
+            captured_at: captured_at + Duration::from_secs(1),
+            ttl_seconds: 300,
+            offline: true,
+        });
+        let after = cache.lookup_dns_observed(opening.key.remote_ip, info.last_seen);
+        assert_eq!(after.dns_candidate_count, before.dns_candidate_count);
+        assert_eq!(after.dns_candidates, before.dns_candidates);
+        let receipts =
+            dns_candidate_final_receipts(&config, &mut state, &opening.key, &info, Some(&cache));
+        assert_eq!(
+            receipts.len(),
+            1,
+            "an older capture delivered after the last poll is still eligible"
+        );
+        assert!(
+            receipts[0]
+                .json
+                .contains("\"candidate_domain\":\"z-late.watched.test\"")
+        );
+        assert!(state.dns_candidates_reviewed.is_empty());
+    }
+
+    #[test]
+    fn dns_candidate_alerts_find_unsampled_names_and_preserve_primary_receipts() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            cooldown_ms: 60_000,
+            ..AlertConfig::default()
+        };
+        let (mut opening, mut info) = alert_test_connection();
+        let captured_at = SystemTime::now() - Duration::from_secs(10);
+        info.last_seen = captured_at + Duration::from_secs(5);
+        info.domain = Some("primary.watched.test".to_string());
+        info.domain_source = Some("sni".to_string());
+        let mut cache = pcap_capture::DomainCache::with_max_entries(32);
+        let names: Vec<_> = (0..9)
+            .map(|index| format!("a-{index}.ordinary.test"))
+            .chain([
+                "z-first.watched.test".to_string(),
+                "z-second.watched.test".to_string(),
+            ])
+            .collect();
+        for hostname in names {
+            cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                ip: opening.key.remote_ip,
+                hostname,
+                captured_at,
+                ttl_seconds: 300,
+                offline: true,
+            });
+        }
+        info.domain_evidence = pcap_capture::DomainEvidence {
+            hostname: info.domain.clone(),
+            source: Some(pcap_capture::DomainSource::Sni),
+            scope: "socket-tuple",
+            captured_at: Some(captured_at),
+            ..cache.lookup_dns_observed(opening.key.remote_ip, info.last_seen)
+        };
+        assert_eq!(info.domain_evidence.dns_candidate_count, 11);
+        assert_eq!(info.domain_evidence.dns_candidates.len(), 8);
+        assert!(
+            info.domain_evidence
+                .dns_candidates
+                .iter()
+                .all(|name| !name.ends_with(".watched.test"))
+        );
+        refresh_ownership_json(&opening.key, &mut info);
+        opening.domain.clone_from(&info.domain);
+        opening.domain_source.clone_from(&info.domain_source);
+        opening.ownership_json = Some(info.ownership_json.clone());
+        let mut state = AlertState::default();
+        let primary = check_connection_alerts(
+            &config,
+            &mut state,
+            &opening.key,
+            &info,
+            true,
+            OutputStyle {
+                color: false,
+                theme: Theme::Mono,
+            },
+            None,
+        )
+        .unwrap();
+        opening.alert = true;
+        opening.alert_json = Some(primary.json.clone());
+        info.alert_recorded = true;
+        let receipts =
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache));
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(state.alert_count, 3);
+        assert_eq!(info.domain.as_deref(), Some("primary.watched.test"));
+        assert_eq!(info.domain_source.as_deref(), Some("sni"));
+
+        let mut conn = setup_test_db();
+        let mut rows = vec![opening.clone()];
+        rows.extend(
+            receipts
+                .iter()
+                .cloned()
+                .map(|receipt| socket_alert_row("test-run", &opening.key, &info, receipt)),
+        );
+        write_sqlite_batch(&mut conn, &rows).unwrap();
+        let counts: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),SUM(event='connect'),SUM(alert=1),COUNT(DISTINCT observation_id) FROM events",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(counts, (3, 1, 3, 1));
+        for receipt in &receipts {
+            let decoded: (String, String, String, i64, i64, bool, bool) = conn.query_row(
+                "SELECT json_extract(?1,'$.severity'),json_extract(?1,'$.candidate_scope'),json_extract(?1,'$.candidate_capture_kind'),json_extract(?1,'$.dns_candidate_count'),json_extract(?1,'$.dns_candidates_sampled'),json_extract(?1,'$.dns_candidates_truncated'),json_extract(?1,'$.dns_incomplete')",
+                [&receipt.json], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+            ).unwrap();
+            assert_eq!(
+                decoded,
+                (
+                    "warning".into(),
+                    "host-ip".into(),
+                    "offline".into(),
+                    11,
+                    8,
+                    true,
+                    false
+                )
+            );
+        }
+        info.domain = Some("ordinary.example".to_string());
+        let (update, additional) =
+            domain_update_with_alert("test-run", &opening.key, &mut info, None);
+        assert!(additional.is_none());
+        let counters = SqliteCounters::default();
+        write_domain_update(&mut conn, &update, &counters, None);
+        assert!(!counters.outcome().failed);
+        let stored: Vec<String> = conn
+            .prepare("SELECT alert_json FROM events ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            [
+                primary.json,
+                receipts[0].json.clone(),
+                receipts[1].json.clone()
+            ]
+        );
+
+        let fields: Vec<String> = [
+            "alert_kind",
+            "alert_candidate_domain",
+            "alert_candidate_scope",
+            "alert_pattern",
+        ]
+        .map(str::to_string)
+        .into();
+        validate_fields(&fields).unwrap();
+        let sql = format!(
+            "SELECT {} FROM events ORDER BY id",
+            export_projection(&conn, &fields).unwrap().join(",")
+        );
+        let values: Vec<_> = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |row| row_to_values(row, &fields))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(values[0][1].1, FieldValue::Null);
+        assert_eq!(values[0][2].1, FieldValue::Null);
+        assert_eq!(
+            format_csv_row(&values[1]),
+            "dns_candidate_match,z-first.watched.test,host-ip,*.watched.test\r\n"
+        );
+        let json = format_jsonl_row(&values[2]);
+        assert!(json.contains("\"alert_candidate_domain\":\"z-second.watched.test\""));
+        assert!(json.contains("\"alert_candidate_scope\":\"host-ip\""));
+        assert!(json.contains("\"alert_pattern\":\"*.watched.test\""));
+    }
+
+    #[test]
+    fn dns_candidate_alerts_respect_evidence_time_scope_and_independent_cooldowns() {
+        let mut config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            cooldown_ms: 60_000,
+            ..AlertConfig::default()
+        };
+        let (opening, mut info) = alert_test_connection();
+        let observed_at = SystemTime::now() - Duration::from_secs(20);
+        info.last_seen = observed_at;
+        info.domain = Some("primary.watched.test".to_string());
+        let mut cache = pcap_capture::DomainCache::with_max_entries(16);
+        for (name, captured_at, ttl_seconds) in [
+            (
+                "fresh.watched.test",
+                observed_at - Duration::from_secs(10),
+                300,
+            ),
+            (
+                "primary.watched.test",
+                observed_at - Duration::from_secs(5),
+                300,
+            ),
+            (
+                "future.watched.test",
+                observed_at + Duration::from_secs(10),
+                300,
+            ),
+            (
+                "expired.watched.test",
+                observed_at - Duration::from_secs(30),
+                30,
+            ),
+        ] {
+            cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                ip: opening.key.remote_ip,
+                hostname: name.to_string(),
+                captured_at,
+                ttl_seconds,
+                offline: false,
+            });
+        }
+        let mut state = AlertState::default();
+        let receipts =
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache));
+        assert_eq!(receipts.len(), 1);
+        assert!(
+            receipts[0]
+                .json
+                .contains("\"candidate_domain\":\"fresh.watched.test\"")
+        );
+        assert!(
+            receipts[0]
+                .json
+                .contains("\"candidate_capture_kind\":\"live\"")
+        );
+        let mut mapped = opening.key.clone();
+        let IpAddr::V4(ip) = mapped.remote_ip else {
+            panic!("IPv4 fixture required")
+        };
+        mapped.remote_ip = IpAddr::V6(ip.to_ipv6_mapped());
+        assert!(
+            dns_candidate_receipts(&config, &mut state, &mapped, &info, Some(&cache)).is_empty()
+        );
+        assert_eq!(state.alert_count, 1);
+        assert_eq!(state.suppressed_count, 1);
+
+        // A candidate warning cannot suppress a later primary-domain match.
+        info.domain = Some("fresh.watched.test".to_string());
+        let primary = check_connection_alerts(
+            &config,
+            &mut state,
+            &opening.key,
+            &info,
+            true,
+            OutputStyle {
+                color: false,
+                theme: Theme::Mono,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(primary.json.contains("\"kind\":\"domain_match\""));
+        info.domain = Some("primary.watched.test".to_string());
+        state.expire(
+            Instant::now() + Duration::from_secs(61),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache)).len(),
+            1
+        );
+
+        config.no_alerts = true;
+        assert!(
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache))
+                .is_empty()
+        );
+        config.no_alerts = false;
+        assert!(dns_candidate_receipts(&config, &mut state, &opening.key, &info, None).is_empty());
+        for kind in [SocketKind::Listener, SocketKind::BoundUdp] {
+            let mut local = opening.key.clone();
+            local.socket_kind = kind;
+            assert!(
+                dns_candidate_receipts(&config, &mut state, &local, &info, Some(&cache)).is_empty()
+            );
+        }
+        info.opened_at = observed_at + Duration::from_secs(1);
+        assert!(
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache))
+                .is_empty()
+        );
+        info.last_seen = SystemTime::now() + Duration::from_secs(10);
+        assert!(
+            dns_candidate_receipts(&config, &mut state, &opening.key, &info, Some(&cache))
+                .is_empty()
+        );
+        assert_eq!(state.alert_count, 3);
+    }
+
+    #[test]
+    fn dns_candidate_alerts_expose_incomplete_cache_and_export_unknown_fields_as_null() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            ..AlertConfig::default()
+        };
+        let (opening, mut info) = alert_test_connection();
+        let mut cache = pcap_capture::DomainCache::with_max_entries(1);
+        let captured_at = SystemTime::now() - Duration::from_secs(5);
+        for (name, at) in [
+            ("evicted.ordinary.test", captured_at),
+            ("retained.watched.test", captured_at),
+            (
+                "retained.watched.test",
+                captured_at + Duration::from_secs(1),
+            ),
+        ] {
+            cache.apply_msg(pcap_capture::PcapMsg::DnsMapping {
+                ip: opening.key.remote_ip,
+                hostname: name.to_string(),
+                captured_at: at,
+                ttl_seconds: 300,
+                offline: true,
+            });
+        }
+        info.last_seen = captured_at + Duration::from_secs(2);
+        let evidence = cache.lookup_dns_observed(opening.key.remote_ip, info.last_seen);
+        assert!(evidence.dns_incomplete);
+        assert!(evidence.hostname.is_none());
+        let receipts = dns_candidate_receipts(
+            &config,
+            &mut AlertState::default(),
+            &opening.key,
+            &info,
+            Some(&cache),
+        );
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].json.contains("\"dns_incomplete\":true"));
+        assert!(receipts[0].json.contains("\"dns_candidate_count\":1"));
+        assert!(info.domain.is_none());
+
+        let fields: Vec<String> = [
+            "alert_candidate_domain",
+            "alert_candidate_scope",
+            "alert_pattern",
+        ]
+        .map(str::to_string)
+        .into();
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch("CREATE TABLE events(id INTEGER); INSERT INTO events VALUES(1)")
+            .unwrap();
+        let sql = format!(
+            "SELECT {} FROM events",
+            export_projection(&legacy, &fields).unwrap().join(",")
+        );
+        let values = legacy
+            .query_row(&sql, [], |row| row_to_values(row, &fields))
+            .unwrap();
+        assert!(values.iter().all(|(_, value)| *value == FieldValue::Null));
+        assert_eq!(format_csv_row(&values), ",,\r\n");
+        assert_eq!(format_jsonl_row(&values).trim(), "{}");
+
+        let damaged = Connection::open_in_memory().unwrap();
+        damaged.execute_batch("CREATE TABLE events(alert INTEGER,alert_json TEXT);
+            INSERT INTO events VALUES
+            (1,'not json'),
+            (0,'{\"type\":\"alert\",\"candidate_domain\":\"ignored.test\"}'),
+            (1,'{\"type\":\"alert\",\"candidate_domain\":123,\"candidate_scope\":false,\"pattern\":[]}')").unwrap();
+        let sql = format!(
+            "SELECT {} FROM events",
+            export_projection(&damaged, &fields).unwrap().join(",")
+        );
+        let values: Vec<_> = damaged
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |row| row_to_values(row, &fields))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(values.len(), 3);
+        assert!(
+            values
+                .iter()
+                .flatten()
+                .all(|(_, value)| *value == FieldValue::Null)
+        );
     }
 
     #[test]

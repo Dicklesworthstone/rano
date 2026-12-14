@@ -13,6 +13,7 @@ if [ ! -x "${RANO}" ]; then
   e2e_fail "Compiled pcap-enabled rano not found: ${RANO}"
 fi
 
+if [[ "${RANO_DNS_CANDIDATES_ONLY:-0}" != "1" ]]; then
 e2e_section "Configured TLS ports attribute real held endpoints without widening defaults"
 python3 - "${RANO}" "${RANO_SNI_PORTS_BASELINE:-}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "SNI port selection failed; inspect retained fixtures"
 import hashlib
@@ -169,8 +170,156 @@ try:
 finally:
     for sock in sockets: sock.close()
 PY
+fi
 
 if [[ "${RANO_SNI_PORTS_ONLY:-0}" == "1" ]]; then
+  return 0
+fi
+
+e2e_section "Watched DNS names beyond the display sample retain honest alert receipts"
+python3 - "${RANO}" "${RANO_DNS_CANDIDATES_BASELINE:-}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "DNS candidate alerts failed; inspect retained fixtures"
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+baseline = str(Path(sys.argv[2]).resolve()) if sys.argv[2] else None
+root = Path(tempfile.mkdtemp(prefix='dns-candidates-', dir=sys.argv[3]))
+print(f'retained DNS candidate fixtures={root}', flush=True)
+listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()
+client = socket.create_connection(listener.getsockname()); peer, _ = listener.accept(); listener.close()
+local, remote = client.getsockname(), client.getpeername()
+watched = 'z.watched.test'
+
+def ethernet(protocol, transport, source, destination):
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(transport), 1, 0x4000, 64, protocol, 0,
+                     socket.inet_aton(source), socket.inet_aton(destination))
+    return bytes(12) + b'\x08\x00' + ip + transport
+
+def capture(label, names, primary, duplicate):
+    frames = []
+    for name in names:
+        wire = b''.join(bytes([len(part)]) + part.encode('ascii') for part in name.split('.')) + b'\0'
+        message = (struct.pack('!HHHHHH', 1, 0x8180, 1, 1, 0, 0) + wire + struct.pack('!HH', 1, 1)
+                   + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 300, 4) + socket.inet_aton(remote[0]))
+        udp = struct.pack('!HHHH', 53, 53000, 8 + len(message), 0) + message
+        frames.append(ethernet(17, udp, '192.0.2.53', local[0]))
+    if duplicate: frames.append(frames[-1])
+    if primary:
+        output = ssl.MemoryBIO()
+        session = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), output, server_hostname=primary)
+        try: session.do_handshake()
+        except ssl.SSLWantReadError: pass
+        payload = output.read(); assert payload
+        tcp = struct.pack('!HHIIBBHHH', local[1], remote[1], 1001, 5001, 5 << 4, 0x18, 65535, 0, 0) + payload
+        frames.append(ethernet(6, tcp, local[0], remote[0]))
+    now = time.time(); seconds = int(now); micros = int((now - seconds) * 1000000)
+    data = bytearray(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+    for frame in frames:
+        data.extend(struct.pack('<IIII', seconds, micros, len(frame), len(frame))); data.extend(frame)
+    path = root / f'{label}.pcap'; path.write_bytes(data)
+    return path
+
+def call(executable, arguments, label, environment=None):
+    result = subprocess.run([executable, *arguments], text=True, capture_output=True,
+                            env=environment, timeout=45)
+    (root / f'{label}.stdout').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    assert result.returncode == 0, (label, result.returncode, result.stderr)
+    return result.stdout
+
+def exercise(label, names, candidate_count, primary_count=0, primary=None, cooldown=0,
+             disabled=False, pattern='*.watched.test', duplicate=False, executable=binary):
+    fixture = capture(label, names, primary, duplicate)
+    database = root / f'{label}.sqlite'; file_log = root / f'{label}.file.jsonl'
+    arguments = ['--no-config', '--pcap', '--once', '--no-dns', '--json', '--no-banner', '--no-udp',
+                 '--no-descendants', '--pid', str(os.getpid()), '--sqlite', str(database),
+                 '--log-file', str(file_log), '--log-format', 'json', '--alert-domain', pattern,
+                 '--alert-cooldown-ms', str(cooldown)]
+    if primary: arguments.extend(['--pcap-sni-ports', str(remote[1])])
+    if disabled: arguments.append('--no-alerts')
+    output = call(executable, arguments, label, dict(os.environ, RANO_PCAP_FILE=str(fixture)))
+    sinks = [[json.loads(line) for line in text.splitlines()] for text in [output, file_log.read_text()]]
+    expected_alerts = candidate_count + primary_count
+    all_receipts = []
+    for rows in sinks:
+        openings = [row for row in rows if row.get('event') == 'connect']
+        alerts = [row for row in rows if row.get('type') == 'alert']
+        candidates = [row for row in alerts if row.get('kind') == 'dns_candidate_match']
+        definitive = [row for row in alerts if row.get('kind') == 'domain_match']
+        assert len(openings) == 2 and len(alerts) == expected_alerts, (label, openings, alerts)
+        assert len(candidates) == candidate_count and len(definitive) == primary_count, (label, alerts)
+        ids = {row['observation_id'] for row in openings}
+        assert all(row['observation_id'] in ids for row in alerts), (label, alerts, ids)
+        for row in candidates:
+            assert row['candidate_domain'] == watched and row['severity'] == 'warning', row
+            assert row['candidate_scope'] == 'host-ip' and row['candidate_source'] == 'dns', row
+            assert row['candidate_capture_kind'] == 'offline' and row['candidate_captured_at'], row
+            assert row['dns_candidate_count'] == 10 and row['dns_candidates_sampled'] == 8, row
+            assert row['dns_candidates_truncated'] and not row['dns_incomplete'], row
+        for row in openings:
+            evidence = json.loads(row['ownership_json'])['domain_evidence']
+            if len(names) == 10:
+                assert evidence['dns_candidate_count'] == 10 and watched not in evidence['dns_candidates'], evidence
+                is_client = row['local'] == f'{local[0]}:{local[1]}'
+                expected = primary if primary and is_client else 'unknown'
+                assert row['domain'] == expected, (label, row)
+        summary = [row['summary'] for row in rows if 'summary' in row]
+        assert len(summary) == 1 and summary[0]['alerts'] == expected_alerts, (label, summary)
+        assert summary[0]['connects'] == summary[0]['active'] == 2 and summary[0]['closes'] == 0, summary
+        assert summary[0]['sqlite']['observed'] == summary[0]['sqlite']['persisted'] == 2 + candidate_count, summary
+        assert summary[0]['observation_errors'] == summary[0]['sqlite_dropped'] == 0, summary
+        assert summary[0]['pcap']['state'] == 'complete' and not summary[0]['pcap']['unhealthy'], summary
+        all_receipts.append(sorted(json.dumps(row, sort_keys=True) for row in alerts))
+    assert all_receipts[0] == all_receipts[1], (label, 'live/file receipts differ')
+    with sqlite3.connect(database) as connection:
+        records = connection.execute('SELECT event,observation_id,alert,alert_json FROM events ORDER BY id').fetchall()
+        receipts = sorted(json.dumps(json.loads(row[3]), sort_keys=True) for row in records if row[2])
+        assert len(records) == 2 + candidate_count and receipts == all_receipts[0], (label, records)
+    if executable == binary:
+        report = json.loads(call(binary, ['report', '--sqlite', str(database), '--latest', '--alerts', '--json'], label + '-report'))
+        assert report['alerts']['total'] == expected_alerts, (label, report)
+        fields = 'observation_id,alert_kind,alert_domain,alert_candidate_domain,alert_candidate_scope,alert_pattern,alert_json'
+        for format_name in ['jsonl', 'csv']:
+            exported = call(binary, ['export', '--sqlite', str(database), '--alerts', '--strict',
+                                    '--format', format_name, '--fields', fields], label + '-' + format_name)
+            rows = [json.loads(line) for line in exported.splitlines()] if format_name == 'jsonl' else list(csv.DictReader(io.StringIO(exported)))
+            assert len(rows) == expected_alerts, (label, format_name, rows)
+            assert sorted(json.dumps(json.loads(row['alert_json']), sort_keys=True) for row in rows) == all_receipts[0]
+            candidate_rows = [row for row in rows if row.get('alert_kind') == 'dns_candidate_match']
+            assert all(row['alert_candidate_domain'] == watched and row['alert_candidate_scope'] == 'host-ip'
+                       and row['alert_pattern'] == pattern for row in candidate_rows), candidate_rows
+    (root / f'{label}.receipt.json').write_text(json.dumps({'binary_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
+        'capture_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(), 'candidate_alerts': candidate_count,
+        'primary_alerts': primary_count, 'receipt_count': expected_alerts}, indent=2))
+    print(f'PASS {label}: candidate={candidate_count}, primary={primary_count}; stdout/file/SQLite receipts agree', flush=True)
+
+try:
+    names = [f'a{index}.fixture.test' for index in range(9)] + [watched]
+    exercise('unsampled-zero-cooldown', names, 2)
+    exercise('unsampled-default-cooldown', names, 1, cooldown=10000)
+    exercise('identical-dns-replay', names, 2, duplicate=True)
+    exercise('primary-and-candidate', names, 2, primary_count=1, primary='primary.watched.test')
+    exercise('primary-only', [watched], 0, primary_count=2)
+    exercise('nonmatching', names, 0, pattern='*.unmatched.test')
+    exercise('disabled', names, 0, disabled=True)
+    if baseline: exercise('baseline-unsampled', names, 0, executable=baseline)
+finally:
+    client.close(); peer.close()
+PY
+
+if [[ "${RANO_DNS_CANDIDATES_ONLY:-0}" == "1" ]]; then
   return 0
 fi
 

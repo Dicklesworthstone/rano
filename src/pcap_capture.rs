@@ -255,6 +255,10 @@ pub struct DomainMapping {
     captured_at: SystemTime,
     ttl: Duration,
     offline: bool,
+    // Order new retained DNS evidence by delivery, independently of packet
+    // capture time. Equal-time revisions keep their original generation.
+    // SNI does not participate in DNS candidate evaluation and uses zero.
+    delivery_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -396,6 +400,7 @@ pub struct DomainCache {
     by_flow: HashMap<FlowKey, FlowMapping>,
     by_ip: HashMap<IpAddr, DnsCandidates>,
     dns_entries: usize,
+    dns_generation: u64,
     // A withdrawal or a short-lived refresh still supersedes older packets
     // after it ceases to be a live candidate. Spend unused cache slots on
     // exact revisions, including the shortest equal-time lifetime, collapsing
@@ -434,6 +439,7 @@ impl DomainCache {
             by_flow: HashMap::new(),
             by_ip: HashMap::new(),
             dns_entries: 0,
+            dns_generation: 0,
             dns_removed: BTreeMap::new(),
             dns_removed_floor: None,
             dns_age: BTreeSet::new(),
@@ -579,6 +585,41 @@ impl DomainCache {
             evidence.offline = false;
         }
         evidence
+    }
+
+    /// Visit all retained DNS candidates valid at a successful socket
+    /// observation, without allocating a second name list. These are host-IP
+    /// candidates, not proof that this socket used a particular hostname.
+    /// `lookup_dns_observed` separately describes missing history and ambiguity.
+    /// The delivery generation distinguishes evidence received since a prior
+    /// scan even when its packet capture time precedes that scan.
+    pub fn visit_dns_candidates_observed(
+        &self,
+        ip: IpAddr,
+        observed_through: SystemTime,
+        mut visit: impl FnMut(&str, SystemTime, bool, u64),
+    ) {
+        if observed_through > SystemTime::now() {
+            return;
+        }
+        if let Some(group) = self.by_ip.get(&ip.to_canonical()) {
+            for (name, mapping) in &group.names {
+                if !is_expired(mapping, observed_through) {
+                    visit(
+                        name,
+                        mapping.captured_at,
+                        mapping.offline,
+                        mapping.delivery_generation,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Latest generation assigned to newly retained DNS evidence. Retiring
+    /// mappings never resets this constant-size delivery counter.
+    pub fn dns_generation(&self) -> u64 {
+        self.dns_generation
     }
 
     fn forget_dns_history_through(&mut self, lost_at: SystemTime) {
@@ -790,12 +831,23 @@ impl DomainCache {
             return;
         }
         self.dns_removed.remove(&key);
+        let delivery_generation = self
+            .by_ip
+            .get(&ip)
+            .and_then(|group| group.names.get(&hostname))
+            .filter(|mapping| mapping.captured_at == captured_at)
+            .map(|mapping| mapping.delivery_generation)
+            .unwrap_or_else(|| {
+                self.dns_generation = self.dns_generation.saturating_add(1);
+                self.dns_generation
+            });
         let mapping = DomainMapping {
             hostname: hostname.clone(),
             source: DomainSource::Dns,
             captured_at,
             ttl,
             offline,
+            delivery_generation,
         };
         let incomplete = self.dns_evicted.filter(|expiry| expiry.active(now));
         let group = self.by_ip.entry(ip).or_insert_with(|| DnsCandidates {
@@ -872,6 +924,7 @@ impl DomainCache {
             captured_at,
             ttl: Duration::from_secs(SNI_TTL_SECS),
             offline,
+            delivery_generation: 0,
         };
         record.mapping = Some(mapping);
         self.flow_age.remove(&(record.last_seen, flow));
@@ -3422,6 +3475,158 @@ mod tests {
                 .contains("64")
         );
         assert_eq!(parse_sni_ports(&format!("{text},1000")).unwrap(), at_limit);
+    }
+
+    #[test]
+    fn dns_candidate_visitor_keeps_all_names_and_original_evidence() {
+        let now = SystemTime::now();
+        let captured = now - Duration::from_secs(10);
+        let ip: IpAddr = "192.0.2.14".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.14".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(100);
+        for index in 0..12 {
+            cache.insert_dns(
+                ip,
+                format!("{index:02}.test"),
+                captured,
+                300,
+                index % 2 == 0,
+            );
+        }
+        cache.insert_dns(ip, "later.test".into(), now, 300, false);
+        let cutoff = now - Duration::from_secs(1);
+        let evidence = cache.lookup_dns_observed(mapped, cutoff);
+        assert_eq!(evidence.dns_candidates.len(), 8);
+        assert_eq!(evidence.dns_candidate_count, 12);
+        assert!(evidence.dns_incomplete);
+        let mut visited = Vec::new();
+        cache.visit_dns_candidates_observed(mapped, cutoff, |name, at, offline, generation| {
+            visited.push((name.to_string(), at, offline, generation));
+        });
+        assert_eq!(visited.len(), 12);
+        for (index, (name, at, offline, generation)) in visited.iter().enumerate() {
+            assert_eq!(name, &format!("{index:02}.test"));
+            assert_eq!(*at, captured);
+            assert_eq!(*offline, index % 2 == 0);
+            assert_eq!(*generation, index as u64 + 1);
+        }
+        assert_eq!(cache.dns_generation(), 13);
+        let mut boundary_count = 0;
+        cache.visit_dns_candidates_observed(ip, captured, |_, _, _, _| boundary_count += 1);
+        assert_eq!(boundary_count, 12);
+        for (address, cutoff) in [
+            (ip, captured - Duration::from_nanos(1)),
+            (ip, now + Duration::from_secs(60)),
+            ("192.0.2.15".parse().unwrap(), now),
+        ] {
+            cache.visit_dns_candidates_observed(address, cutoff, |_, _, _, _| {
+                panic!("candidate outside the observed address/time interval")
+            });
+        }
+        // Model a retained candidate reaching its TTL before lazy cleanup.
+        cache
+            .by_ip
+            .get_mut(&ip)
+            .unwrap()
+            .names
+            .get_mut("11.test")
+            .unwrap()
+            .ttl = Duration::from_secs(5);
+        let expires = captured + Duration::from_secs(5);
+        for (cutoff, expected) in [(expires - Duration::from_nanos(1), 12), (expires, 11)] {
+            let mut count = 0;
+            cache.visit_dns_candidates_observed(ip, cutoff, |_, _, _, _| count += 1);
+            assert_eq!(count, expected);
+        }
+    }
+
+    #[test]
+    fn dns_delivery_generations_preserve_duplicates_and_order_late_evidence() {
+        let now = SystemTime::now();
+        let captured = now - Duration::from_secs(10);
+        let ip: IpAddr = "192.0.2.14".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.14".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(100);
+        assert_eq!(cache.dns_generation(), 0);
+        cache.insert_sni(flow(ip, 443, 40000), "tls.test".into(), captured, false);
+        assert_eq!(cache.dns_generation(), 0);
+        cache.insert_dns(ip, "first.test".into(), captured, 300, false);
+        assert_eq!(cache.dns_generation(), 1);
+        // Case/canonical-address equivalence, replay provenance and a shorter
+        // equal-time TTL reconcile the same evidence rather than redeliver it.
+        cache.insert_dns(mapped, "FIRST.test".into(), captured, 60, true);
+        cache.insert_dns(ip, "first.test".into(), captured, 300, false);
+        assert_eq!(cache.dns_generation(), 1);
+        let first = &cache.by_ip[&ip].names["first.test"];
+        assert_eq!(first.delivery_generation, 1);
+        assert_eq!(first.ttl, Duration::from_secs(60));
+        assert!(first.offline);
+
+        let older_capture = captured - Duration::from_secs(1);
+        cache.insert_dns(ip, "late.test".into(), older_capture, 300, false);
+        assert_eq!(cache.dns_generation(), 2);
+        assert_eq!(cache.by_ip[&ip].names["late.test"].delivery_generation, 2);
+        cache.insert_dns(ip, "first.test".into(), older_capture, 300, false);
+        assert_eq!(cache.dns_generation(), 2);
+
+        let newer_capture = captured + Duration::from_secs(1);
+        cache.insert_dns(ip, "first.test".into(), newer_capture, 300, false);
+        assert_eq!(cache.dns_generation(), 3);
+        let mut delivered = Vec::new();
+        cache.visit_dns_candidates_observed(ip, now, |name, at, offline, generation| {
+            delivered.push((name.to_string(), at, offline, generation));
+        });
+        assert_eq!(
+            delivered,
+            [
+                ("first.test".to_string(), newer_capture, false, 3),
+                ("late.test".to_string(), older_capture, false, 2),
+            ]
+        );
+
+        let withdrawal = captured + Duration::from_secs(2);
+        cache.insert_dns(ip, "first.test".into(), withdrawal, 0, false);
+        cache.insert_dns(ip, "first.test".into(), withdrawal, 300, false);
+        cache.insert_dns(ip, "expired.test".into(), older_capture, 1, false);
+        cache.insert_dns(
+            ip,
+            "future.test".into(),
+            now + Duration::from_secs(60),
+            300,
+            false,
+        );
+        assert_eq!(cache.dns_generation(), 3);
+        assert!(!cache.by_ip[&ip].names.contains_key("first.test"));
+        assert!(!cache.by_ip[&ip].names.contains_key("expired.test"));
+        assert!(!cache.by_ip[&ip].names.contains_key("future.test"));
+    }
+
+    #[test]
+    fn dns_delivery_generations_survive_bounded_cache_eviction() {
+        let now = SystemTime::now();
+        let captured = now - Duration::from_secs(10);
+        let ip: IpAddr = "192.0.2.14".parse().unwrap();
+        let mut cache = DomainCache::with_max_entries(1);
+        cache.insert_dns(ip, "first.test".into(), captured, 300, false);
+        cache.insert_dns(
+            "192.0.2.15".parse().unwrap(),
+            "other.test".into(),
+            captured,
+            300,
+            false,
+        );
+        assert_eq!(cache.dns_generation(), 2);
+        assert_eq!(cache.dns_entries, 1);
+        cache.insert_dns(
+            ip,
+            "first.test".into(),
+            now - Duration::from_secs(1),
+            300,
+            false,
+        );
+        assert_eq!(cache.dns_generation(), 3);
+        assert_eq!(cache.dns_entries, 1);
+        assert_eq!(cache.by_ip[&ip].names["first.test"].delivery_generation, 3);
     }
 
     #[test]

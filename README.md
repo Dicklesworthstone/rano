@@ -920,7 +920,7 @@ rano --alert-domain "*.suspicious.com" \
 
 | Flag | Description |
 |------|-------------|
-| `--alert-domain <pattern>` | Glob pattern for domains to watch (repeatable) |
+| `--alert-domain <pattern>` | Watch primary hostnames and retained DNS candidates with distinct alert kinds (repeatable glob) |
 | `--alert-new-peer <session>` | Warn on an opening absent for this provider and process name in a finalized run ID or unambiguous session name |
 | `--alert-max-connections <N>` | Alert when total active connections reach N (fires at >= N) |
 | `--alert-max-per-provider <N>` | Alert when any provider reaches N concurrently observed connections (fires at >= N) |
@@ -958,6 +958,31 @@ separately to each endpoint episode. It is independent of the close-only
 their own receipts. In config files and presets, use
 `alert_active_duration_ms=30000`. The value must be at least one millisecond,
 and `--no-alerts` disables both duration rules.
+
+### Watching ambiguous DNS evidence
+
+`--alert-domain '*.watched.example'` also examines every retained DNS candidate
+for a peer IP, including names beyond the eight-name sample shown in ownership
+metadata. A matching candidate that differs from the endpoint's primary hostname
+emits a **warning** with `kind="dns_candidate_match"` and
+`candidate_scope="host-ip"`. The first matching configured glob is used for
+each candidate. The existing primary-hostname match remains a separate alert.
+
+A candidate warning means a captured DNS answer associated the watched name
+with the peer IP. It does not establish that the monitored process queried or
+contacted that hostname. Existing SNI/PTR attribution stays intact. The receipt
+records `candidate_domain`, `candidate_source`, the original capture timestamp
+and live/offline kind, candidate count, sample truncation, and cache
+incompleteness. Expired candidates and evidence newer than the endpoint's last
+positive observation cannot trigger this rule. Evicted candidates cannot be
+matched; `dns_incomplete` continues to identify incomplete cache history.
+
+These warnings have independent cooldowns for each peer IP, candidate and
+matched pattern. Positive polls can warn again after cooldown; finalization
+only checks evidence delivered since the last evaluation, avoiding duplicate
+warnings from unchanged evidence even with a zero cooldown. Every emission has
+its own immutable SQLite receipt and observation ID, so simultaneous hostname,
+peer, duration and candidate alerts remain separately queryable.
 
 ### Watching for new peers
 
@@ -1559,6 +1584,16 @@ and `alert_baseline_run_id` read the corresponding text from the original
 alert receipt. A missing value is empty in CSV and omitted from JSONL.
 These columns preserve what was recorded even when the filter falls back
 to the event time or the connection's current hostname has changed.
+
+`alert_candidate_domain`, `alert_candidate_scope` and `alert_pattern` expose
+DNS candidate warnings without decoding nested JSON. The `--domain` filter
+continues to select the primary hostname; it does not filter the separate
+candidate field. For example:
+
+```bash
+rano export --format jsonl --alerts \
+  --fields observation_id,alert_kind,alert_domain,alert_candidate_domain,alert_candidate_scope,alert_pattern
+```
 
 ### Format Notes
 
