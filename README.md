@@ -684,6 +684,12 @@ rano report --run-id audit-session --root-pid 4100 --peers --alerts --json
 # One recorded primary socket owner
 rano export --run-id audit-session --pid 4123 --format jsonl
 
+# One monitored-root generation and its recorded children
+rano report --run-id audit-session --root-process 4100:56789 --processes --peers --alerts
+
+# One primary-owner generation, using start_time from the inventory
+rano export --run-id audit-session --process 4123:56810 --format jsonl
+
 # The opening, later alerts and close belonging to one exact observation
 rano export --run-id audit-session --observation-id 'audit-session:17' --format csv
 ```
@@ -692,10 +698,18 @@ Use the actual observation ID stored in the event or its `ownership_json`.
 `--pid` matches the stored primary owner; `--root-pid` matches the recorded
 monitored root, including its attributed children. These selectors inspect
 history, so they do not consult today's process tree or match every shared
-socket holder. A numeric PID can refer to several recorded process generations;
-choose a run/window or an exact observation ID when separating those matters.
+socket holder. Numeric PID selectors include all recorded generations of that
+PID within the run/window. Use `--process PID:START_TICKS` or
+`--root-process PID:START_TICKS` to select one exact recorded generation.
+Take `START_TICKS` from the inventory's `start_time` or `root_start_time`,
+respectively. It is a decimal unsigned 64-bit kernel value, including zero;
+leading zeroes normalize, and large values retain their exact identity.
+The same PID/start pair may occur in different sessions or boots, so also use
+`--run-id` or `--latest` when investigating one stored session.
 Repeat a selector to include any of its values. Different selector kinds and
-existing filters must all match. Observation IDs are case-sensitive exact text.
+existing filters must all match. Generation selectors match whole pairs:
+`--process 10:100 --process 20:200` does not select `10:200` or `20:100`.
+Observation IDs are case-sensitive exact text.
 
 Report event counts, durations, domains, peers, alerts and event peaks follow
 the selection. Peaks still include matching history before the window to
@@ -703,9 +717,17 @@ establish its opening balance. JSON identifies the selected identities in
 `meta.event_filters` and uses `metric_scope="selected_events"`. Session metadata,
 quality receipts and session alert totals retain their full-session scope;
 `--strict` cannot hide a failed session by selecting a different process.
+When generation selectors are used, `meta.event_filters` includes `processes`
+and/or `root_processes` arrays of `{"pid":4123,"start_time":"56810"}` objects.
+These arrays are absent otherwise. CSV and JSONL exports remain selected event
+rows without an added metadata row.
 Legacy archives remain readable, but requesting a selector whose identity
 column is absent returns an explicit error. Malformed or wrongly typed root
-metadata never establishes a root match.
+metadata never establishes a root match. Exact-generation selection additionally
+requires ownership metadata to belong to the independently stored primary PID;
+missing, mismatched, or wrongly typed generation evidence cannot match. Owner
+and root completeness are independent, so a known root can be selected even
+when its child's own start value is unavailable.
 
 **Report sections**
 

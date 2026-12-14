@@ -22,7 +22,7 @@ EXPORT_JSONL="/tmp/rano-e2e-export-$$.jsonl"
 
 # Cleanup on exit
 cleanup() {
-    rm -f "${TEST_SQLITE}" "${EXPORT_CSV}" "${EXPORT_JSONL}"
+    e2e_info "Retained export fixtures: ${TEST_SQLITE}, ${EXPORT_CSV}, ${EXPORT_JSONL}"
 }
 trap cleanup EXIT
 
@@ -715,6 +715,320 @@ connection.close()
 print(f'PASS full-pipe/FIFO/merged-stderr/WAL matrix; evidence retained at {artifacts}')
 PY
 
+# BEGIN PROCESS_GENERATION_REGRESSION
+e2e_section "Exact process and root generation selection across report and export"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "process-generation selection regression failed; inspect retained captures"
+import csv
+import hashlib
+import io
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+binary = str(Path(sys.argv[1]).resolve())
+directory = Path(tempfile.mkdtemp(prefix='process-generations-', dir=sys.argv[2]))
+database = directory / 'history.sqlite'
+print(f'  retained process-generation fixtures={directory}', flush=True)
+schema = '''
+CREATE TABLE events (
+ id INTEGER PRIMARY KEY, ts TEXT, run_id TEXT, observation_id TEXT, event TEXT,
+ provider TEXT, pid, comm TEXT, cmdline TEXT, proto TEXT, local_ip TEXT,
+ local_port INTEGER, remote_ip TEXT, remote_port INTEGER, domain TEXT,
+ domain_source TEXT, ancestry_path TEXT, duration_ms INTEGER, alert INTEGER,
+ alert_json TEXT, ownership_json TEXT, retry_count INTEGER
+);
+CREATE TABLE sessions (
+ run_id TEXT PRIMARY KEY, start_ts TEXT, end_ts TEXT, host TEXT, user TEXT,
+ patterns TEXT, domain_mode TEXT, args TEXT, interval_ms INTEGER,
+ stats_interval_ms INTEGER, connects INTEGER, closes INTEGER,
+ sampled_peak_active INTEGER, alerts_emitted INTEGER, alerts_suppressed INTEGER
+);
+CREATE TABLE session_sqlite_outcomes (
+ run_id TEXT PRIMARY KEY, observed INTEGER, persisted INTEGER,
+ queue_lost INTEGER, write_lost INTEGER, metadata_lost INTEGER, failed INTEGER
+);
+CREATE TABLE session_observation_outcomes (
+ run_id TEXT PRIMARY KEY, polls INTEGER, incomplete_polls INTEGER,
+ observation_errors INTEGER, failed INTEGER, pcap_json TEXT, ptr_json TEXT
+);
+'''
+
+def timestamp(second):
+    return f'2026-01-01T00:00:{second:02d}Z'
+
+def owner(pid, start, root, root_start):
+    return {'pid': pid, 'start_time': start, 'root_pid': root, 'root_start_time': root_start,
+            'socket_kind': 'endpoint', 'remote_present': True,
+            'owners': [{'pid': pid, 'start_time': start}, {'pid': 9999, 'start_time': '999'}]}
+
+def insert(conn, record):
+    conn.execute(f"INSERT INTO events ({','.join(record)}) VALUES ({','.join('?' for _ in record)})",
+                 tuple(record.values()))
+
+def episode(conn, run, observation, pid, start, root, root_start, opened, provider,
+            alert_at=None, receipt_on_opening=False):
+    metadata = owner(pid, start, root, root_start)
+    metadata.update(observation_id=observation, inode=str(1000 + opened))
+    sequence = [(opened, 'connect'), (opened + 20, 'close')]
+    if alert_at is not None and not receipt_on_opening:
+        sequence.append((alert_at, 'alert'))
+    for second, event in sequence:
+        flagged = event == 'alert' or (receipt_on_opening and event == 'connect')
+        receipt = json.dumps({'type': 'alert', 'kind': 'domain_match', 'severity': 'warning',
+            'ts': timestamp(alert_at), 'observation_id': observation,
+            'domain': observation.lower() + '.test'}) if flagged else None
+        insert(conn, {
+            'ts': timestamp(second), 'run_id': run, 'observation_id': observation,
+            'event': event, 'provider': provider, 'pid': pid, 'comm': 'worker',
+            'cmdline': 'fixture worker', 'proto': 'tcp', 'local_ip': '127.0.0.1',
+            'local_port': 40000 + opened, 'remote_ip': f'192.0.2.{opened}', 'remote_port': 443,
+            'domain': observation.lower() + '.test', 'domain_source': 'sni',
+            'ancestry_path': f'secondary(9999) > root({root}) > worker({pid})',
+            'duration_ms': 20000 if event == 'close' else None, 'alert': int(flagged),
+            'alert_json': receipt, 'ownership_json': json.dumps(metadata), 'retry_count': 0,
+        })
+
+def session(conn, run, events, connects, alerts, failed=0):
+    conn.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (run, timestamp(0), timestamp(30), 'fixture', 'fixture', 'worker', 'pcap',
+         'rano', 20, 0, connects, connects, connects, alerts, 0))
+    conn.execute('INSERT INTO session_sqlite_outcomes VALUES (?,?,?,0,0,0,0)', (run, events, events))
+    conn.execute('INSERT INTO session_observation_outcomes VALUES (?,?,?,?,?,NULL,NULL)',
+        (run, 30, failed, failed, failed))
+
+maximum = '18446744073709551615'
+conn = sqlite3.connect(database)
+conn.executescript(schema)
+# A/B are the requested owner pairs; C/D deliberately cross their components.
+# E has A's owner generation but a different monitored-root generation.
+episode(conn, 'run-one', 'A', 111, '00011', 10, '0001', 1, 'anthropic', 11)
+episode(conn, 'run-one', 'B', 222, '22', 20, '2', 2, 'openai', 12)
+episode(conn, 'run-one', 'C', 111, '22', 10, '2', 3, 'google')
+episode(conn, 'run-one', 'D', 222, '11', 20, '1', 4, 'openai')
+episode(conn, 'run-one', 'E', 111, '11', 10, '2', 5, 'anthropic', 15)
+episode(conn, 'run-two', 'F', 111, '11', 10, '1', 6, 'anthropic', 16)
+episode(conn, 'run-one', 'MAX', 4294967295, '000' + maximum, 4294967294, '000' + maximum, 7, 'google')
+episode(conn, 'run-one', 'ZERO', 333, '000', 30, '000', 8, 'unknown')
+session(conn, 'run-one', 17, 7, 3)
+session(conn, 'run-two', 3, 1, 1, failed=1)
+conn.commit()
+conn.close()
+invocation = 0
+archive_hashes = {}
+
+def invoke(command, arguments, *, db=database, success=True):
+    global invocation
+    invocation += 1
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    archive_hashes.setdefault(str(db), before)
+    assert archive_hashes[str(db)] == before, 'a reader changed the archive between calls'
+    result = subprocess.run([binary, command, '--sqlite', str(db), *arguments],
+                            capture_output=True, text=True, timeout=20)
+    prefix = directory / f'{invocation:03d}-{command}'
+    prefix.with_suffix('.stdout').write_text(result.stdout)
+    prefix.with_suffix('.stderr').write_text(result.stderr)
+    prefix.with_suffix('.command.json').write_text(json.dumps(result.args, indent=2))
+    assert (result.returncode == 0) == success, (result.args, result.returncode, result.stderr)
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before, 'report/export changed its source database'
+    return result
+
+fields = 'ts,run_id,observation_id,event,pid,provider,ownership_json,alert,alert_json'
+
+def export(arguments=(), *, db=database, format='jsonl', selected_fields=fields):
+    result = invoke('export', ['--format', format, '--fields', selected_fields, *arguments], db=db)
+    if format == 'csv':
+        return list(csv.DictReader(io.StringIO(result.stdout)))
+    return list(map(json.loads, result.stdout.splitlines()))
+
+def report(arguments=(), *, db=database):
+    return json.loads(invoke('report', ['--json', '--alerts', '--peers', '--processes', '--top', '100', *arguments], db=db).stdout)
+
+whole = report()
+run_one_quality = report(['--run-id', 'run-one'])['quality']
+assert whole['summary']['total_events'] == 20 and whole['summary']['connects'] == 8
+assert whole['quality']['sessions'] == 2 and whole['quality']['degraded_sessions'] == 1
+assert export() and 'event_filters' not in whole['meta']
+cases = [
+    (['--process', '111:11'], {'A', 'E', 'F'}, 9, 3, 3),
+    (['--root-process', '10:1'], {'A', 'F'}, 6, 2, 2),
+    (['--root-process', '10:2'], {'C', 'E'}, 5, 2, 1),
+    (['--process', '111:11', '--process', '222:22'], {'A', 'B', 'E', 'F'}, 12, 4, 4),
+    (['--root-process', '10:1', '--root-process', '20:2'], {'A', 'B', 'F'}, 9, 3, 3),
+    (['--process', '111:11', '--process', '222:22', '--root-process', '10:1', '--root-process', '20:2'], {'A', 'B', 'F'}, 9, 3, 3),
+    (['--process', '111:11', '--root-process', '10:2'], {'E'}, 3, 1, 1),
+    (['--process', '111:22', '--root-process', '10:2'], {'C'}, 2, 1, 0),
+    (['--process', '111:11', '--pid', '222'], set(), 0, 0, 0),
+    (['--process', '111:11', '--root-pid', '20'], set(), 0, 0, 0),
+    (['--root-process', '10:1', '--root-pid', '10', '--pid', '111'], {'A', 'F'}, 6, 2, 2),
+    (['--process', '9999:999'], set(), 0, 0, 0),
+    (['--root-process', '9999:999'], set(), 0, 0, 0),
+    (['--process', '111:11', '--observation-id', 'A'], {'A'}, 3, 1, 1),
+    (['--process', '111:11', '--observation-id', 'A', '--observation-id', 'E'], {'A', 'E'}, 6, 2, 2),
+    (['--process', '111:11', '--root-process', '10:1', '--observation-id', 'E'], set(), 0, 0, 0),
+    (['--process', '111:11', '--run-id', 'run-one'], {'A', 'E'}, 6, 2, 2),
+    (['--root-process', '10:1', '--run-id', 'run-one'], {'A'}, 3, 1, 1),
+    (['--process', f'0004294967295:000{maximum}'], {'MAX'}, 2, 1, 0),
+    (['--root-process', f'4294967294:{maximum}'], {'MAX'}, 2, 1, 0),
+    (['--process', '333:0', '--root-process', '30:000'], {'ZERO'}, 2, 1, 0),
+]
+for arguments, observations, count, connects, alerts in cases:
+    rows = export(arguments)
+    assert len(rows) == count and {row['observation_id'] for row in rows} == observations, (arguments, rows)
+    csv_rows = export(arguments, format='csv')
+    assert csv_rows == [{field: '' if row.get(field) is None else str(row[field])
+                         for field in fields.split(',')} for row in rows], 'CSV/JSONL selectors disagree'
+    selected = report(arguments)
+    assert (selected['summary']['total_events'], selected['summary']['connects'],
+            selected['summary']['closes'], selected['summary']['duration_samples']) == (count, connects, connects, connects)
+    assert selected['peers']['classified'] == connects
+    assert selected['alerts']['total'] == alerts
+    assert sum(row['events'] for row in selected['providers']) == count
+    assert sum(sum(hour['providers'].values()) for hour in selected['hourly_activity']) == count
+    assert sum(row['events'] for row in selected['top_domains']) == 2 * connects
+    assert sum(row['events'] for row in selected['top_ips']) == 2 * connects
+    assert sum(row['connects'] for row in selected['ancestry_roots']) == connects
+    assert selected['processes']['total_events'] == selected['processes']['attributed_events'] == count
+    assert sum(row['events'] for row in selected['processes']['groups']) == count
+    assert selected['quality'] == (run_one_quality if '--run-id' in arguments else whole['quality'])
+    assert selected['meta']['metric_scope'] == 'selected_events'
+    filters = selected['meta']['event_filters']
+    assert ('processes' in filters) == ('--process' in arguments)
+    assert ('root_processes' in filters) == ('--root-process' in arguments)
+    flagged = export(['--alerts', *arguments])
+    assert len(flagged) == alerts
+    assert {row['observation_id'] for row in flagged} == observations.intersection({'A', 'B', 'E', 'F'})
+    assert all(json.loads(row['alert_json'])['observation_id'] == row['observation_id'] for row in flagged)
+
+normalized = report(['--process', '000111:00011', '--process', '111:11', '--process', '222:022',
+                     '--root-process', '00010:0001', '--root-process', '10:1'])
+assert normalized['meta']['event_filters'] == {
+    'pids': [], 'root_pids': [], 'observation_ids': [],
+    'processes': [{'pid': 111, 'start_time': '11'}, {'pid': 222, 'start_time': '22'}],
+    'root_processes': [{'pid': 10, 'start_time': '1'}],
+}
+old_selector = report(['--pid', '111'])['meta']['event_filters']
+assert 'processes' not in old_selector and 'root_processes' not in old_selector
+assert report(['--process', '333:000'])['meta']['event_filters']['processes'] == [{'pid': 333, 'start_time': '0'}]
+assert report(['--process', f'4294967295:{maximum}'])['meta']['event_filters']['processes'] == [{'pid': 4294967295, 'start_time': maximum}]
+
+window = ['--run-id', 'run-one', '--process', '111:11', '--since', timestamp(10), '--until', timestamp(24)]
+selected = report(window)
+assert (selected['summary']['total_events'], selected['summary']['connects'], selected['summary']['closes'],
+        selected['summary']['duration_samples'], selected['summary']['peak_active']) == (3, 0, 1, 1, 2)
+assert selected['alerts']['total'] == 2 and selected['processes']['total_events'] == 3
+assert selected['peers']['classified'] == 0 and not selected['ancestry_roots']
+assert sum(row['events'] for row in selected['top_domains']) == 1
+assert sum(row['events'] for row in selected['top_ips']) == 1
+assert len(export(window)) == 3 and len(export(['--alerts', *window])) == 2
+assert selected['quality'] == report(['--run-id', 'run-one', '--since', timestamp(10), '--until', timestamp(24)])['quality']
+assert len(export(['--process', '111:11', '--provider', 'anthropic', '--domain', 'a.*'])) == 3
+assert not export(['--process', '111:11', '--provider', 'openai'])
+assert report(['--process', '111:11', '--run-id', 'run-two'])['processes']['distinct_groups'] == 1
+assert 'PID 111 start=11' in invoke('report', ['--processes', '--process', '111:11', '--no-color']).stdout
+
+# Quality always retains the full run/time scope, including a failed session
+# with no selected owner rows, and strict export must preserve existing output.
+destination = directory / 'preserved.jsonl'
+destination.write_text('keep this existing archive\n')
+for arguments in (['--process', '333:0'], ['--root-process', '10:999']):
+    rejected = invoke('report', ['--json', '--strict', *arguments], success=False)
+    assert not rejected.stdout and 'strict' in rejected.stderr
+    rejected = invoke('export', ['--format', 'jsonl', '--strict', '--output', str(destination), *arguments], success=False)
+    assert not rejected.stdout and 'strict' in rejected.stderr
+    assert destination.read_text() == 'keep this existing archive\n'
+report(['--run-id', 'run-one', '--process', '111:11', '--strict'])
+assert len(export(['--run-id', 'run-one', '--root-process', '10:1', '--strict'])) == 3
+
+# Late receipts use their emission timestamp while ordinary inventory metrics
+# keep event time. Exact identity predicates must apply before either clock.
+late = directory / 'late-receipt.sqlite'
+conn = sqlite3.connect(late)
+conn.executescript(schema)
+episode(conn, 'late', 'late', 111, '11', 10, '1', 1, 'anthropic', 11, receipt_on_opening=True)
+session(conn, 'late', 2, 1, 1)
+conn.commit()
+conn.close()
+late_window = ['--process', '111:11', '--root-process', '10:1', '--since', timestamp(10), '--until', timestamp(12)]
+selected = report(late_window, db=late)
+assert selected['summary']['total_events'] == selected['processes']['total_events'] == 0
+assert selected['alerts']['total'] == 1 and not export(late_window, db=late)
+late_alerts = export(['--alerts', *late_window], db=late)
+assert len(late_alerts) == 1 and late_alerts[0]['event'] == 'connect' and late_alerts[0]['ts'] == timestamp(1)
+assert json.loads(late_alerts[0]['alert_json'])['ts'] == timestamp(11)
+assert not export(['--alerts', '--process', '111:22'], db=late)
+
+# Typed primary ownership is mandatory for both selector kinds. Valid root
+# evidence remains independently usable when only the owner's ticks are absent.
+imports = directory / 'imported.sqlite'
+conn = sqlite3.connect(imports)
+conn.executescript(schema)
+good = owner(111, '11', 10, '1')
+specimens = [('good', 111, json.dumps(good)), ('zeroes', 111, json.dumps(owner(111, '00011', 10, '0001'))),
+             ('malformed', 111, '{'), ('nonobject', 111, '[]'), ('null-object', 111, 'null'),
+             ('blob-object', 111, json.dumps(good).encode())]
+for label, value in (('wrong-owner', 222), ('text-owner', '111'), ('float-owner', 111.0), ('boolean-owner', True)):
+    specimens.append((label, 111, json.dumps({**good, 'pid': value})))
+specimens.append(('missing-owner', 111, json.dumps({key: value for key, value in good.items() if key != 'pid'})))
+for label, value in (('numeric-start', 11), ('overflow-start', '18446744073709551616')):
+    specimens.append((label, 111, json.dumps({**good, 'start_time': value})))
+specimens.append(('missing-start', 111, json.dumps({key: value for key, value in good.items() if key != 'start_time'})))
+for label, value in (('numeric-root', 1), ('overflow-root', '18446744073709551616')):
+    specimens.append((label, 111, json.dumps({**good, 'root_start_time': value})))
+specimens.append(('missing-root-tick', 111, json.dumps({key: value for key, value in good.items() if key != 'root_start_time'})))
+for label, value in (('text-root-pid', '10'), ('float-root-pid', 10.0), ('boolean-root-pid', True)):
+    specimens.append((label, 111, json.dumps({**good, 'root_pid': value})))
+specimens.extend([('text-row-pid', '111', json.dumps(good)), ('fractional-row-pid', 111.5, json.dumps(good))])
+for index, (observation, pid, metadata) in enumerate(specimens):
+    insert(conn, {'ts': timestamp(index), 'run_id': 'imported', 'observation_id': observation,
+        'event': 'connect', 'provider': 'anthropic', 'pid': pid, 'comm': 'worker', 'proto': 'tcp',
+        'remote_ip': '192.0.2.1', 'remote_port': 443, 'domain': 'imported.test',
+        'ownership_json': metadata, 'alert': 0})
+conn.commit()
+conn.close()
+owner_expected = {'good', 'zeroes', 'numeric-root', 'overflow-root', 'missing-root-tick',
+                  'text-root-pid', 'float-root-pid', 'boolean-root-pid'}
+root_expected = {'good', 'zeroes', 'numeric-start', 'overflow-start', 'missing-start'}
+for arguments, expected in ((['--process', '111:11'], owner_expected),
+                            (['--root-process', '10:1'], root_expected),
+                            (['--process', '111:11', '--root-process', '10:1'], {'good', 'zeroes'})):
+    selected = export(arguments, db=imports)
+    assert {row['observation_id'] for row in selected} == expected, (arguments, selected)
+    assert report(arguments, db=imports)['summary']['total_events'] == len(expected)
+
+for label, columns, values in (
+    ('legacy', 'pid INTEGER', '111'),
+    ('missing-pid', 'ownership_json TEXT', "'{\"pid\":111,\"start_time\":\"11\",\"root_pid\":10,\"root_start_time\":\"1\"}'"),
+):
+    legacy = directory / f'{label}.sqlite'
+    conn = sqlite3.connect(legacy)
+    conn.executescript(f'''CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,
+      provider TEXT,comm TEXT,proto TEXT,remote_ip TEXT,remote_port INTEGER,domain TEXT,{columns});
+      INSERT INTO events VALUES(1,'2026-01-01T00:00:00Z','legacy','connect','anthropic','worker','tcp','192.0.2.1',443,'legacy.test',{values});''')
+    conn.close()
+    assert json.loads(invoke('report', ['--json'], db=legacy).stdout)['summary']['total_events'] == 1
+    assert len(export(db=legacy, selected_fields='ts,run_id,event')) == 1
+    for flag, pair in (('--process', '111:11'), ('--root-process', '10:1')):
+        for command, base in (('report', ['--json']), ('export', ['--format', 'jsonl', '--fields', 'ts,run_id,event'])):
+            rejected = invoke(command, [*base, flag, pair], db=legacy, success=False)
+            assert not rejected.stdout and ('column' in rejected.stderr or 'archive' in rejected.stderr)
+
+for flag in ('--process', '--root-process'):
+    for value in ('', '111', '111:', ':11', '0:1', '-1:1', '4294967296:1', '111:-1',
+                  '111:18446744073709551616', '111:1.0', '111:1:2', '111:١١', '--help'):
+        for command, base in (('report', ['--json']), ('export', ['--format', 'jsonl'])):
+            rejected = invoke(command, [*base, flag, value], success=False)
+            assert not rejected.stdout and flag in rejected.stderr, (command, flag, value, rejected.stderr)
+    for command, base in (('report', ['--json']), ('export', ['--format', 'jsonl'])):
+        assert not invoke(command, [*base, flag], success=False).stdout
+(directory / 'archive-sha256.json').write_text(json.dumps(archive_hashes, indent=2))
+print(f'PASS: {invocation} process/root generation CLI checks; paired identities, all sections/formats, '
+      f'quality and unchanged input archives; evidence={directory}', flush=True)
+PY
+# END PROCESS_GENERATION_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E export format tests passed"
@@ -734,3 +1048,4 @@ e2e_info "  - SIGINT/SIGTERM cancellation with nonzero exit and intact partial r
 e2e_info "  - Complete file/pipe outputs and explicit broken-pipe failures"
 e2e_info "  - Full open stdout/FIFO pipes cancel without consumer progress and release SQLite snapshots"
 e2e_info "  - Merged blocked diagnostics cannot prevent cancellation; no-reader FIFOs fail promptly"
+e2e_info "  - Exact process/root generations filter all report sections, CSV/JSONL exports and alert receipts"

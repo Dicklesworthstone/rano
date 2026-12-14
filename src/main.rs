@@ -5663,7 +5663,7 @@ fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
                 args.run_id = Some(value.to_string());
                 i += 1;
             }
-            "--pid" | "--root-pid" | "--observation-id" => {
+            "--pid" | "--root-pid" | "--process" | "--root-process" | "--observation-id" => {
                 let value = require_value(argv, i + 1, arg)?;
                 args.selection.push(arg, value)?;
                 i += 2;
@@ -5845,7 +5845,7 @@ fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
                 args.run_id = Some(value.to_string());
                 i += 1;
             }
-            "--pid" | "--root-pid" | "--observation-id" => {
+            "--pid" | "--root-pid" | "--process" | "--root-process" | "--observation-id" => {
                 let value = require_value(argv, i + 1, arg)?;
                 args.selection.push(arg, value)?;
                 i += 2;
@@ -6787,6 +6787,8 @@ OPTIONS:\n\
   --run-id <id>     Report on a session by run ID or name\n\
   --pid <n>         Select recorded primary owner PID (repeatable)\n\
   --root-pid <n>    Select recorded monitored-root PID (repeatable)\n\
+  --process <pid:start> Select an exact recorded owner generation (repeatable)\n\
+  --root-process <pid:start> Select an exact monitored-root generation (repeatable)\n\
   --observation-id <id>  Select an exact recorded socket episode (repeatable)\n\
   --since <ts>      Start of time range (RFC3339, date, or relative like 1h/24h/7d)\n\
   --until <ts>      End of time range (RFC3339, exclusive)\n\
@@ -6806,6 +6808,7 @@ EXAMPLES:\n\
   rano report --latest                # Most recent session\n\
   rano report --latest --processes    # Discover recorded owner/root PIDs\n\
   rano report --latest --root-pid 1234 --peers --alerts\n\
+  rano report --latest --root-process 1234:56789 --processes\n\
   rano report --since 24h             # Last 24 hours\n\
   rano report --run-id xyz --json     # Specific session as JSON\n"
     );
@@ -6823,6 +6826,8 @@ OPTIONS:\n\
   --run-id <id>     Export specific session by run_id\n\
   --pid <n>         Select recorded primary owner PID (repeatable)\n\
   --root-pid <n>    Select recorded monitored-root PID (repeatable)\n\
+  --process <pid:start> Select an exact recorded owner generation (repeatable)\n\
+  --root-process <pid:start> Select an exact monitored-root generation (repeatable)\n\
   --observation-id <id>  Select an exact recorded socket episode (repeatable)\n\
   --provider <name> Filter by provider (repeatable)\n\
   --domain <glob>   Filter by domain glob pattern (repeatable)\n\
@@ -6846,6 +6851,7 @@ SELECTION:\n\
 EXAMPLES:\n\
   rano export --format csv\n\
   rano export --format jsonl --run-id xyz --root-pid 1234\n\
+  rano export --format jsonl --run-id xyz --process 1234:56789\n\
   rano export --format jsonl --since 24h\n\
   rano export --alerts --format jsonl --since 24h --strict\n\
   rano export --format csv --fields ts,provider,remote_ip,domain\n"
@@ -13671,12 +13677,14 @@ fn run_config(args: ConfigArgs) -> i32 {
 }
 
 /// Select recorded ownership, without consulting the current process table.
-/// PID selectors intentionally include every recorded generation in the chosen
-/// run/time scope; an observation ID identifies one sampled socket episode.
+/// PID-only selectors include every recorded generation in the chosen run/time
+/// scope. Generation pairs and observation IDs provide narrower identities.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct HistorySelection {
     pids: Vec<u32>,
     root_pids: Vec<u32>,
+    processes: Vec<ProcessIdentity>,
+    root_processes: Vec<ProcessIdentity>,
     observation_ids: Vec<String>,
 }
 
@@ -13700,6 +13708,32 @@ impl HistorySelection {
                     values.push(pid);
                 }
             }
+            "--process" | "--root-process" => {
+                let process = value
+                    .split_once(':')
+                    .and_then(|(pid, start_time)| {
+                        if !pid.bytes().all(|byte| byte.is_ascii_digit())
+                            || !start_time.bytes().all(|byte| byte.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        Some(ProcessIdentity {
+                            pid: pid.parse::<u32>().ok().filter(|pid| *pid != 0)?,
+                            start_time: start_time.parse::<u64>().ok()?,
+                        })
+                    })
+                    .ok_or_else(|| format!(
+                        "{flag} must be PID:START_TICKS with PID within 1..=4294967295 and decimal START_TICKS within 0..=18446744073709551615"
+                    ))?;
+                let values = if flag == "--process" {
+                    &mut self.processes
+                } else {
+                    &mut self.root_processes
+                };
+                if !values.contains(&process) {
+                    values.push(process);
+                }
+            }
             "--observation-id" => {
                 if value.trim().is_empty() {
                     return Err("--observation-id must not be empty".to_string());
@@ -13714,13 +13748,25 @@ impl HistorySelection {
     }
 
     fn is_empty(&self) -> bool {
-        self.pids.is_empty() && self.root_pids.is_empty() && self.observation_ids.is_empty()
+        self.pids.is_empty()
+            && self.root_pids.is_empty()
+            && self.processes.is_empty()
+            && self.root_processes.is_empty()
+            && self.observation_ids.is_empty()
     }
 
     fn validate_schema(&self, conn: &Connection) -> Result<(), String> {
         for (requested, column, flag) in [
             (!self.pids.is_empty(), "pid", "--pid"),
             (!self.root_pids.is_empty(), "ownership_json", "--root-pid"),
+            (!self.processes.is_empty(), "pid", "--process"),
+            (!self.processes.is_empty(), "ownership_json", "--process"),
+            (!self.root_processes.is_empty(), "pid", "--root-process"),
+            (
+                !self.root_processes.is_empty(),
+                "ownership_json",
+                "--root-process",
+            ),
             (
                 !self.observation_ids.is_empty(),
                 "observation_id",
@@ -13732,6 +13778,10 @@ impl HistorySelection {
                     "Cannot select {flag}: archive has no events.{column} column"
                 ));
             }
+        }
+        if !self.processes.is_empty() || !self.root_processes.is_empty() {
+            register_process_ticks(conn)
+                .map_err(|error| format!("Failed to configure process selection: {error}"))?;
         }
         Ok(())
     }
@@ -13754,6 +13804,40 @@ impl HistorySelection {
                 params.extend(pids.iter().map(ToString::to_string));
             }
         }
+        for (processes, pid, start, root_guard) in [
+            (&self.processes, "pid", "start_time", ""),
+            (
+                &self.root_processes,
+                "json_extract(ownership_json,'$.root_pid')",
+                "root_start_time",
+                " AND json_type(ownership_json,'$.root_pid')='integer'",
+            ),
+        ] {
+            if processes.is_empty() {
+                continue;
+            }
+            // Match complete pairs, not independent PID/start sets. Every JSON
+            // access is behind validity/type guards, and ownership must belong
+            // to the independently recorded primary owner before it can match.
+            let pair = format!(
+                "({pid}=CAST(? AS INTEGER) AND \
+                 rano_process_ticks(json_extract(ownership_json,'$.{start}'))=? COLLATE BINARY)"
+            );
+            sql.push_str(&format!(
+                " AND CASE WHEN typeof(pid)='integer' AND pid BETWEEN 1 AND 4294967295 \
+                 AND typeof(ownership_json)='text' THEN \
+                 CASE WHEN json_valid(ownership_json) THEN \
+                 CASE WHEN json_type(ownership_json)='object' \
+                 AND json_type(ownership_json,'$.pid')='integer' \
+                 AND json_extract(ownership_json,'$.pid')=pid{root_guard} \
+                 THEN ({}) END END END",
+                vec![pair; processes.len()].join(" OR ")
+            ));
+            for process in processes {
+                params.push(process.pid.to_string());
+                params.push(process.start_time.to_string());
+            }
+        }
         if !self.observation_ids.is_empty() {
             sql.push_str(&format!(
                 " AND typeof(observation_id)='text' AND observation_id COLLATE BINARY IN ({})",
@@ -13771,8 +13855,8 @@ impl HistorySelection {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        format!(
-            "{{\"pids\":[{}],\"root_pids\":[{}],\"observation_ids\":[{}]}}",
+        let mut json = format!(
+            "{{\"pids\":[{}],\"root_pids\":[{}],\"observation_ids\":[{}]",
             numeric(&self.pids),
             numeric(&self.root_pids),
             self.observation_ids
@@ -13780,8 +13864,52 @@ impl HistorySelection {
                 .map(|id| format!("\"{}\"", escape_json(id)))
                 .collect::<Vec<_>>()
                 .join(",")
-        )
+        );
+        for (name, processes) in [
+            ("processes", &self.processes),
+            ("root_processes", &self.root_processes),
+        ] {
+            if !processes.is_empty() {
+                json.push_str(&format!(
+                    ",\"{name}\":[{}]",
+                    processes
+                        .iter()
+                        .map(|process| format!(
+                            "{{\"pid\":{},\"start_time\":\"{}\"}}",
+                            process.pid, process.start_time
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+        }
+        json.push('}');
+        json
     }
+}
+
+/// Canonical decimal u64 text keeps PID generations exact beyond i64::MAX.
+/// Shared by selection validation and inventory; callers need no live process
+/// state, and registering a connection-local function never changes the archive.
+fn register_process_ticks(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "rano_process_ticks",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let rusqlite::types::ValueRef::Text(bytes) = context.get_raw(0) else {
+                return Ok(None);
+            };
+            Ok(std::str::from_utf8(bytes)
+                .ok()
+                .filter(|value| {
+                    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| value.to_string()))
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -17932,6 +18060,24 @@ fn output_report_pretty(
                 );
             }
         }
+        for (label, processes) in [
+            ("Owner generations", &filter.selection.processes),
+            (
+                "Monitored root generations",
+                &filter.selection.root_processes,
+            ),
+        ] {
+            if !processes.is_empty() {
+                println!(
+                    "  {label} (PID:start ticks): {}",
+                    processes
+                        .iter()
+                        .map(|process| format!("{}:{}", process.pid, process.start_time))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
         if !filter.selection.observation_ids.is_empty() {
             println!(
                 "  Observation IDs: {}",
@@ -18557,27 +18703,8 @@ impl ReportProcesses {
         if !column_exists(conn, "events", "pid")? {
             return Ok(Self::default());
         }
-        // Kernel generation values are stored as decimal u64 text. Converting
-        // them through SQLite INTEGER would merge values above i64::MAX.
-        conn.create_scalar_function(
-            "rano_process_ticks",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-            |context| {
-                let rusqlite::types::ValueRef::Text(bytes) = context.get_raw(0) else {
-                    return Ok(None);
-                };
-                Ok(std::str::from_utf8(bytes)
-                    .ok()
-                    .filter(|value| {
-                        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(|value| value.to_string()))
-            },
-        )
-        .map_err(|error| format!("Failed to configure process inventory: {error}"))?;
+        register_process_ticks(conn)
+            .map_err(|error| format!("Failed to configure process inventory: {error}"))?;
 
         let ownership = if column_exists(conn, "events", "ownership_json")? {
             "CASE WHEN typeof(ownership_json)='text' THEN \
@@ -18793,7 +18920,7 @@ impl ReportProcesses {
             ));
         }
         text.push_str(
-            "  Stored event identities; numeric PID selectors include every recorded generation.\n",
+            "  Stored event identities; numeric PID selectors include every recorded generation.\n  Select one generation with --process PID:START or --root-process PID:START.\n",
         );
         text
     }
@@ -26599,6 +26726,314 @@ mod tests {
     }
 
     #[test]
+    fn history_generation_selection_parses_pairs_and_keeps_optional_metadata_stable() {
+        let options: Vec<String> = [
+            "--process",
+            "00010:00100",
+            "--process",
+            "10:100",
+            "--process",
+            "4294967295:18446744073709551615",
+            "--root-process",
+            "0001:000",
+            "--root-process",
+            "1:0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let report = parse_report_args(&options).unwrap();
+        let mut export_options = vec!["--format".into(), "jsonl".into()];
+        export_options.extend(options);
+        let export = parse_export_args(&export_options).unwrap();
+        assert_eq!(report.selection, export.selection);
+        assert!(!report.selection.is_empty());
+        assert_eq!(
+            report.selection.processes,
+            [
+                ProcessIdentity {
+                    pid: 10,
+                    start_time: 100
+                },
+                ProcessIdentity {
+                    pid: u32::MAX,
+                    start_time: u64::MAX
+                },
+            ]
+        );
+        assert_eq!(
+            report.selection.root_processes,
+            [ProcessIdentity {
+                pid: 1,
+                start_time: 0
+            }]
+        );
+        assert_eq!(
+            report.selection.json(),
+            r#"{"pids":[],"root_pids":[],"observation_ids":[],"processes":[{"pid":10,"start_time":"100"},{"pid":4294967295,"start_time":"18446744073709551615"}],"root_processes":[{"pid":1,"start_time":"0"}]}"#
+        );
+        assert_eq!(
+            HistorySelection::default().json(),
+            r#"{"pids":[],"root_pids":[],"observation_ids":[]}"#
+        );
+        let mut old = HistorySelection::default();
+        old.push("--pid", "10").unwrap();
+        old.push("--root-pid", "1").unwrap();
+        old.push("--observation-id", "--process").unwrap();
+        assert_eq!(
+            old.json(),
+            r#"{"pids":[10],"root_pids":[1],"observation_ids":["--process"]}"#
+        );
+
+        for flag in ["--process", "--root-process"] {
+            for value in [
+                "",
+                ":",
+                "1",
+                ":1",
+                "1:",
+                "1:2:3",
+                "0:1",
+                "4294967296:1",
+                "-1:1",
+                "+1:1",
+                "1:-1",
+                "1:+1",
+                "1:1.0",
+                "1:1e2",
+                "1:18446744073709551616",
+                " 1:1",
+                "1: 1",
+                "1:1 ",
+                "1,2:3",
+                "١:1",
+                "1:١",
+                "--help",
+                "--version",
+                "--processes",
+            ] {
+                let options = vec![flag.into(), value.into()];
+                let Err(error) = parse_report_args(&options) else {
+                    panic!("invalid report pair was accepted");
+                };
+                assert!(
+                    error.contains(flag) && error.contains("PID:START_TICKS"),
+                    "{error}"
+                );
+                let mut export = vec!["--format".into(), "jsonl".into()];
+                export.extend(options);
+                assert!(parse_export_args(&export).is_err(), "{flag}={value:?}");
+            }
+            assert!(parse_report_args(&[flag.into()]).is_err());
+            assert!(parse_export_args(&["--format".into(), "jsonl".into(), flag.into()]).is_err());
+        }
+    }
+
+    fn history_generation_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_query_connection(&conn).unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT COLLATE NOCASE,pid,ownership_json,observation_id TEXT COLLATE NOCASE);
+            INSERT INTO events VALUES
+            (1,'2026-01-01T00:00:00Z','A',10,'{"pid":10,"start_time":"100","root_pid":1,"root_start_time":"10"}','one'),
+            (2,'2026-01-01T00:00:01Z','A',10,'{"pid":10,"start_time":"200","root_pid":1,"root_start_time":"20"}','two'),
+            (3,'2026-01-01T00:00:02Z','A',20,'{"pid":20,"start_time":"100","root_pid":2,"root_start_time":"10"}','three'),
+            (4,'2026-01-01T00:00:03Z','A',20,'{"pid":20,"start_time":"200","root_pid":2,"root_start_time":"20"}','four'),
+            (5,'2026-01-01T00:00:04Z','A',30,'{"pid":30,"start_time":"300","root_pid":1,"root_start_time":"10","owners":[{"pid":88,"start_time":"400"}]}','five'),
+            (6,'2026-01-01T00:00:05Z','a',10,'{"pid":10,"start_time":"100","root_pid":1,"root_start_time":"10"}','one'),
+            (7,'2026-01-01T00:00:06Z','A',10,'{"pid":10,"start_time":"00100","root_pid":1,"root_start_time":"00010"}','One'),
+            (8,'2026-01-01T00:00:07Z','A',30,'{"pid":30,"start_time":"300","root_pid":1,"root_start_time":"20"}','reparent'),
+            (9,'2026-01-01T00:00:08Z','A',4294967295,'{"pid":4294967295,"start_time":"18446744073709551615","root_pid":4294967295,"root_start_time":"18446744073709551615"}','max'),
+            (10,'2026-01-01T00:00:09Z','A',4294967295,'{"pid":4294967295,"start_time":"18446744073709551614","root_pid":4294967295,"root_start_time":"18446744073709551614"}','near'),
+            (11,'2026-01-01T00:00:10Z','A',1,'{"pid":1,"start_time":"0","root_pid":1,"root_start_time":"0"}','zero'),
+            (12,'2026-01-01T00:00:11Z','A',4294967295,'{"pid":4294967295,"start_time":"00018446744073709551615","root_pid":4294967295,"root_start_time":"00018446744073709551615"}','padded');
+        "#).unwrap();
+        conn
+    }
+
+    fn history_generation_rows(conn: &Connection, filter: &ReportFilter) -> Vec<i64> {
+        filter.selection.validate_schema(conn).unwrap();
+        let mut sql = "SELECT id FROM events WHERE 1=1".to_string();
+        let mut params = Vec::new();
+        append_report_filter(&mut sql, &mut params, filter);
+        sql.push_str(" ORDER BY id");
+        conn.prepare(&sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(params), |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn history_generation_selection_keeps_pairs_together_and_intersects_other_filters() {
+        let conn = history_generation_db();
+        let mut filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+            selection: HistorySelection::default(),
+        };
+        filter.selection.push("--process", "10:100").unwrap();
+        filter.selection.push("--process", "20:200").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [1, 4, 6, 7]);
+        filter.selection.push("--root-process", "1:10").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [1, 6, 7]);
+        filter.selection.processes.clear();
+        filter.selection.push("--root-process", "2:20").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [1, 4, 5, 6, 7]);
+        filter.selection.push("--process", "88:400").unwrap();
+        assert!(
+            history_generation_rows(&conn, &filter).is_empty(),
+            "secondary holders are not owners"
+        );
+        filter.selection.processes.clear();
+        filter.selection.push("--process", "10:100").unwrap();
+        filter.selection.push("--process", "20:200").unwrap();
+        filter.run_id = Some("A".into());
+        assert_eq!(history_generation_rows(&conn, &filter), [1, 4, 7]);
+        filter.since = Some("2026-01-01T00:00:01Z".into());
+        filter.until = Some("2026-01-01T00:00:06Z".into());
+        assert_eq!(history_generation_rows(&conn, &filter), [4]);
+        filter.selection.pids = vec![10];
+        assert!(history_generation_rows(&conn, &filter).is_empty());
+        filter.selection.pids = vec![20];
+        filter.selection.root_pids = vec![1];
+        assert!(history_generation_rows(&conn, &filter).is_empty());
+        filter.selection.root_pids = vec![2];
+        filter.selection.observation_ids = vec!["Four".into()];
+        assert!(history_generation_rows(&conn, &filter).is_empty());
+        filter.selection.observation_ids = vec!["four".into()];
+        assert_eq!(history_generation_rows(&conn, &filter), [4]);
+
+        let export = ExportFilter {
+            run_id: filter.run_id,
+            since: filter.since,
+            until: filter.until,
+            selection: filter.selection,
+            providers: Vec::new(),
+            domain_patterns: Vec::new(),
+        };
+        let (sql, params) = build_export_query(&export, &["observation_id".into()]);
+        let rows = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, ["four"]);
+    }
+
+    #[test]
+    fn history_generation_selection_preserves_u64_boundaries_and_zero() {
+        let conn = history_generation_db();
+        let mut filter = ReportFilter::session("A");
+        filter
+            .selection
+            .push("--process", "4294967295:18446744073709551615")
+            .unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [9, 12]);
+        filter
+            .selection
+            .push("--root-process", "4294967295:18446744073709551615")
+            .unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [9, 12]);
+        filter.selection.processes.clear();
+        filter
+            .selection
+            .push("--process", "4294967295:18446744073709551614")
+            .unwrap();
+        assert!(
+            history_generation_rows(&conn, &filter).is_empty(),
+            "adjacent unsigned generations must not alias"
+        );
+        filter.selection.root_processes.clear();
+        filter
+            .selection
+            .push("--root-process", "4294967295:18446744073709551614")
+            .unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [10]);
+        filter.selection = HistorySelection::default();
+        filter.selection.push("--process", "0001:000").unwrap();
+        filter.selection.push("--root-process", "1:0").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [11]);
+    }
+
+    #[test]
+    fn history_generation_selection_rejects_fabricated_metadata_and_missing_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        // No inventory query or general query configuration has registered the
+        // tick function: selection validation must make these queries usable.
+        conn.execute_batch(r#"
+            CREATE TABLE events(id INTEGER PRIMARY KEY,pid,ownership_json);
+            INSERT INTO events VALUES
+            (1,7,'{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (2,7,'{"pid":8,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (3,7,'{"pid":"7","start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (4,7,'{"pid":7.0,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (5,7,'{"pid":true,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (6,'7','{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (7,7.0,'{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (8,0,'{"pid":0,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (9,4294967296,'{"pid":4294967296,"start_time":"10","root_pid":1,"root_start_time":"20"}'),
+            (10,7,'{broken'),
+            (11,7,'[{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}]'),
+            (12,7,CAST('{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}' AS BLOB)),
+            (13,7,NULL),
+            (14,7,'{"pid":7,"start_time":10,"root_pid":1,"root_start_time":"20"}'),
+            (15,7,'{"pid":7,"start_time":"10","root_pid":"1","root_start_time":"20"}'),
+            (16,7,'{"pid":7,"start_time":"10","root_pid":1,"root_start_time":20}'),
+            (17,7,'{"pid":7,"start_time":"18446744073709551616","root_pid":1,"root_start_time":"20"}'),
+            (18,7,'{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"18446744073709551616"}'),
+            (19,7,'{"owners":[{"pid":7,"start_time":"10","root_pid":1,"root_start_time":"20"}]}'),
+            (20,7,'{"pid":7,"start_time":"10","root_pid":1.0,"root_start_time":"20"}'),
+            (21,7,'10');
+        "#).unwrap();
+        let mut filter = ReportFilter {
+            run_id: None,
+            since: None,
+            until: None,
+            selection: HistorySelection::default(),
+        };
+        filter.selection.push("--process", "7:10").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [1, 15, 16, 18, 20]);
+        filter.selection.processes.clear();
+        filter.selection.push("--root-process", "1:20").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [1, 14, 17]);
+        filter.selection.push("--process", "7:10").unwrap();
+        assert_eq!(history_generation_rows(&conn, &filter), [1]);
+        filter.selection.processes.clear();
+        filter.selection.root_processes.clear();
+        filter.selection.push("--process", "99:10").unwrap();
+        assert!(history_generation_rows(&conn, &filter).is_empty());
+
+        for (schema, missing) in [
+            ("CREATE TABLE events(id INTEGER)", "pid"),
+            (
+                "CREATE TABLE events(id INTEGER,pid INTEGER)",
+                "ownership_json",
+            ),
+            ("CREATE TABLE events(id INTEGER,ownership_json TEXT)", "pid"),
+        ] {
+            let legacy = Connection::open_in_memory().unwrap();
+            legacy.execute_batch(schema).unwrap();
+            assert!(HistorySelection::default().validate_schema(&legacy).is_ok());
+            for flag in ["--process", "--root-process"] {
+                let mut selection = HistorySelection::default();
+                selection.push(flag, "7:10").unwrap();
+                let error = selection.validate_schema(&legacy).unwrap_err();
+                assert!(
+                    error.contains(flag) && error.contains(&format!("events.{missing}")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn history_selection_parses_shared_flags_and_preserves_literal_ids() {
         let options: Vec<String> = [
             "--pid",
@@ -26636,6 +27071,7 @@ mod tests {
                 "--help".into(),
                 "--version".into(),
             ],
+            ..Default::default()
         };
         assert_eq!(report.selection, expected);
         assert_eq!(export.selection, expected);
@@ -26964,6 +27400,7 @@ mod tests {
                 pids: vec![10, 20],
                 root_pids: vec![100],
                 observation_ids: vec!["Episode".into()],
+                ..Default::default()
             },
             providers: vec!["openai".into()],
             domain_patterns: vec!["a.*".into()],

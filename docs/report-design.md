@@ -77,6 +77,9 @@ rano report --latest --top 10
 # Discover recorded owners and monitored roots before selecting a process tree
 rano report --latest --processes --top 20
 
+# Select the exact monitored-root generation found in that inventory
+rano report --latest --root-process 1234:56789 --peers --alerts
+
 # Specify SQLite file (if not default)
 rano report --sqlite /path/to/rano.sqlite --latest
 ```
@@ -93,6 +96,8 @@ rano report --sqlite /path/to/rano.sqlite --latest
 | `--until <ts>` | End of time range (UTC, exclusive) | no upper bound |
 | `--pid <pid>` | Select recorded primary owners (repeatable) | all |
 | `--root-pid <pid>` | Select recorded monitored roots and their attributed children (repeatable) | all |
+| `--process <pid:start>` | Select an exact recorded primary-owner generation (repeatable) | all |
+| `--root-process <pid:start>` | Select an exact recorded monitored-root generation and its attributed children (repeatable) | all |
 | `--observation-id <id>` | Select exact stored observation IDs (repeatable) | all |
 | `--json` | Output as JSON | false |
 | `--strict` | Require clean final observation and SQLite receipts and matching retained event counts for every selected session | false |
@@ -107,9 +112,9 @@ rano report --sqlite /path/to/rano.sqlite --latest
 
 ## Recorded Identity Selection
 
-`--pid`, `--root-pid` and `--observation-id` select stored events consistently
-with `rano export`. Repeated values within one selector are OR'd; different
-selectors and the run/time filters are AND'd. Numeric PIDs must be positive
+`--pid`, `--root-pid`, `--process`, `--root-process` and `--observation-id` select
+stored events consistently with `rano export`. Repeated values within one
+selector are OR'd; different selectors and the run/time filters are AND'd. Numeric PIDs must be positive
 32-bit integers. Observation IDs are nonempty, case-sensitive exact text and
 may themselves look like a CLI flag when supplied as that flag's value.
 
@@ -120,6 +125,28 @@ capture. It does not infer a root from an ancestry display path. A PID selection
 includes all recorded generations of that PID within the selected runs/window;
 an observation ID isolates the recorded socket episode and its associated alerts.
 
+`--process PID:START_TICKS` selects the recorded primary-owner generation;
+`--root-process PID:START_TICKS` selects the monitored-root generation, including
+its attributed children. Obtain both values with `report --processes`.
+`START_TICKS` is the recorded unsigned 64-bit kernel start value, not a UTC time;
+zero is valid. Both components accept only decimal digits, and leading zeroes
+normalize before comparison. The PID must be within `1..=4294967295` and the
+start value within `0..=18446744073709551615`. Repeated selectors match whole
+pairs: `--process 10:100 --process 20:200` cannot match `10:200` or `20:100`.
+Different selector kinds still intersect, including a numeric PID selector and
+a generation selector supplied together.
+
+Generation selectors require text JSON object metadata whose integer primary
+`pid` matches the independently stored positive integer event PID. Owner start
+values and root start values must be decimal JSON strings in the `u64` range;
+the root selector also requires a positive integer `root_pid`. Numeric or
+boolean start values, wrongly typed PIDs, and malformed, mismatched, or absent
+identity evidence cannot match.
+An owner selection does not require a known root, and a root selection does not
+require a known owner start value. Shared holders and ancestry paths provide no
+substitute evidence. The same PID/start pair can occur in several sessions or
+boots; use `--run-id` or `--latest` to limit the stored session as well.
+
 Summary counts, close durations, provider diversity, hourly bins, domain/IP
 rankings, ancestry openings, peer inventory and emitted-alert groups all use
 the event selection. Event-peak reconstruction uses the same identities before
@@ -129,6 +156,12 @@ unselected process's earlier opens to explain a selected close.
 When selectors are present, JSON adds `meta.event_filters` with `pids`,
 `root_pids` and `observation_ids` arrays, and reports
 `meta.metric_scope="selected_events"`. Pretty output identifies the selection.
+When used, generation selectors add `processes` and/or `root_processes` to that
+object. Each entry is `{"pid":1234,"start_time":"56789"}`; start values remain
+strings throughout normalization, filtering and output, including values above
+SQLite's signed-integer range. These additional arrays are absent when their
+respective selector is unused. CSV and JSONL export continue to contain only
+selected event rows, without an added metadata row.
 Default output remains unchanged when no identity selector is requested.
 Session metadata, quality receipts and `alerts.session_totals` still cover the
 full sessions selected by run and time. Neither ordinary nor strict mode lets
@@ -140,12 +173,16 @@ ordinary legacy reports without those selectors remain available. Root matches
 require valid object metadata containing an integer root PID. Missing, malformed,
 string, floating-point and boolean root identities do not match. Values are
 bound as SQL parameters rather than interpolated into query text.
+Both generation selectors require `pid` and `ownership_json`; a legacy archive
+with those columns but no complete requested generation returns an empty
+selection. Process inventory and ordinary reports remain available without
+requesting those selectors.
 
 ## Recorded Process Inventory
 
 `--processes` adds a **Recorded process inventory** section and a JSON
-`processes` object. It discovers the owner and monitored-root PIDs needed by
-`--pid` and `--root-pid` from the archive itself. It does not require
+`processes` object. It discovers owner and monitored-root identities for `--pid`,
+`--root-pid`, `--process` and `--root-process` from the archive itself. It does not require
 `--show-ancestry`, inspect live processes, expose command lines, or count
 secondary shared socket holders as additional owners.
 
