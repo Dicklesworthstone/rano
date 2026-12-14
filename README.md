@@ -375,7 +375,8 @@ teardown. A blocked system call can outlive that wait; `shutdown_complete: false
 reports this explicitly while Asupersync retains ownership of unfinished work.
 Worker panics and admission failures appear as failed PTR health, separately
 from an ordinary unresolved DNS answer. `--alert-unknown-domain` includes
-pending PTR results.
+pending PTR results. Add `--alert-unknown-grace-ms 1500` to give asynchronous
+hostname discovery time before checking a still-observed unnamed endpoint.
 
 Every resolved domain carries a **provenance source** so you can weigh
 attribution confidence:
@@ -994,6 +995,9 @@ rano --alert-active-duration-ms 30000
 # Alert on endpoints without resolved hostname evidence
 rano --alert-unknown-domain
 
+# Give PTR or captured DNS/SNI 1.5 seconds before checking an unnamed endpoint
+rano --alert-unknown-domain --alert-unknown-grace-ms 1500
+
 # Combine multiple alerts for security monitoring
 rano --alert-domain "*.suspicious.com" \
      --alert-max-connections 200 \
@@ -1012,6 +1016,7 @@ rano --alert-domain "*.suspicious.com" \
 | `--alert-duration-ms <N>` | Alert when an endpoint closes with duration greater than N ms |
 | `--alert-active-duration-ms <N>` | Alert while a positively observed endpoint remains open for more than N ms |
 | `--alert-unknown-domain` | Alert on connections to unresolved IPs |
+| `--alert-unknown-grace-ms <N>` | Wait until an unnamed endpoint is positively observed at least N ms after its first observation (default: 0) |
 | `--alert-bell` | Ring terminal bell on alert |
 | `--alert-cooldown-ms <N>` | Suppress duplicate alerts within N ms (default: 10000) |
 | `--no-alerts` | Disable all alerting |
@@ -1049,6 +1054,37 @@ separately to each endpoint episode. It is independent of the close-only
 their own receipts. In config files and presets, use
 `alert_active_duration_ms=30000`. The value must be at least one millisecond,
 and `--no-alerts` disables both duration rules.
+
+### Waiting for hostname discovery
+
+`--alert-unknown-domain --alert-unknown-grace-ms 1500` checks an unnamed TCP or
+connected UDP endpoint on the first positive socket observation at or after
+1,500 ms from the episode's first observation. The default grace is zero,
+which keeps the immediate check. A grace setting alone does not enable the
+rule. Config files and presets use `alert_unknown_domain=true` and
+`alert_unknown_grace_ms=1500`; the CLI can override the delay, including zero.
+
+The delay uses monotonic time and does not block DNS work or polling. A name
+resolved before the check prevents the unknown-domain alert, while a watched
+name can still trigger its own domain alert immediately. Pending, deferred or
+failed resolution remains unknown when the grace expires; the alert is not a
+claim that a DNS query failed. PTR and capture health remain the source of that
+diagnostic detail.
+
+Each episode gets one eligible unknown-domain check. The existing per-IP
+cooldown can suppress another episode's check, and later polls do not retry
+that suppressed check. A short episode that closes before the grace is reached
+does not warn. Neither `--once`, shutdown reconciliation nor a retained socket
+through a visibility gap can mature a deferred check without a positive sample.
+Listeners and unconnected UDP binds do not participate. This is sampled
+observation age, not the socket's original creation time or proof of continuous
+visibility between polls.
+
+The immutable `unknown_domain` receipt includes `grace_ms` and
+`observed_duration_ms`. A delayed receipt marks the original opening if it has
+no prior alert; otherwise it gets a separate associated alert row. This keeps
+stdout, file logs, report alerts and exported `alert_json` aligned without
+inventing another connection or overwriting an earlier peer/domain receipt.
 
 ### Watching ambiguous DNS evidence
 

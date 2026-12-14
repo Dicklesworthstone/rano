@@ -19,6 +19,32 @@
 > and compiled CLI define the implemented contract. Task .11's independent
 > verification and whole-project qualification remain open.
 
+## Grace for unresolved hostnames
+
+`--alert-unknown-grace-ms <N>` / `alert_unknown_grace_ms` accepts a nonnegative
+u64 millisecond delay. It modifies the `--alert-unknown-domain` rule without
+enabling it on its own. Zero is the default and preserves immediate checks.
+The first positive TCP or connected-UDP socket observation at or after N ms
+from the episode's monotonic opening instant makes an unnamed episode eligible.
+No DNS call runs synchronously, and expiry does not claim resolution failed:
+pending/deferred work and unavailable evidence are still unnamed at that time.
+
+Only an actual sample can mature a positive grace period. A failed poll's
+retained socket, close reconciliation, `--once` finalization and shutdown do
+not create that sample. Names acquired before eligibility suppress unknown
+alerts; primary-domain and candidate rules remain independent. No check applies
+to listeners or unconnected UDP binds. Each episode consumes one eligible
+unknown check, even when its per-IP cooldown suppresses emission. This adds one
+boolean to active socket state, with no lifetime map of retired observations.
+
+Emitted `unknown_domain` JSON includes `grace_ms` and the sampled monotonic
+`observed_duration_ms` (null when no age was used for an immediate reconciliation
+check). The first late receipt may flag the unflagged original opening; an
+already flagged opening keeps its immutable receipt and the new alert gets its
+own associated row. Alert rows do not add connection or close-duration samples.
+The shared configuration parser supplies validation, preset/CLI precedence and
+effective-config rendering. `--no-alerts` disables this rule as usual.
+
 ## Watched DNS candidates
 
 `--alert-domain` also checks every retained, unexpired DNS candidate for a

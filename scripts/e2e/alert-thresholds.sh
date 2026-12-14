@@ -45,6 +45,7 @@ e2e_assert_last_contains "--alert-max-connections"
 e2e_assert_last_contains "--alert-duration-ms"
 e2e_assert_last_contains "--alert-active-duration-ms"
 e2e_assert_last_contains "--alert-unknown-domain"
+e2e_assert_last_contains "--alert-unknown-grace-ms"
 e2e_assert_last_contains "--alert-new-peer"
 e2e_assert_last_contains "--alert-bell"
 e2e_assert_last_contains "--alert-cooldown-ms"
@@ -1401,6 +1402,345 @@ for name, proto, cooldown, disabled, close_endpoint, from_config in cases:
 PY
 # END ACTIVE_DURATION_REGRESSION
 
+# BEGIN UNKNOWN_DOMAIN_GRACE_REGRESSION
+e2e_section "Unknown-domain grace, positive observations and durable receipts"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "unknown-domain grace regression failed; inspect retained captures"
+from collections import Counter
+from datetime import datetime
+import json
+import os
+import select
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='unknown-grace-', dir=sys.argv[2]))
+print(f'  retained unknown-domain grace fixtures={root}', flush=True)
+environment = os.environ.copy()
+environment.pop('RANO_CONFIG', None)
+environment.pop('RANO_CONFIG_TOML', None)
+environment['XDG_CONFIG_HOME'] = str(root / 'config-home')
+presets = root / 'config-home' / 'rano' / 'presets'
+presets.mkdir(parents=True)
+
+def cli(label, args, success=True):
+    result = subprocess.run([binary, *args], env=environment, text=True,
+                            capture_output=True, timeout=20)
+    (root / f'{label}.stdout').write_text(result.stdout)
+    (root / f'{label}.stderr').write_text(result.stderr)
+    (root / f'{label}.command.json').write_text(json.dumps([binary, *args], indent=2))
+    assert (result.returncode == 0) == success, (label, result.returncode, result.stderr)
+    return result
+
+assert '--alert-unknown-grace-ms' in cli('help', ['--help']).stdout
+for index, value in enumerate(('0', '1', '18446744073709551615')):
+    effective = json.loads(cli(f'valid-{index}', ['config', 'show', '--json', '--no-config',
+        '--alert-unknown-grace-ms', value]).stdout)['effective']
+    assert effective['alert_unknown_grace_ms'] == int(value)
+    assert effective['alert_unknown_domain'] is False, 'a grace setting enabled the rule'
+for index, value in enumerate(('-1', 'invalid', '18446744073709551616', '--help')):
+    result = cli(f'invalid-{index}', ['--no-config', '--alert-unknown-grace-ms', value,
+        '--once', '--no-sqlite'], success=False)
+    assert 'alert_unknown_grace_ms' in result.stderr or 'alert-unknown-grace-ms' in result.stderr
+cli('missing-value', ['--no-config', '--alert-unknown-grace-ms'], success=False)
+config = root / 'grace.conf'
+config.write_text('alert_unknown_domain=true\nalert_unknown_grace_ms=900\n')
+cli('config-check', ['config', 'check', '--config', str(config)])
+(presets / 'grace.conf').write_text('alert_unknown_grace_ms=600\n')
+for label, options, expected in (
+    ('config', [], 900),
+    ('preset', ['--preset', 'grace'], 600),
+    ('override', ['--preset', 'grace', '--alert-unknown-grace-ms', '150'], 150),
+):
+    shown = json.loads(cli(f'show-{label}', ['config', 'show', '--json', '--config',
+        str(config), *options]).stdout)
+    assert shown['effective']['alert_unknown_domain'] is True
+    assert shown['effective']['alert_unknown_grace_ms'] == expected
+print('  PASS grace validation: defaults, u64 bounds, literal flag values and config/preset/CLI precedence', flush=True)
+
+holder_code = '''import json,socket,sys
+proto=sys.argv[2]
+connections=[]
+def open_endpoint():
+ current=socket.socket(socket.AF_INET,socket.SOCK_STREAM if proto=='tcp' else socket.SOCK_DGRAM)
+ current.connect(('127.0.0.1',int(sys.argv[1])))
+ if proto=='udp':current.send(b'unknown-grace-ready')
+ connections.append(current)
+ return {'local':current.getsockname(),'remote':current.getpeername()}
+first=open_endpoint()
+listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+bound=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);bound.bind(('127.0.0.1',0))
+print(json.dumps({'ready':True,**first,'listener':listener.getsockname(),'bound':bound.getsockname()}),flush=True)
+for line in sys.stdin:
+ if line.strip()=='close':
+  for current in connections:current.close()
+  connections.clear()
+  print(json.dumps({'closed':True}),flush=True)
+ elif line.strip()=='open':print(json.dumps({'opened':True,**open_endpoint()}),flush=True)
+ elif line.strip()=='quit':break
+'''
+
+def complete_lines(path):
+    return [line.rstrip('\n') for line in path.read_text().splitlines(keepends=True)
+            if line.endswith('\n')]
+
+def records(path):
+    return list(map(json.loads, complete_lines(path)))
+
+def receive(holder):
+    assert select.select([holder.stdout], [], [], 10)[0], 'socket holder did not acknowledge readiness'
+    line = holder.stdout.readline()
+    assert line, 'socket holder exited before acknowledging the operation'
+    return json.loads(line)
+
+def until(check, monitor, description):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if check():
+            return
+        assert monitor.poll() is None, f'monitor exited before {description}'
+        time.sleep(0.02)
+    raise AssertionError(f'timed out waiting for {description}; captures retained')
+
+def healthy_polls(db, monitor, active, minimum_seconds=0):
+    # A quiet output stream alone cannot prove a negative: the observer could
+    # have stopped. Require repeated advancing, complete socket samples.
+    started = time.monotonic()
+    seen = set()
+    def progressed():
+        if not db.exists():
+            return False
+        try:
+            with sqlite3.connect(db, timeout=0.05) as conn:
+                poll = conn.execute('SELECT last_poll_ts,active_at_poll,poll_valid FROM sessions').fetchone()
+        except sqlite3.OperationalError:
+            return False
+        if poll and poll[0] is not None:
+            assert poll[2] == 1, f'incomplete fixture observation: {poll}'
+            if poll[1] == active:
+                seen.add(poll[0])
+        return len(seen) >= 4 and time.monotonic() - started >= minimum_seconds
+    until(progressed, monitor, f'four advancing healthy polls with {active} endpoint(s)')
+    return sorted(seen)
+
+cases = [
+    ('tcp-delayed', 'tcp', 350, 'held'),
+    ('udp-config', 'udp', 150, 'config'),
+    ('tcp-immediate-default', 'tcp', 0, 'default'),
+    ('tcp-short-close', 'tcp', 2000, 'short'),
+    ('tcp-once', 'tcp', 1, 'once'),
+    ('tcp-disabled', 'tcp', 100, 'disabled'),
+    ('tcp-grace-only', 'tcp', 100, 'grace-only'),
+    ('tcp-resolves-before-grace', 'tcp', 1500, 'resolved'),
+    ('tcp-cooldown-consumed', 'tcp', 120, 'cooldown'),
+]
+for name, proto, grace_ms, mode in cases:
+    case = root / name
+    case.mkdir()
+    db = case / 'events.sqlite'
+    peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM)
+    peer.bind(('127.0.0.1', 0))
+    peer.settimeout(10)
+    if proto == 'tcp':
+        peer.listen()
+    holder = subprocess.Popen(['python3', '-u', '-c', holder_code,
+        str(peer.getsockname()[1]), proto, 'claude'], executable=sys.executable,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(case / 'holder.stderr').open('w'), text=True)
+    accepted = []
+    monitor = None
+    try:
+        if proto == 'tcp':
+            accepted.append(peer.accept()[0])
+        else:
+            payload, sender = peer.recvfrom(64)
+            assert payload == b'unknown-grace-ready'
+        ready = receive(holder)
+        assert ready['ready'] and ready['remote'] == list(peer.getsockname()), ready
+        if proto == 'udp':
+            assert ready['local'] == list(sender), 'UDP fixture did not reach its connected peer'
+        (case / 'fixture.json').write_text(json.dumps(ready, indent=2))
+        if mode == 'config':
+            config = case / 'monitor.conf'
+            config.write_text(f'alert_unknown_domain=true\nalert_unknown_grace_ms={grace_ms}\n')
+            flags = ['--config', str(config)]
+        else:
+            flags = ['--no-config']
+            if mode != 'grace-only':
+                flags.append('--alert-unknown-domain')
+            if mode != 'default':
+                flags += ['--alert-unknown-grace-ms', str(grace_ms)]
+        if mode == 'disabled':
+            flags.append('--no-alerts')
+        if mode == 'once':
+            flags.append('--once')
+        if mode == 'resolved':
+            # Resolve only a loopback address. A watched PTR hostname proves
+            # that grace delays unknown checks without delaying named rules.
+            expected_ptr = socket.getnameinfo(('127.0.0.1', 0), socket.NI_NAMEREQD)[0]
+            assert expected_ptr, 'loopback has no local PTR fixture'
+            flags += ['--alert-domain', '*']
+        else:
+            flags.append('--no-dns')
+        cooldown_ms = 1200 if mode == 'cooldown' else 0
+        command = [binary, *flags, '--pid', str(holder.pid), '--no-descendants',
+            '--interval-ms', '20', '--domain-mode', 'ptr', '--include-udp', '--include-listening',
+            '--json', '--no-banner', '--stats-interval-ms', '0', '--sqlite', str(db),
+            '--db-batch-size', '1', '--db-flush-ms', '20', '--log-format', 'json',
+            '--log-file', str(case / 'file.jsonl'), '--alert-cooldown-ms', str(cooldown_ms)]
+        (case / 'command.json').write_text(json.dumps(command, indent=2))
+        progress = []
+        with (case / 'stdout.jsonl').open('w') as stdout, (case / 'stderr').open('w') as stderr:
+            monitor = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=environment)
+            if mode == 'once':
+                assert monitor.wait(timeout=20) == 0, 'one-poll monitor failed'
+            else:
+                until(lambda: all(sum(row.get('event') == event for row in records(case / 'stdout.jsonl')) == 1
+                                  for event in ('connect', 'listen', 'bind')),
+                      monitor, 'one connected endpoint plus a local listener and UDP bind')
+                if mode == 'short':
+                    progress += healthy_polls(db, monitor, 1, minimum_seconds=0.1)
+                    holder.stdin.write('close\n')
+                    holder.stdin.flush()
+                    assert receive(holder)['closed']
+                    until(lambda: sum(row.get('event') == 'close' for row in records(case / 'stdout.jsonl')) == 1,
+                          monitor, 'confirmed endpoint close before grace')
+                    progress += healthy_polls(db, monitor, 0, minimum_seconds=grace_ms / 1000 + 0.1)
+                elif mode in ('disabled', 'grace-only'):
+                    progress += healthy_polls(db, monitor, 1, minimum_seconds=grace_ms / 1000 + 0.15)
+                else:
+                    expected_kind = 'domain_match' if mode == 'resolved' else 'unknown_domain'
+                    until(lambda: any(row.get('type') == 'alert' and row['kind'] == expected_kind
+                                      for row in records(case / 'stdout.jsonl')),
+                          monitor, f'{expected_kind} on a held endpoint')
+                    assert holder.poll() is None, 'fixture closed before its alert'
+                    assert not any(row.get('event') == 'close' for row in records(case / 'stdout.jsonl'))
+                    if mode == 'cooldown':
+                        # A second independently observed socket to the same IP
+                        # matures during cooldown. Its check must be consumed,
+                        # not retried after that cooldown expires.
+                        holder.stdin.write('open\n')
+                        holder.stdin.flush()
+                        accepted.append(peer.accept()[0])
+                        second = receive(holder)
+                        assert second['opened'] and second['local'] != ready['local'], second
+                        (case / 'second-fixture.json').write_text(json.dumps(second, indent=2))
+                        until(lambda: sum(row.get('event') == 'connect' for row in records(case / 'stdout.jsonl')) == 2,
+                              monitor, 'second same-IP endpoint observation')
+                        progress += healthy_polls(db, monitor, 2,
+                            minimum_seconds=(cooldown_ms + grace_ms) / 1000 + 0.2)
+                    else:
+                        progress += healthy_polls(db, monitor, 1,
+                            minimum_seconds=grace_ms / 1000 + 0.1 if mode == 'resolved' else 0.2)
+                monitor.send_signal(signal.SIGTERM)
+                assert monitor.wait(timeout=10) == 0, 'grace monitor failed'
+        (case / 'healthy-polls.json').write_text(json.dumps(progress, indent=2))
+        output = records(case / 'stdout.jsonl')
+        openings = [row for row in output if row.get('event') == 'connect']
+        alerts = [row for row in output if row.get('type') == 'alert']
+        unknown = [row for row in alerts if row['kind'] == 'unknown_domain']
+        expected_opens = 2 if mode == 'cooldown' else 1
+        expected_closes = int(mode == 'short')
+        assert len(openings) == expected_opens, 'no positive connection observations or phantom openings'
+        assert all(sum(row.get('event') == event for row in output) == 1 for event in ('listen', 'bind'))
+        identities = {json.loads(row['ownership_json'])['observation_id'] for row in openings}
+        assert len(identities) == expected_opens, 'same-IP sockets reused an observation identity'
+        assert all(row['observation_id'] in identities and row['pid'] == holder.pid and row['proto'] == proto
+                   for row in alerts), 'local-only socket produced an unknown alert'
+        assert all(row['grace_ms'] == grace_ms and row['observed_duration_ms'] >= grace_ms
+                   for row in unknown), 'unknown alert preceded its monotonic grace boundary'
+        if mode in ('short', 'once', 'disabled', 'grace-only'):
+            assert not alerts, f'{name}: negative control emitted {alerts}'
+        elif mode == 'resolved':
+            assert [row['kind'] for row in alerts] == ['domain_match'], alerts
+            assert alerts[0]['domain'] == expected_ptr and alerts[0]['domain_source'] == 'ptr'
+            elapsed = (datetime.fromisoformat(alerts[0]['ts'].replace('Z', '+00:00'))
+                       - datetime.fromisoformat(openings[0]['ts'].replace('Z', '+00:00'))).total_seconds()
+            assert 0 <= elapsed < grace_ms / 1000, 'named rule was delayed until the unknown grace expired'
+        else:
+            assert len(alerts) == 1 and alerts == unknown, f'{name}: repeated or missing unknown alert: {alerts}'
+            if mode == 'default':
+                assert unknown[0]['observed_duration_ms'] == 0, 'default stopped checking the opening sample'
+        closes = [row for row in output if row.get('event') == 'close']
+        assert len(closes) == expected_closes
+        if mode == 'short':
+            assert closes[0]['duration_ms'] < grace_ms, 'short fixture did not close before grace'
+        emitted = [line for line in complete_lines(case / 'stdout.jsonl') if json.loads(line).get('type') == 'alert']
+        assert [line for line in complete_lines(case / 'file.jsonl') if json.loads(line).get('type') == 'alert'] == emitted
+        summaries = [row['summary'] for row in output if 'summary' in row]
+        assert len(summaries) == 1, 'missing or duplicate final summary'
+        summary = summaries[0]
+        assert (summary['connects'], summary['closes'], summary['active']) == (
+            expected_opens, expected_closes, expected_opens - expected_closes)
+        assert summary['listens'] == 1 and summary['binds'] == 1 and summary['peak_active'] == expected_opens
+        assert summary['alerts'] == len(alerts) and summary['alerts_suppressed'] == int(mode == 'cooldown')
+        assert summary['observation_errors'] == 0
+        assert not any(summary[key] for key in ('observation_failed', 'log_failed', 'stdout_failed', 'sqlite_dropped'))
+        assert not summary['sqlite']['failed'] and all(summary['sqlite'][key] == 0
+            for key in ('queue_lost', 'write_lost', 'metadata_lost'))
+        with sqlite3.connect(db) as conn:
+            stored = conn.execute('SELECT event,alert_json,observation_id,duration_ms FROM events WHERE alert=1 ORDER BY id').fetchall()
+            total = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE event IN ('listen','bind','close') AND alert=1").fetchone() == (0,)
+            if mode == 'resolved':
+                assert conn.execute("SELECT domain,domain_source FROM events WHERE event='connect'").fetchone() == (expected_ptr, 'ptr')
+        assert [row[1] for row in stored] == emitted, 'SQLite changed or dropped an emitted receipt'
+        assert all(row[0] == 'connect' and row[2] in identities and row[3] is None for row in stored), stored
+        assert total == expected_opens + expected_closes + 2, 'a late check invented a connection or duration row'
+        assert summary['sqlite']['observed'] == total and summary['sqlite']['persisted'] == total
+        report = subprocess.run([binary, 'report', '--sqlite', str(db), '--latest', '--strict', '--alerts', '--json'],
+            text=True, capture_output=True, timeout=20, env=environment)
+        (case / 'report.json').write_text(report.stdout)
+        (case / 'report.stderr').write_text(report.stderr)
+        assert report.returncode == 0, report.stderr
+        report = json.loads(report.stdout)
+        assert report['alerts']['total'] == len(alerts) and report['alerts']['event_time_fallbacks'] == 0
+        assert {(row['kind'], row['severity']): row['count'] for row in report['alerts']['groups']} == dict(
+            Counter((row['kind'], row['severity']) for row in alerts))
+        assert report['alerts']['session_totals']['emitted'] == len(alerts)
+        assert report['alerts']['session_totals']['suppressed'] == summary['alerts_suppressed']
+        assert report['summary']['connects'] == expected_opens and report['summary']['closes'] == expected_closes
+        assert report['summary']['duration_samples'] == expected_closes
+        export = subprocess.run([binary, 'export', '--sqlite', str(db), '--run-id', openings[0]['run_id'],
+            '--strict', '--alerts', '--format', 'jsonl', '--fields',
+            'event,observation_id,alert_json,alert_kind,alert_ts,alert_severity'],
+            text=True, capture_output=True, timeout=20, env=environment)
+        (case / 'export.jsonl').write_text(export.stdout)
+        (case / 'export.stderr').write_text(export.stderr)
+        assert export.returncode == 0, export.stderr
+        exported = list(map(json.loads, export.stdout.splitlines()))
+        assert [row['alert_json'] for row in exported] == emitted, 'strict export changed immutable receipts'
+        for row in exported:
+            receipt = json.loads(row['alert_json'])
+            assert (row['alert_kind'], row['alert_ts'], row['alert_severity']) == (
+                receipt['kind'], receipt['ts'], receipt['severity'])
+            assert row['observation_id'] in identities
+        print(f'  PASS {name}: unknown={len(unknown)}, alerts={len(alerts)}, '
+              f'connects={expected_opens}, closes={expected_closes}, durable={total}; '
+              'listener/bind, file, strict report and export controls', flush=True)
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.send_signal(signal.SIGTERM)
+            try:
+                monitor.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                monitor.kill()
+                monitor.wait()
+        if holder.poll() is None:
+            holder.terminate()
+            holder.wait(timeout=5)
+        for connection in accepted:
+            connection.close()
+        peer.close()
+print('PASS: nine live grace scenarios plus validation and precedence; all fixtures retained', flush=True)
+PY
+# END UNKNOWN_DOMAIN_GRACE_REGRESSION
+
 # Summary
 e2e_section "Summary"
 e2e_info "All E2E alert threshold tests passed"
@@ -1418,3 +1758,4 @@ e2e_info "  - SIGTERM promptly finalizes durable sinks during a long poll interv
 e2e_info "  - Partial process visibility suppresses concurrency alerts/peaks and recovers without losing episodes (Linux)"
 e2e_info "  - Wall-clock steps do not inflate durations, trigger false duration alerts, or pause live stats (Linux)"
 e2e_info "  - Held TCP/UDP endpoints emit durable live duration alerts with independent cooldown and close policies"
+e2e_info "  - Unknown-domain grace waits for positive observations and preserves complete immutable alert receipts"

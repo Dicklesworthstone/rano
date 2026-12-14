@@ -58,6 +58,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "alert_duration_ms",
     "alert_active_duration_ms",
     "alert_unknown_domain",
+    "alert_unknown_grace_ms",
     "alert_bell",
     "alert_cooldown_ms",
     "no_alerts",

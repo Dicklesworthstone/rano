@@ -787,6 +787,9 @@ fn apply_config_value(key: &str, value: &str, args: &mut MonitorArgs) -> Result<
                 args.alert.active_duration_threshold_ms = Some(n);
             }
             "alert_unknown_domain" => args.alert.alert_unknown_domain = parse_bool(value)?,
+            "alert_unknown_grace_ms" => {
+                args.alert.unknown_domain_grace_ms = parse_u64(value, "alert_unknown_grace_ms")?;
+            }
             "alert_bell" => args.alert.bell = parse_bool(value)?,
             "alert_cooldown_ms" => args.alert.cooldown_ms = parse_u64(value, "alert_cooldown_ms")?,
             "no_alerts" => args.alert.no_alerts = parse_bool(value)?,
@@ -930,6 +933,8 @@ struct AlertConfig {
     active_duration_threshold_ms: Option<u64>,
     /// Alert on connections with unresolved domain
     alert_unknown_domain: bool,
+    /// Wait for a positive socket observation at least this long after opening.
+    unknown_domain_grace_ms: u64,
     /// Ring terminal bell on alert
     bell: bool,
     /// Cooldown between duplicate alerts (milliseconds)
@@ -948,6 +953,7 @@ impl Default for AlertConfig {
             duration_threshold_ms: None,
             active_duration_threshold_ms: None,
             alert_unknown_domain: false,
+            unknown_domain_grace_ms: 0,
             bell: false,
             cooldown_ms: 10_000,
             no_alerts: false,
@@ -1006,7 +1012,11 @@ enum AlertKind {
     /// A connection is still observed open beyond its live duration threshold.
     ActiveDuration { duration_ms: u64, threshold_ms: u64 },
     /// Connection to unresolved domain
-    UnknownDomain { remote_ip: IpAddr },
+    UnknownDomain {
+        remote_ip: IpAddr,
+        grace_ms: u64,
+        observed_duration_ms: Option<u64>,
+    },
 }
 
 /// Severity level for alerts.
@@ -1591,6 +1601,9 @@ struct ConnInfo {
     last_observed_poll: u64,
     // The opening row can carry one receipt. Later alerts need their own row.
     alert_recorded: bool,
+    // An unresolved episode is checked once after its grace period, including
+    // a cooldown-suppressed check. Later named evidence still gets domain rules.
+    unknown_domain_checked: bool,
 }
 
 impl ConnInfo {
@@ -4310,6 +4323,7 @@ fn main() {
                     last_seen: now,
                     last_observed_poll: stats.polls,
                     alert_recorded: false,
+                    unknown_domain_checked: false,
                 };
 
                 active.insert(key.clone(), info);
@@ -4374,6 +4388,7 @@ fn main() {
                             &mut alert_state,
                             &key,
                             conn_info,
+                            Some(observed_monotonic),
                             args.json,
                             style,
                             log_writer.as_ref(),
@@ -4464,6 +4479,20 @@ fn main() {
                         sqlite_writer.as_ref(),
                     );
                 }
+            }
+            if let Some(info) = active.get_mut(&key) {
+                publish_pending_unknown_alert(
+                    &args,
+                    &run_ctx.run_id,
+                    &key,
+                    info,
+                    observed_monotonic,
+                    &mut stats,
+                    &mut alert_state,
+                    style,
+                    log_writer.as_ref(),
+                    sqlite_writer.as_ref(),
+                );
             }
             // A watched name can lie outside the bounded evidence sample.
             // Inspect the full cache on each positive socket observation,
@@ -5280,6 +5309,12 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
             }
             "--alert-unknown-domain" => {
                 apply_config_value("alert_unknown_domain", "true", &mut args)?;
+                i += 1;
+            }
+            "--alert-unknown-grace-ms" => {
+                i += 1;
+                let value = require_value(argv, i, "--alert-unknown-grace-ms")?;
+                apply_config_value("alert_unknown_grace_ms", value, &mut args)?;
                 i += 1;
             }
             "--alert-bell" => {
@@ -6602,6 +6637,7 @@ ALERT OPTIONS:\n\
   --alert-duration-ms <ms>       Alert when a connection closes after N ms\n\
   --alert-active-duration-ms <ms> Alert while an observed connection remains open beyond N ms\n\
   --alert-unknown-domain         Alert on connections to unresolved domains\n\
+  --alert-unknown-grace-ms <ms>   Wait N ms before unknown-domain checks (default: 0)\n\
   --alert-bell                   Ring terminal bell on alerts\n\
   --alert-cooldown-ms <ms>       Suppress duplicate alerts within window (default: 10000)\n\
   --no-alerts                    Disable all alerting\n\n\
@@ -7322,9 +7358,18 @@ fn format_json_alert(
                 duration_ms, threshold_ms
             ),
         ),
-        AlertKind::UnknownDomain { remote_ip } => (
+        AlertKind::UnknownDomain {
+            remote_ip,
+            grace_ms,
+            observed_duration_ms,
+        } => (
             "unknown_domain",
-            format!(",\"remote_ip\":\"{}\"", remote_ip),
+            format!(
+                ",\"remote_ip\":\"{}\",\"grace_ms\":{},\"observed_duration_ms\":{}",
+                remote_ip,
+                grace_ms,
+                observed_duration_ms.map_or_else(|| "null".to_string(), |ms| ms.to_string())
+            ),
         ),
     };
 
@@ -7451,9 +7496,16 @@ fn format_pretty_alert(
             "active_duration | still observed open: {}ms > {}ms",
             duration_ms, threshold_ms
         ),
-        AlertKind::UnknownDomain { remote_ip } => {
-            format!("unknown_domain | unresolved: {}", remote_ip)
-        }
+        AlertKind::UnknownDomain {
+            remote_ip,
+            grace_ms,
+            observed_duration_ms,
+        } => format!(
+            "unknown_domain | unresolved: {} | grace={}ms | observed={}ms",
+            remote_ip,
+            grace_ms,
+            observed_duration_ms.map_or_else(|| "unknown".to_string(), |ms| ms.to_string())
+        ),
     };
 
     let conn_str = if let (Some(key), Some(info)) = (conn_key, conn_info) {
@@ -7525,7 +7577,8 @@ fn check_connection_alerts(
     alert_config: &AlertConfig,
     alert_state: &mut AlertState,
     key: &ConnKey,
-    info: &ConnInfo,
+    info: &mut ConnInfo,
+    observed_at: Option<Instant>,
     json_mode: bool,
     style: OutputStyle,
     log_writer: Option<&Arc<LogWriter>>,
@@ -7554,10 +7607,19 @@ fn check_connection_alerts(
             }
         }
         ConnectionAlertTrigger::UnknownDomain { remote_ip } => {
+            if !unknown_domain_alert_due(alert_config, key, info, observed_at) {
+                return None;
+            }
+            info.unknown_domain_checked = true;
             let sig = AlertSignature::UnknownDomain { remote_ip };
             if should_emit_alert(alert_state, &sig, alert_config.cooldown_ms) {
                 Some(emit_alert(
-                    &AlertKind::UnknownDomain { remote_ip },
+                    &AlertKind::UnknownDomain {
+                        remote_ip,
+                        grace_ms: alert_config.unknown_domain_grace_ms,
+                        observed_duration_ms: observed_at
+                            .and_then(|at| info.observed_duration_ms(at)),
+                    },
                     AlertSeverity::Warning,
                     Some(key),
                     Some(info),
@@ -7569,6 +7631,71 @@ fn check_connection_alerts(
             } else {
                 None
             }
+        }
+    }
+}
+
+/// A grace period is measured from this socket episode's first observation,
+/// using monotonic time. Only a new positive sample can mature a deferred check;
+/// close/shutdown reconciliation and failed polls cannot manufacture its age.
+fn unknown_domain_alert_due(
+    config: &AlertConfig,
+    key: &ConnKey,
+    info: &ConnInfo,
+    observed_at: Option<Instant>,
+) -> bool {
+    config.is_enabled()
+        && config.alert_unknown_domain
+        && key.socket_kind == SocketKind::Connection
+        && info.domain.is_none()
+        && !info.unknown_domain_checked
+        && (config.unknown_domain_grace_ms == 0
+            || observed_at
+                .and_then(|at| info.observed_duration_ms(at))
+                .is_some_and(|age| age >= config.unknown_domain_grace_ms))
+}
+
+/// Deferred checks do not need a hostname change to run. Attach the first late
+/// receipt to the opening, or preserve a prior peer/domain receipt on its own
+/// alert row. Neither path invents another connection or a domain-update event.
+fn publish_pending_unknown_alert(
+    args: &MonitorArgs,
+    run_id: &str,
+    key: &ConnKey,
+    info: &mut ConnInfo,
+    observed_at: Instant,
+    stats: &mut Stats,
+    alert_state: &mut AlertState,
+    style: OutputStyle,
+    log_writer: Option<&Arc<LogWriter>>,
+    sqlite_writer: Option<&SqliteWriter>,
+) {
+    if info.last_observed_poll != stats.polls
+        || !unknown_domain_alert_due(&args.alert, key, info, Some(observed_at))
+    {
+        return;
+    }
+    let receipt = check_connection_alerts(
+        &args.alert,
+        alert_state,
+        key,
+        info,
+        Some(observed_at),
+        args.json,
+        style,
+        log_writer,
+    );
+    let Some(receipt) = receipt else {
+        return;
+    };
+    let (update, additional) = domain_update_with_alert(run_id, key, info, Some(receipt));
+    if stats.sqlite_enabled && additional.is_some() {
+        stats.sqlite_outcome.observed += 1;
+    }
+    if let Some(writer) = sqlite_writer {
+        writer.correct_domain(update);
+        if let Some(row) = additional {
+            writer.enqueue(row);
         }
     }
 }
@@ -12022,6 +12149,7 @@ fn publish_domain_correction(
         alert_state,
         key,
         info,
+        None,
         args.json,
         style,
         log_writer,
@@ -13666,6 +13794,10 @@ fn effective_config_values(args: &MonitorArgs) -> BTreeMap<&'static str, String>
         (
             "alert_unknown_domain",
             args.alert.alert_unknown_domain.to_string(),
+        ),
+        (
+            "alert_unknown_grace_ms",
+            args.alert.unknown_domain_grace_ms.to_string(),
         ),
         ("alert_bell", args.alert.bell.to_string()),
         ("alert_cooldown_ms", args.alert.cooldown_ms.to_string()),
@@ -21849,7 +21981,8 @@ mod tests {
             &args.alert,
             &mut alert_state,
             &opening.key,
-            &info,
+            &mut info,
+            None,
             true,
             style,
             None,
@@ -30816,6 +30949,8 @@ mod tests {
             "2026-01-20T12:00:00Z",
             &AlertKind::UnknownDomain {
                 remote_ip: event.key.remote_ip,
+                grace_ms: 0,
+                observed_duration_ms: None,
             },
             AlertSeverity::Warning,
             Some(&event.key),
@@ -31582,6 +31717,7 @@ mod tests {
             duration_threshold_ms: None,
             active_duration_threshold_ms: None,
             alert_unknown_domain: false,
+            unknown_domain_grace_ms: 0,
             bell: false,
             cooldown_ms: 10000,
             no_alerts: false,
@@ -31597,6 +31733,7 @@ mod tests {
             duration_threshold_ms: None,
             active_duration_threshold_ms: None,
             alert_unknown_domain: false,
+            unknown_domain_grace_ms: 0,
             bell: false,
             cooldown_ms: 10000,
             no_alerts: false,
@@ -31612,6 +31749,7 @@ mod tests {
             duration_threshold_ms: None,
             active_duration_threshold_ms: None,
             alert_unknown_domain: false,
+            unknown_domain_grace_ms: 0,
             bell: false,
             cooldown_ms: 10000,
             no_alerts: false,
@@ -31627,6 +31765,7 @@ mod tests {
             duration_threshold_ms: None,
             active_duration_threshold_ms: Some(1000),
             alert_unknown_domain: false,
+            unknown_domain_grace_ms: 0,
             bell: false,
             cooldown_ms: 10000,
             no_alerts: true,
@@ -31692,8 +31831,409 @@ mod tests {
             last_seen: UNIX_EPOCH,
             last_observed_poll: 1,
             alert_recorded: false,
+            unknown_domain_checked: false,
         };
         (opening, info)
+    }
+
+    #[test]
+    fn unknown_domain_grace_requires_monotonic_positive_samples() {
+        let mut config = AlertConfig {
+            alert_unknown_domain: true,
+            unknown_domain_grace_ms: 1000,
+            ..AlertConfig::default()
+        };
+        let (mut opening, mut info) = alert_test_connection();
+        let opened = info.opened_monotonic;
+        let boundary = opened + Duration::from_millis(1000);
+        for wall in [UNIX_EPOCH, SystemTime::now() + Duration::from_secs(86_400)] {
+            info.opened_at = wall;
+            info.last_seen = wall;
+            for sample in [
+                None,
+                Some(opened - Duration::from_millis(1)),
+                Some(opened),
+                Some(opened + Duration::from_millis(999)),
+            ] {
+                assert!(!unknown_domain_alert_due(
+                    &config,
+                    &opening.key,
+                    &info,
+                    sample
+                ));
+            }
+            assert!(unknown_domain_alert_due(
+                &config,
+                &opening.key,
+                &info,
+                Some(boundary)
+            ));
+        }
+        for kind in [SocketKind::Listener, SocketKind::BoundUdp] {
+            opening.key.socket_kind = kind;
+            assert!(!unknown_domain_alert_due(
+                &config,
+                &opening.key,
+                &info,
+                Some(boundary)
+            ));
+        }
+        opening.key.socket_kind = SocketKind::Connection;
+        info.domain = Some("resolved.example".to_string());
+        assert!(!unknown_domain_alert_due(
+            &config,
+            &opening.key,
+            &info,
+            Some(boundary)
+        ));
+        info.domain = None;
+        info.unknown_domain_checked = true;
+        assert!(!unknown_domain_alert_due(
+            &config,
+            &opening.key,
+            &info,
+            Some(boundary)
+        ));
+        info.unknown_domain_checked = false;
+        config.no_alerts = true;
+        assert!(!unknown_domain_alert_due(
+            &config,
+            &opening.key,
+            &info,
+            Some(boundary)
+        ));
+        config.no_alerts = false;
+        config.unknown_domain_grace_ms = 0;
+        assert!(unknown_domain_alert_due(&config, &opening.key, &info, None));
+        config.alert_unknown_domain = false;
+        config.unknown_domain_grace_ms = 1000;
+        assert!(
+            !config.is_enabled(),
+            "a grace setting alone does not enable alerts"
+        );
+        assert!(!unknown_domain_alert_due(
+            &config,
+            &opening.key,
+            &info,
+            Some(boundary)
+        ));
+    }
+
+    #[test]
+    fn unknown_domain_grace_keeps_one_immutable_receipt_and_late_named_alerts() {
+        let config = AlertConfig {
+            domain_patterns: vec!["*.watched.test".to_string()],
+            alert_unknown_domain: true,
+            unknown_domain_grace_ms: 1000,
+            cooldown_ms: 0,
+            ..AlertConfig::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let (opening, mut info) = alert_test_connection();
+        let opened = info.opened_monotonic;
+        let mut state = AlertState::default();
+        let mut conn = setup_test_db();
+        write_sqlite_batch(&mut conn, std::slice::from_ref(&opening)).unwrap();
+        for sample in [None, Some(opened + Duration::from_millis(999))] {
+            assert!(
+                check_connection_alerts(
+                    &config,
+                    &mut state,
+                    &opening.key,
+                    &mut info,
+                    sample,
+                    true,
+                    style,
+                    None
+                )
+                .is_none()
+            );
+        }
+        assert!(!info.unknown_domain_checked);
+        assert_eq!((state.alert_count, state.suppressed_count), (0, 0));
+        let receipt = check_connection_alerts(
+            &config,
+            &mut state,
+            &opening.key,
+            &mut info,
+            Some(opened + Duration::from_millis(1000)),
+            true,
+            style,
+            None,
+        )
+        .unwrap();
+        let original = receipt.json.clone();
+        let (update, additional) =
+            domain_update_with_alert("test-run", &opening.key, &mut info, Some(receipt));
+        assert!(additional.is_none());
+        let counters = SqliteCounters::default();
+        write_domain_update(&mut conn, &update, &counters, None);
+        assert!(
+            check_connection_alerts(
+                &config,
+                &mut state,
+                &opening.key,
+                &mut info,
+                Some(opened + Duration::from_secs(2)),
+                true,
+                style,
+                None
+            )
+            .is_none()
+        );
+        assert_eq!(
+            (state.alert_count, state.suppressed_count),
+            (1, 0),
+            "positive polls must not repeatedly warn for the same unknown episode"
+        );
+        info.domain = Some("late.watched.test".to_string());
+        info.domain_source = Some("ptr".to_string());
+        let named = check_connection_alerts(
+            &config,
+            &mut state,
+            &opening.key,
+            &mut info,
+            None,
+            true,
+            style,
+            None,
+        )
+        .expect("named rules remain independent");
+        let (update, additional) =
+            domain_update_with_alert("test-run", &opening.key, &mut info, Some(named));
+        write_domain_update(&mut conn, &update, &counters, None);
+        write_sqlite_batch(&mut conn, &[additional.unwrap()]).unwrap();
+        let preserved: (String, i64, i64) = conn.query_row(
+            "SELECT alert_json,json_extract(alert_json,'$.grace_ms'),json_extract(alert_json,'$.observed_duration_ms') FROM events WHERE event='connect'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(preserved, (original, 1000, 1000));
+        let counts: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),SUM(event='connect'),SUM(event='alert'),COUNT(duration_ms) FROM events",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(counts, (2, 1, 1, 0));
+        assert_eq!(state.alert_count, 2);
+        assert!(!counters.outcome().failed);
+    }
+
+    #[test]
+    fn unknown_domain_grace_suppresses_other_episodes_once_per_ip() {
+        let config = AlertConfig {
+            alert_unknown_domain: true,
+            unknown_domain_grace_ms: 1000,
+            cooldown_ms: 60_000,
+            ..AlertConfig::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let (opening, mut first) = alert_test_connection();
+        let mut second = first.clone();
+        second.observation_id = "test-run:second".to_string();
+        let sample = first.opened_monotonic + Duration::from_secs(1);
+        let mut state = AlertState::default();
+        assert!(
+            check_connection_alerts(
+                &config,
+                &mut state,
+                &opening.key,
+                &mut first,
+                Some(sample),
+                true,
+                style,
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            check_connection_alerts(
+                &config,
+                &mut state,
+                &opening.key,
+                &mut second,
+                Some(sample),
+                true,
+                style,
+                None
+            )
+            .is_none()
+        );
+        assert!(second.unknown_domain_checked);
+        assert_eq!((state.alert_count, state.suppressed_count), (1, 1));
+        state.expire(
+            Instant::now() + Duration::from_secs(61),
+            Duration::from_secs(60),
+        );
+        assert!(
+            check_connection_alerts(
+                &config,
+                &mut state,
+                &opening.key,
+                &mut second,
+                Some(sample + Duration::from_secs(61)),
+                true,
+                style,
+                None
+            )
+            .is_none()
+        );
+        assert_eq!((state.alert_count, state.suppressed_count), (1, 1));
+    }
+
+    #[test]
+    fn unknown_domain_grace_publishes_only_positive_samples_and_keeps_prior_receipts() {
+        let (_file, path) = NamedTempFile::new().unwrap().keep().unwrap();
+        let args = MonitorArgs {
+            sqlite_path: path.to_string_lossy().into_owned(),
+            json: true,
+            summary_only: true,
+            alert: AlertConfig {
+                alert_unknown_domain: true,
+                unknown_domain_grace_ms: 500,
+                ..AlertConfig::default()
+            },
+            ..MonitorArgs::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let mut ctx = RunContext::new(&args, "disabled", None);
+        ctx.run_id = "test-run".to_string();
+        let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+        let (mut opening, mut info) = alert_test_connection();
+        opening.alert = true;
+        opening.alert_json = Some("{\"type\":\"alert\",\"kind\":\"new_peer\"}".to_string());
+        info.alert_recorded = true;
+        writer.enqueue(opening.clone());
+        let mut stats = Stats {
+            polls: 2,
+            sqlite_enabled: true,
+            ..Stats::default()
+        };
+        stats.observed_open(info.provider, SocketKind::Connection);
+        stats.sqlite_outcome.observed = 1;
+        let mut state = AlertState::default();
+        let sample = info.opened_monotonic + Duration::from_millis(500);
+        publish_pending_unknown_alert(
+            &args,
+            &ctx.run_id,
+            &opening.key,
+            &mut info,
+            sample,
+            &mut stats,
+            &mut state,
+            style,
+            None,
+            Some(&writer),
+        );
+        assert_eq!(
+            state.alert_count, 0,
+            "retained sockets are not positive samples"
+        );
+        assert!(!info.unknown_domain_checked);
+        info.last_observed_poll = 2;
+        publish_pending_unknown_alert(
+            &args,
+            &ctx.run_id,
+            &opening.key,
+            &mut info,
+            sample,
+            &mut stats,
+            &mut state,
+            style,
+            None,
+            Some(&writer),
+        );
+        publish_pending_unknown_alert(
+            &args,
+            &ctx.run_id,
+            &opening.key,
+            &mut info,
+            sample + Duration::from_secs(1),
+            &mut stats,
+            &mut state,
+            style,
+            None,
+            Some(&writer),
+        );
+        assert_eq!(state.alert_count, 1);
+        assert_eq!(stats.sqlite_outcome.observed, 2);
+        let outcome = writer.shutdown(
+            ctx.run_id,
+            stats.connects,
+            stats.closes,
+            ObservationOutcome::from_stats(&stats),
+        );
+        assert!(!outcome.failed, "{:?}", outcome.error);
+        assert_eq!(
+            (outcome.observed, outcome.persisted, outcome.metadata_lost),
+            (2, 2, 0)
+        );
+        let conn = Connection::open(&path).unwrap();
+        let stored: (String, String, i64) = conn.query_row(
+            "SELECT event,observation_id,json_extract(alert_json,'$.observed_duration_ms') FROM events WHERE event='alert'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(
+            stored,
+            ("alert".to_string(), "test-run:held".to_string(), 500)
+        );
+        let prior: String = conn
+            .query_row(
+                "SELECT alert_json FROM events WHERE event='connect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(Some(prior), opening.alert_json);
+    }
+
+    #[test]
+    fn unknown_domain_grace_configuration_uses_shared_validation() {
+        let mut args = MonitorArgs::default();
+        assert!(config_validation::KNOWN_CONFIG_KEYS.contains(&"alert_unknown_grace_ms"));
+        assert_eq!(args.alert.unknown_domain_grace_ms, 0);
+        for invalid in ["-1", "1.5", "abc", "18446744073709551616"] {
+            assert!(apply_config_value("alert_unknown_grace_ms", invalid, &mut args).is_err());
+        }
+        apply_config_value("alert_unknown_grace_ms", "18446744073709551615", &mut args).unwrap();
+        assert_eq!(args.alert.unknown_domain_grace_ms, u64::MAX);
+        assert!(!args.alert.is_enabled());
+        apply_config_value("alert_unknown_grace_ms", "750", &mut args).unwrap();
+        assert_eq!(
+            effective_config_values(&args)["alert_unknown_grace_ms"],
+            "750"
+        );
+        let parsed = load_monitor_args(&[
+            "--no-config".to_string(),
+            "--alert-unknown-domain".to_string(),
+            "--alert-unknown-grace-ms".to_string(),
+            "750".to_string(),
+        ])
+        .unwrap();
+        assert!(parsed.alert.alert_unknown_domain);
+        assert_eq!(parsed.alert.unknown_domain_grace_ms, 750);
+        let immediate = load_monitor_args(&[
+            "--no-config".to_string(),
+            "--alert-unknown-domain".to_string(),
+            "--alert-unknown-grace-ms".to_string(),
+            "0".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(immediate.alert.unknown_domain_grace_ms, 0);
+        assert!(
+            load_monitor_args(&[
+                "--no-config".to_string(),
+                "--alert-unknown-grace-ms".to_string()
+            ])
+            .is_err()
+        );
     }
 
     fn dns_candidate_receipts(
@@ -31935,7 +32475,8 @@ mod tests {
             &config,
             &mut state,
             &opening.key,
-            &info,
+            &mut info,
+            None,
             true,
             OutputStyle {
                 color: false,
@@ -32114,7 +32655,8 @@ mod tests {
             &config,
             &mut state,
             &opening.key,
-            &info,
+            &mut info,
+            None,
             true,
             OutputStyle {
                 color: false,
@@ -32716,9 +33258,17 @@ mod tests {
         };
         let mut state = AlertState::default();
         let (mut opening, mut info) = alert_test_connection();
-        let first =
-            check_connection_alerts(&config, &mut state, &opening.key, &info, true, style, None)
-                .unwrap();
+        let first = check_connection_alerts(
+            &config,
+            &mut state,
+            &opening.key,
+            &mut info,
+            None,
+            true,
+            style,
+            None,
+        )
+        .unwrap();
         let mut expected = vec![first.json.clone()];
         opening.alert = true;
         opening.alert_json = Some(first.json);
@@ -32739,7 +33289,8 @@ mod tests {
                 &config,
                 &mut state,
                 &opening.key,
-                &info,
+                &mut info,
+                None,
                 true,
                 style,
                 None,
@@ -32852,14 +33403,31 @@ mod tests {
         let mut conn = setup_test_db();
         write_sqlite_batch(&mut conn, std::slice::from_ref(&opening)).unwrap();
         assert!(
-            check_connection_alerts(&config, &mut state, &opening.key, &info, true, style, None,)
-                .is_none()
+            check_connection_alerts(
+                &config,
+                &mut state,
+                &opening.key,
+                &mut info,
+                None,
+                true,
+                style,
+                None
+            )
+            .is_none()
         );
         info.domain = Some("late.watched.test".to_string());
         info.domain_source = Some("sni".to_string());
-        let receipt =
-            check_connection_alerts(&config, &mut state, &opening.key, &info, true, style, None)
-                .unwrap();
+        let receipt = check_connection_alerts(
+            &config,
+            &mut state,
+            &opening.key,
+            &mut info,
+            None,
+            true,
+            style,
+            None,
+        )
+        .unwrap();
         let expected = receipt.json.clone();
         let (update, additional) =
             domain_update_with_alert("test-run", &opening.key, &mut info, Some(receipt));
@@ -33004,6 +33572,7 @@ mod tests {
             last_seen: std::time::SystemTime::now(),
             last_observed_poll: 1,
             alert_recorded: false,
+            unknown_domain_checked: false,
         };
         let style = OutputStyle {
             color: false,
@@ -33011,15 +33580,31 @@ mod tests {
         };
 
         // First occurrence emits and is flagged.
-        let first =
-            check_connection_alerts(&config, &mut state, &key, &mk_info(), false, style, None)
-                .expect("first alert must emit a receipt");
+        let first = check_connection_alerts(
+            &config,
+            &mut state,
+            &key,
+            &mut mk_info(),
+            None,
+            false,
+            style,
+            None,
+        )
+        .expect("first alert must emit a receipt");
         assert_eq!(state.alert_count, 1);
         assert_eq!(state.suppressed_count, 0);
 
         // Immediate repeat is cooldown-suppressed: no emission, no durable flag.
-        let suppressed =
-            check_connection_alerts(&config, &mut state, &key, &mk_info(), false, style, None);
+        let suppressed = check_connection_alerts(
+            &config,
+            &mut state,
+            &key,
+            &mut mk_info(),
+            None,
+            false,
+            style,
+            None,
+        );
         assert!(suppressed.is_none());
         assert_eq!(state.alert_count, 1);
         assert_eq!(state.suppressed_count, 1);
@@ -33230,6 +33815,7 @@ mod tests {
             duration_threshold_ms: Some(30000), // 30 seconds
             active_duration_threshold_ms: None,
             alert_unknown_domain: false,
+            unknown_domain_grace_ms: 0,
             bell: false,
             cooldown_ms: 10000,
             no_alerts: false,
@@ -36149,13 +36735,9 @@ mod tests {
 
         // Pattern loss, exclusions and reparenting remove a live process from
         // the scanned scope. Its elapsed age is known, but its close is not.
-        let out_of_scope = socket_close_is_observable(
-            process,
-            &empty,
-            &empty,
-            &snapshot,
-            |_| panic!("the live process remains in the topology snapshot"),
-        );
+        let out_of_scope = socket_close_is_observable(process, &empty, &empty, &snapshot, |_| {
+            panic!("the live process remains in the topology snapshot")
+        });
         assert_eq!(info.observed_duration_ms(observed_at), Some(250));
         let duration = info.close_duration_ms(observed_at, 41, true, out_of_scope, false);
         assert_eq!(duration, None);
@@ -36171,13 +36753,10 @@ mod tests {
             Some(250),
         );
 
-        let descriptor_close = socket_close_is_observable(
-            process,
-            &selected,
-            &empty,
-            &snapshot,
-            |_| panic!("the selected process has readable identity and descriptors"),
-        );
+        let descriptor_close =
+            socket_close_is_observable(process, &selected, &empty, &snapshot, |_| {
+                panic!("the selected process has readable identity and descriptors")
+            });
         let duration = info.close_duration_ms(observed_at, 41, true, descriptor_close, false);
         assert_eq!(duration, Some(250));
         assert!(would_trigger_duration_alert(&alert, duration));

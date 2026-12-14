@@ -285,7 +285,7 @@ def show(options=(),environment=None):
     assert isinstance(parsed['effective'],dict) and isinstance(parsed['origins'],dict) and isinstance(parsed['sources'],list),'not effective configuration'
     return parsed,result
 defaults,_=show(['--no-config'])
-for key,value in {'interval_ms':1000,'db_flush_ms':1000,'db_batch_size':200,'db_queue_max':10000,'include_udp':True,'include_listening':False,'stats_interval_ms':5000,'stats_width':40,'stats_top':5,'stats_view':['provider'],'pcap_cache_max':10000,'pcap_sni_ports':[443],'retry_threshold':3,'retry_window_ms':60000,'redact_cmdline':'off'}.items():
+for key,value in {'interval_ms':1000,'db_flush_ms':1000,'db_batch_size':200,'db_queue_max':10000,'include_udp':True,'include_listening':False,'stats_interval_ms':5000,'stats_width':40,'stats_top':5,'stats_view':['provider'],'pcap_cache_max':10000,'pcap_sni_ports':[443],'retry_threshold':3,'retry_window_ms':60000,'redact_cmdline':'off','alert_unknown_grace_ms':0}.items():
     assert defaults['effective'][key]==value,f'wrong typed default {key}'
     assert defaults['origins'][key]=='defaults',f'wrong default origin {key}'
 assert defaults['effective']['pattern']==['claude','codex','gemini'],'wrong default process roster'
@@ -299,7 +299,7 @@ schema={
  'db_queue_max':11,'pcap_interface':'lo','pcap_cache_max':100,'pcap_sni_ports':[443,8443,9443],'stats_interval_ms':0,'stats_width':19,
  'stats_top':2,'stats_view':['provider','process'],'stats_cycle_ms':0,'no_banner':True,'theme':'mono',
  'session_name':'schema','alert_domain':['one.test','two.test'],'alert_new_peer':'baseline','alert_max_connections':2,
- 'alert_max_per_provider':1,'alert_duration_ms':3,'alert_active_duration_ms':5,'alert_unknown_domain':True,'alert_bell':False,
+ 'alert_max_per_provider':1,'alert_duration_ms':3,'alert_active_duration_ms':5,'alert_unknown_domain':True,'alert_unknown_grace_ms':1500,'alert_bell':False,
  'alert_cooldown_ms':0,'no_alerts':True,'redact_cmdline':'all','retry_threshold':2,'retry_window_ms':3,
 }
 schema_path=root/'all-keys.conf'
