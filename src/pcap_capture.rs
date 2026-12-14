@@ -1941,6 +1941,111 @@ impl DnsTransactions {
     }
 }
 
+/// Request framing when only the server SYN/ACK was observed. Transport
+/// progress and the bounded question table remain independent of this buffer.
+#[cfg(feature = "pcap")]
+struct DnsRequestFramer {
+    next_sequence: u32,
+    buffer: Vec<u8>,
+    reading: bool,
+}
+
+#[cfg(feature = "pcap")]
+impl DnsRequestFramer {
+    fn new(first: u32) -> Self {
+        Self {
+            next_sequence: first,
+            buffer: Vec::new(),
+            reading: true,
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        let unfinished = !self.buffer.is_empty();
+        self.buffer = Vec::new();
+        self.reading = false;
+        unfinished
+    }
+
+    fn accept(
+        &mut self,
+        sequence: u32,
+        mut payload: &[u8],
+        byte_budget: usize,
+        transactions: &mut DnsTransactions,
+    ) -> bool {
+        if !self.reading || payload.is_empty() {
+            return true;
+        }
+        let delta = sequence.wrapping_sub(self.next_sequence) as i32;
+        if delta > 0 || delta == i32::MIN {
+            // Missing bytes can include a length prefix. Never guess that a
+            // later payload starts a new message after losing that boundary.
+            self.finish();
+            return false;
+        }
+        if delta < 0 {
+            let overlap = self.next_sequence.wrapping_sub(sequence) as usize;
+            let already_seen = overlap.min(payload.len());
+            let retained_start = overlap.saturating_sub(self.buffer.len());
+            if already_seen > retained_start {
+                let start = self.buffer.len().saturating_sub(overlap);
+                let len = already_seen - retained_start;
+                if payload[retained_start..already_seen] != self.buffer[start..start + len] {
+                    self.finish();
+                    return false;
+                }
+            }
+            if overlap >= payload.len() {
+                return true;
+            }
+            if overlap > self.buffer.len() {
+                self.finish();
+                return false;
+            }
+            payload = &payload[overlap..];
+        }
+        while !payload.is_empty() {
+            let goal = if self.buffer.len() < 2 {
+                2
+            } else {
+                2 + usize::from(u16::from_be_bytes([self.buffer[0], self.buffer[1]]))
+            };
+            let take = payload.len().min(goal - self.buffer.len());
+            let desired = self.buffer.len() + take;
+            if desired > self.buffer.capacity() {
+                let capacity = desired
+                    .max(self.buffer.capacity().saturating_mul(2).min(goal))
+                    .min(byte_budget);
+                if desired > byte_budget
+                    || self
+                        .buffer
+                        .try_reserve_exact(capacity - self.buffer.len())
+                        .is_err()
+                    || self.buffer.capacity() > byte_budget
+                {
+                    self.finish();
+                    return false;
+                }
+            }
+            self.buffer.extend_from_slice(&payload[..take]);
+            self.next_sequence = self.next_sequence.wrapping_add(take as u32);
+            payload = &payload[take..];
+            if self.buffer.len() < 2 {
+                continue;
+            }
+            let frame_len = 2 + usize::from(u16::from_be_bytes([self.buffer[0], self.buffer[1]]));
+            if self.buffer.len() == frame_len {
+                // Unsupported messages add no question. A consumed frame is
+                // forgotten, so its retransmission cannot register twice.
+                transactions.observe(&self.buffer[2..], false);
+                self.buffer.clear();
+            }
+        }
+        true
+    }
+}
+
 /// Inclusive range of ACKs supported by the observed SYN and subsequent
 /// contiguous sequence space. Keep its length so crossing zero stays exact.
 #[cfg(feature = "pcap")]
@@ -2071,6 +2176,7 @@ struct TcpStream {
     // The client holds early questions only until a matching SYN/ACK.
     // The server owns them thereafter so a client FIN cannot erase them.
     dns: DnsTransactions,
+    unpaired_dns_request: Option<DnsRequestFramer>,
     next_sequence: u32,
     contiguous_bytes: u32,
     buffer: Vec<u8>,
@@ -2106,6 +2212,7 @@ impl TcpStream {
             observed_peer_acks: None,
             timestamps: TcpTimestampEvidence::new(syn_timestamp),
             dns: DnsTransactions::default(),
+            unpaired_dns_request: None,
             next_sequence: syn_sequence.wrapping_add(1),
             contiguous_bytes: 0,
             buffer: Vec::new(),
@@ -2144,7 +2251,8 @@ impl TcpStream {
         &mut self,
         packet: TransportPacket<'_>,
         captured_at: SystemTime,
-    ) {
+        byte_budget: usize,
+    ) -> bool {
         if self.state != TcpStreamState::Reading
             || packet.tcp_flags & 0x10 == 0
             || !self.ack_range().contains(packet.tcp_acknowledgement)
@@ -2152,13 +2260,41 @@ impl TcpStream {
                 .duration_since(self.last_captured_at)
                 .is_ok_and(|age| age < TCP_REASSEMBLY_IDLE_TTL)
         {
-            return;
+            return false;
         }
+        let request_budget =
+            byte_budget.saturating_sub(self.allocated_bytes() - self.unpaired_request_bytes());
         self.observe_peer_segment(
             packet.tcp_sequence,
             packet.payload.len() as u32,
             packet.tcp_flags & 0x01 != 0,
         );
+        if let (Some(request), Some(range), Some(limit)) = (
+            &mut self.unpaired_dns_request,
+            self.peer_ack_range,
+            self.peer_data_limit,
+        ) {
+            // An observed FIN limits request parsing as well as ACK evidence.
+            // If the FIN arrived first, preceding bytes may still fill its gap.
+            let offset = packet.tcp_sequence.wrapping_sub(range.first);
+            let take = if limit == u32::MAX {
+                packet.payload.len()
+            } else {
+                limit
+                    .checked_sub(offset)
+                    .map_or(0, |remaining| packet.payload.len().min(remaining as usize))
+            };
+            let accepted = request.accept(
+                packet.tcp_sequence,
+                &packet.payload[..take],
+                request_budget,
+                &mut self.dns,
+            );
+            if accepted && range.contiguous > limit {
+                return request.finish();
+            }
+        }
+        false
     }
 
     fn observe_peer_segment(&mut self, sequence: u32, len: u32, fin: bool) {
@@ -2244,6 +2380,7 @@ impl TcpStream {
         self.buffer = Vec::new();
         self.pending = Vec::new();
         self.connect = None;
+        self.unpaired_dns_request = None;
         self.frame_captured_at = None;
         self.state = TcpStreamState::Blocked;
     }
@@ -2258,10 +2395,27 @@ impl TcpStream {
     fn allocated_bytes(&self) -> usize {
         self.buffer.capacity()
             + self.pending_bytes()
+            + self.unpaired_request_bytes()
             + self
                 .connect
                 .as_ref()
                 .map_or(0, |connect| connect.response.capacity())
+    }
+
+    fn unpaired_request_bytes(&self) -> usize {
+        self.unpaired_dns_request
+            .as_ref()
+            .map_or(0, |request| request.buffer.capacity())
+    }
+
+    fn has_incomplete_request(&self) -> bool {
+        self.unpaired_dns_request
+            .as_ref()
+            .is_some_and(|request| !request.buffer.is_empty())
+    }
+
+    fn unfinished_directions(&self) -> u64 {
+        u64::from(self.has_incomplete_bytes()) + u64::from(self.has_incomplete_request())
     }
 
     fn has_incomplete_bytes(&self) -> bool {
@@ -2430,11 +2584,13 @@ impl TcpStream {
         byte_budget: usize,
         emit: &mut impl FnMut(&[u8], SystemTime),
     ) -> bool {
-        let byte_budget = byte_budget.saturating_sub(
-            self.connect
-                .as_ref()
-                .map_or(0, |connect| connect.response.capacity()),
-        );
+        let byte_budget = byte_budget
+            .saturating_sub(self.unpaired_request_bytes())
+            .saturating_sub(
+                self.connect
+                    .as_ref()
+                    .map_or(0, |connect| connect.response.capacity()),
+            );
         while !payload.is_empty() {
             if matches!(self.kind, TcpStreamKind::Tls)
                 && self.contiguous_bytes == 0
@@ -2633,23 +2789,22 @@ impl TcpReassembly {
     }
 
     fn discard(&mut self, flow: &FlowKey, counters: &CaptureCounters) {
-        if self
-            .remove(flow)
-            .is_some_and(|stream| stream.has_incomplete_bytes())
-        {
-            counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+        if let Some(stream) = self.remove(flow) {
+            counters
+                .rejected_frames
+                .fetch_add(stream.unfinished_directions(), Ordering::Relaxed);
         }
     }
 
     fn finish(&mut self, counters: &CaptureCounters) {
-        let unfinished = self
+        let unfinished: u64 = self
             .flows
             .values()
-            .filter(|stream| stream.has_incomplete_bytes())
-            .count();
+            .map(TcpStream::unfinished_directions)
+            .sum();
         counters
             .rejected_frames
-            .fetch_add(unfinished as u64, Ordering::Relaxed);
+            .fetch_add(unfinished, Ordering::Relaxed);
         self.flows.clear();
         self.allocated_bytes = 0;
     }
@@ -2660,9 +2815,9 @@ impl TcpReassembly {
             let retain = now.saturating_duration_since(stream.last_seen) < TCP_REASSEMBLY_IDLE_TTL;
             if !retain {
                 freed += stream.allocated_bytes();
-                if stream.has_incomplete_bytes() {
-                    counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
-                }
+                counters
+                    .rejected_frames
+                    .fetch_add(stream.unfinished_directions(), Ordering::Relaxed);
             }
             retain
         });
@@ -2928,11 +3083,10 @@ impl TcpReassembly {
                 .as_ref()
                 .is_none_or(|stream| !stream.matches_syn(packet.tcp_sequence, syn_acknowledgement))
         {
-            if stream
-                .as_ref()
-                .is_some_and(|stream| stream.has_incomplete_bytes())
-            {
-                counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+            if let Some(previous) = &stream {
+                counters
+                    .rejected_frames
+                    .fetch_add(previous.unfinished_directions(), Ordering::Relaxed);
             }
             // A reused server ISN is still a new epoch when its SYN/ACK
             // acknowledges a different client SYN. Keeping only the server
@@ -2973,15 +3127,25 @@ impl TcpReassembly {
                     contiguous: 0,
                 });
                 replacement.peer_data_limit = Some(u32::MAX);
+                replacement.unpaired_dns_request = Some(DnsRequestFramer::new(first));
             }
             stream = Some(replacement);
         }
         let Some(mut stream) = stream else {
             if !syn
                 && packet.dst_port == DNS_PORT
-                && let Some(server) = self.flows.get_mut(&reverse)
+                && let Some(mut server) = self.remove(&reverse)
             {
-                server.observe_unpaired_dns_request(packet, captured_at);
+                let unfinished_request = server.observe_unpaired_dns_request(
+                    packet,
+                    captured_at,
+                    self.max_bytes.saturating_sub(self.allocated_bytes),
+                );
+                counters
+                    .rejected_frames
+                    .fetch_add(u64::from(unfinished_request), Ordering::Relaxed);
+                self.allocated_bytes += server.allocated_bytes();
+                self.flows.insert(reverse, server);
             }
             // Complete-packet fallback is only for genuinely unseen tuples.
             // Missing payload state may instead mean a known stream was closed,
@@ -3094,6 +3258,7 @@ impl TcpReassembly {
                 let before_fin = fin_sequence.wrapping_sub(segment.sequence);
                 before_fin > i32::MAX as u32 || before_fin < segment.payload.len() as u32
             });
+        let pending_request = stream.has_incomplete_request();
         let accepted = if unverified_ack || invalid_fin {
             stream.block();
             false
@@ -3147,6 +3312,13 @@ impl TcpReassembly {
             false
         };
         if !accepted || (fin && stream.has_incomplete_bytes()) {
+            counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        if (pending_request && stream.unpaired_dns_request.is_none())
+            || (fin && stream.has_incomplete_request())
+        {
+            // Blocking or retiring the response can also release an
+            // unfinished request in the other direction.
             counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
         }
         // The server can outlive the request buffer (half-close, expiry or
@@ -10636,6 +10808,321 @@ mod tests {
             );
             assert_eq!(messages.len(), usize::from(valid));
         }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_framer_tracks_split_pipelines_without_duplicate_questions() {
+        let mut first = dns_response_with_records("first.test", 1, &[]);
+        first[..4].copy_from_slice(&[0, 1, 1, 0]);
+        let mut second = dns_response_with_records("second.test", 1, &[]);
+        second[..4].copy_from_slice(&[0, 2, 1, 0]);
+        let bytes = frame_tcp_dns(&[&first, &second]);
+        for start in [1001u32, u32::MAX - 4] {
+            for cut in [1, 2, 9, first.len() + 2, bytes.len() - 1] {
+                let mut framing = DnsRequestFramer::new(start);
+                let mut transactions = DnsTransactions::default();
+                assert!(framing.accept(start, &bytes[..cut], 65537, &mut transactions));
+                assert!(framing.accept(start, &bytes[..cut], 65537, &mut transactions));
+                assert!(framing.accept(
+                    start.wrapping_add(cut as u32),
+                    &bytes[cut..],
+                    65537,
+                    &mut transactions,
+                ));
+                assert!(framing.buffer.is_empty());
+                let pending = transactions.questions.as_ref().unwrap();
+                assert_eq!(pending.len(), 2);
+                assert_eq!(pending[&1].as_ref().unwrap().name, "first.test");
+                assert_eq!(pending[&2].as_ref().unwrap().name, "second.test");
+                let mut unrelated = dns_response_with_records("different.test", 1, &[]);
+                unrelated[..2].copy_from_slice(&1u16.to_be_bytes());
+                assert!(!transactions.observe(&unrelated, true));
+                for request in [&second, &first] {
+                    let mut response = request.clone();
+                    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                    assert!(transactions.observe(&response, true));
+                }
+                assert!(transactions.questions.as_ref().unwrap().is_empty());
+                assert!(!framing.finish());
+                assert_eq!(framing.buffer.capacity(), 0);
+            }
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    fn unpaired_dns_test_capture(
+        client: FlowKey,
+        first: u32,
+        captured: SystemTime,
+        now: Instant,
+    ) -> TcpTestCapture {
+        let server = reverse_test_flow(client);
+        let mut capture = TcpTestCapture::new();
+        // An earlier resolver connection ends normally. The next connection's
+        // server handshake is captured, while its active-open SYN is absent.
+        capture.feed(server, (3000, 2001, 0x12), &[], captured, now);
+        capture.feed(server, (3001, 2001, 0x11), &[], captured, now);
+        capture.feed(server, (5000, first, 0x12), &[], captured, now);
+        assert!(
+            capture.streams.flows[&server]
+                .unpaired_dns_request
+                .is_some()
+        );
+        capture
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_requests_correlate_normal_pipelined_responses() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let mut responses = Vec::new();
+        let mut requests = Vec::new();
+        for (id, name) in [(1u16, "one.test"), (2, "two.test")] {
+            let mut request = dns_response_with_records(name, 1, &[]);
+            request[..2].copy_from_slice(&id.to_be_bytes());
+            request[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+            let mut response =
+                dns_response_with_records(name, 1, &[(name, 1, 120, vec![203, 0, 113, id as u8])]);
+            response[..2].copy_from_slice(&id.to_be_bytes());
+            requests.push(request);
+            responses.push(response);
+        }
+        let query = frame_tcp_dns(&[&requests[0], &requests[1]]);
+        let reply = frame_tcp_dns(&[&responses[1], &responses[0]]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for start in [1001u32, u32::MAX - 4] {
+            let mut capture = unpaired_dns_test_capture(client, start, captured, now);
+            for (offset, data) in [(0, &query[..1]), (1, &query[1..])] {
+                assert!(
+                    capture
+                        .feed(
+                            client,
+                            (start.wrapping_add(offset), 5001, 0x18),
+                            data,
+                            captured,
+                            now,
+                        )
+                        .is_empty()
+                );
+            }
+            let pending = &capture.streams.flows[&server].dns.questions;
+            assert_eq!(pending.as_ref().unwrap().len(), 2);
+            // The same SYN/ACK can be repeated without dropping questions.
+            capture.feed(server, (5000, start, 0x12), &[], captured, now);
+            let mut messages = Vec::new();
+            for (offset, data) in [(0, &reply[..9]), (9, &reply[9..])] {
+                messages.extend(capture.feed(
+                    server,
+                    (5001 + offset, start.wrapping_add(query.len() as u32), 0x18),
+                    data,
+                    captured,
+                    now,
+                ));
+            }
+            assert!(matches!(messages.as_slice(),
+                [PcapMsg::DnsMapping { hostname: first, .. }, PcapMsg::DnsMapping { hostname: second, .. }]
+                if first == "two.test" && second == "one.test"));
+            assert!(
+                capture.streams.flows[&server]
+                    .dns
+                    .questions
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
+            let before_finish = capture.counters.snapshot().rejected_frames;
+            capture.streams.finish(&capture.counters);
+            assert_eq!(capture.counters.snapshot().rejected_frames, before_finish);
+            assert_eq!(capture.streams.allocated_bytes, 0);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_request_fin_preserves_completed_questions() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let mut request = dns_response_with_records("half-close.test", 1, &[]);
+        request[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+        let query = frame_tcp_dns(&[&request]);
+        let response = frame_tcp_dns(&[&dns_response_with_records(
+            "half-close.test",
+            1,
+            &[("half-close.test", 1, 120, vec![203, 0, 113, 1])],
+        )]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let start = u32::MAX - 3;
+        let end = start.wrapping_add(query.len() as u32);
+        for early_fin in [true, false] {
+            let mut capture = unpaired_dns_test_capture(client, start, captured, now);
+            if early_fin {
+                capture.feed(client, (end, 5001, 0x11), &[], captured, now);
+            }
+            capture.feed(client, (start, 5001, 0x18), &query[..1], captured, now);
+            capture.feed(
+                client,
+                (
+                    start.wrapping_add(1),
+                    5001,
+                    if early_fin { 0x18 } else { 0x19 },
+                ),
+                &query[1..],
+                captured,
+                now,
+            );
+            let state = &capture.streams.flows[&server];
+            assert_eq!(state.unpaired_request_bytes(), 0);
+            assert_eq!(state.dns.questions.as_ref().unwrap().len(), 1);
+            let messages = capture.feed(
+                server,
+                (5001, end.wrapping_add(1), 0x18),
+                &response,
+                captured,
+                now,
+            );
+            assert!(
+                matches!(messages.as_slice(), [PcapMsg::DnsMapping { hostname, .. }]
+                if hostname == "half-close.test")
+            );
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_unbounded_request_progress_can_wrap_the_sequence_space() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let mut request = dns_response_with_records("long-session.test", 1, &[]);
+        request[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+        let query = frame_tcp_dns(&[&request]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = unpaired_dns_test_capture(client, 1001, captured, now);
+        let consumed = u32::MAX - 2;
+        let next = 1001u32.wrapping_add(consumed);
+        let state = capture.streams.flows.get_mut(&server).unwrap();
+        // Represent earlier fully consumed requests without allocating four
+        // GiB of fixtures. No FIN has been observed on this connection.
+        state.peer_ack_range.as_mut().unwrap().contiguous = consumed;
+        state.unpaired_dns_request.as_mut().unwrap().next_sequence = next;
+        capture.feed(client, (next, 5001, 0x18), &query, captured, now);
+        let state = &capture.streams.flows[&server];
+        assert!(
+            state
+                .unpaired_dns_request
+                .as_ref()
+                .unwrap()
+                .buffer
+                .is_empty()
+        );
+        let question = state.dns.questions.as_ref().unwrap()[&0x1234]
+            .as_ref()
+            .unwrap();
+        assert_eq!(question.name, "long-session.test");
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_request_and_response_retire_as_separate_directions() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let mut request = dns_response_with_records("pending.test", 1, &[]);
+        request[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+        let query = frame_tcp_dns(&[&request]);
+        let response = frame_tcp_dns(&[&dns_response_with_records("pending.test", 1, &[])]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        for retirement in ["finish", "expire", "reset", "fin", "replace", "evict"] {
+            let mut capture = unpaired_dns_test_capture(client, 1001, captured, now);
+            capture.feed(client, (1001, 5001, 0x18), &query[..5], captured, now);
+            capture.feed(server, (5001, 1006, 0x18), &response[..5], captured, now);
+            assert_eq!(capture.streams.flows[&server].unfinished_directions(), 2);
+            assert_eq!(capture.streams.allocated_bytes, 10);
+            let before = capture.counters.snapshot().rejected_frames;
+            match retirement {
+                "finish" => capture.streams.finish(&capture.counters),
+                "expire" => capture
+                    .streams
+                    .expire(now + TCP_REASSEMBLY_IDLE_TTL, &capture.counters),
+                "reset" => {
+                    capture.feed(server, (5006, 1006, 0x14), &[], captured, now);
+                }
+                "fin" => {
+                    capture.feed(server, (5006, 1006, 0x11), &[], captured, now);
+                }
+                "replace" => {
+                    capture.feed(server, (6000, 3001, 0x12), &[], captured, now);
+                }
+                _ => {
+                    capture.streams.max_flows = 1;
+                    capture.feed(
+                        FlowKey {
+                            local_port: 53001,
+                            ..client
+                        },
+                        (8000, 0, 0x02),
+                        &[],
+                        captured,
+                        now,
+                    );
+                }
+            }
+            assert_eq!(
+                capture.counters.snapshot().rejected_frames - before,
+                2,
+                "{retirement}"
+            );
+            assert_eq!(capture.streams.allocated_bytes, 0, "{retirement}");
+            capture.streams.finish(&capture.counters);
+            assert_eq!(capture.counters.snapshot().rejected_frames - before, 2);
+        }
+    }
+
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn unpaired_dns_framing_shares_byte_budget_and_never_guesses_a_restart() {
+        let client = flow("203.0.113.53".parse().unwrap(), 53, 53000);
+        let server = reverse_test_flow(client);
+        let mut request = dns_response_with_records("bounded-request.test", 1, &[]);
+        request[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+        let query = frame_tcp_dns(&[&request]);
+        let response = frame_tcp_dns(&[&dns_response_with_records("bounded-request.test", 1, &[])]);
+        let captured = SystemTime::now();
+        let now = Instant::now();
+        let mut capture = unpaired_dns_test_capture(client, 1001, captured, now);
+        capture.streams.max_bytes = 20;
+        capture.feed(client, (1001, 5001, 0x18), &query[..8], captured, now);
+        capture.feed(server, (5001, 1009, 0x18), &response[..4], captured, now);
+        capture.feed(client, (1009, 5005, 0x18), &query[8..16], captured, now);
+        assert_eq!(capture.streams.allocated_bytes, 20);
+        capture.feed(client, (1017, 5005, 0x18), &query[16..], captured, now);
+        assert_eq!(capture.streams.allocated_bytes, 4);
+        let request_state = capture.streams.flows[&server]
+            .unpaired_dns_request
+            .as_ref()
+            .unwrap();
+        assert!(!request_state.reading);
+        assert_eq!(request_state.buffer.capacity(), 0);
+        capture.streams.max_bytes = 65537;
+        capture.feed(
+            client,
+            (1001 + query.len() as u32, 5005, 0x18),
+            &query,
+            captured,
+            now,
+        );
+        assert!(capture.streams.flows[&server].dns.questions.is_none());
+        let before_finish = capture.counters.snapshot().rejected_frames;
+        capture.streams.finish(&capture.counters);
+        assert_eq!(
+            capture.counters.snapshot().rejected_frames - before_finish,
+            1
+        );
+        assert_eq!(capture.streams.allocated_bytes, 0);
     }
 
     #[cfg(feature = "pcap")]

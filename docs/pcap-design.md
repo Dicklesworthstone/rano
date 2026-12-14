@@ -92,7 +92,7 @@ response. Missing request bytes can leave the response unresolved.
 
 On ordered replacement connections the DNS transaction adds a second
 check when the client and server initial sequence numbers both repeat.
-Once the client stream supplies a complete standard question, each reply
+Once captured request bytes supply a complete standard question, each reply
 must echo an outstanding transaction ID, case-insensitive name, type and
 class. The check survives a delayed or repeated SYN/ACK and a subsequent
 client half-close. Replies may arrive in a different order than questions.
@@ -102,6 +102,21 @@ Concurrent reuse of an outstanding ID makes that ID ambiguous until the
 next connection. Each connection retains up to 64 question entries, each
 with at most 253 bytes of name data, separate from the wire-buffer budget.
 Ambiguous IDs and questions exceeding that limit count as rejections.
+
+When only the server SYN/ACK was captured for an ordered replacement
+connection, its acknowledged client position also anchors a bounded request
+framer. Contiguous request bytes can supply the same question checks without
+creating another directional stream. Split length prefixes, split bodies,
+coalesced queries and repeats of retained bytes are supported. A gap,
+inconsistent overlap or exhausted byte budget ends request framing for that
+connection. Later payload is not treated as a fresh message boundary.
+
+The request buffer shares the existing 4 MiB wire-buffer cap with response
+buffers and queued ranges. Incomplete request and response directions each
+count once when discarded by shutdown, idle expiry, closure, replacement or
+eviction. Completed questions survive request half-close. Request packets in
+this recovery path retain their existing SYN-less rejection accounting even
+when their bytes supply correlation evidence.
 
 First-epoch reordering, response-only captures and streams without a
 reassembled question retain their existing transport checks. Overlapping
