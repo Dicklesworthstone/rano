@@ -31,6 +31,11 @@ rano export --format csv --provider anthropic --provider openai
 rano export --format csv --domain "*.anthropic.com"
 rano export --format csv --domain "api.*"
 
+# Isolate a monitored root, primary owner or exact recorded episode
+rano export --format jsonl --run-id audit-session --root-pid 4100
+rano export --format csv --run-id audit-session --pid 4123
+rano export --format jsonl --observation-id 'audit-session:17'
+
 # Custom field selection
 rano export --format csv --fields ts,provider,remote_ip,domain
 
@@ -56,6 +61,9 @@ rano export --format jsonl -o /tmp/events.jsonl
 | `--run-id <id>` | Export specific session | - |
 | `--provider <name>` | Filter by provider (repeatable) | all |
 | `--domain <pattern>` | Filter by domain glob pattern (repeatable) | all |
+| `--pid <pid>` | Filter by recorded primary owner (repeatable) | all |
+| `--root-pid <pid>` | Filter by recorded monitored root (repeatable) | all |
+| `--observation-id <id>` | Filter by exact stored observation ID (repeatable) | all |
 | `--fields <list>` | Comma-separated field list | all fields |
 | `--no-header` | Omit header row (CSV only) | false |
 | `--alerts` | Select emitted alerts by alert time | false |
@@ -84,6 +92,29 @@ Provider filtering is case-insensitive. `--provider unknown` includes imported
 rows whose provider is SQL `NULL`, as well as the literal `unknown` label.
 Selected fields retain their stored values: a NULL provider remains omitted in
 JSONL or empty in CSV. Empty and custom labels do not match the unknown filter.
+
+### Process-tree and observation selection
+
+The three identity selectors have the same semantics as `rano report`.
+Repeated values within a selector match any value; different selectors,
+provider/domain filters and the selected run/time must all match. PIDs must be
+positive 32-bit integers; observation IDs are nonempty exact text with binary,
+case-sensitive comparison. Use the actual ID from a stored observation.
+
+`--pid` matches the stored primary owner, not every holder of a shared socket.
+`--root-pid` matches the recorded monitored root, including rows attributed to
+its children. Neither selector consults live processes or guesses from an
+ancestry path. PID reuse can select multiple recorded generations, so use a
+run/window or `--observation-id` to isolate the desired history. Associated alert
+rows follow the same selectors, and `--alerts` retains its receipt-time semantics.
+
+Selectors are applied even when their identity fields are omitted from
+`--fields`. Missing required archive columns fail before output; malformed or
+wrongly typed optional root metadata cannot create a match. Legacy exports
+without an identity selector preserve their existing behavior and missing-value
+representations. Strict validation still covers all sessions selected by run
+and time before publication: a PID/root/observation filter cannot hide missing
+rows or a failed receipt elsewhere in that scope.
 
 ### Alert export
 

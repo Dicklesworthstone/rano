@@ -87,6 +87,9 @@ rano report --sqlite /path/to/rano.sqlite --latest
 | `--run-id <id>` | Report on specific session | - |
 | `--since <ts>` | Start of time range (UTC or relative) | - |
 | `--until <ts>` | End of time range (UTC, exclusive) | no upper bound |
+| `--pid <pid>` | Select recorded primary owners (repeatable) | all |
+| `--root-pid <pid>` | Select recorded monitored roots and their attributed children (repeatable) | all |
+| `--observation-id <id>` | Select exact stored observation IDs (repeatable) | all |
 | `--json` | Output as JSON | false |
 | `--strict` | Require clean final observation and SQLite receipts and matching retained event counts for every selected session | false |
 | `--top <n>` | Limit top-N entries | 10 |
@@ -97,6 +100,42 @@ rano report --sqlite /path/to/rano.sqlite --latest
 - `--latest` and `--run-id` are mutually exclusive
 - `--since`/`--until` can combine with neither (aggregate mode), `--run-id`, or
   `--latest` (filter within the selected session)
+
+## Recorded Identity Selection
+
+`--pid`, `--root-pid` and `--observation-id` select stored events consistently
+with `rano export`. Repeated values within one selector are OR'd; different
+selectors and the run/time filters are AND'd. Numeric PIDs must be positive
+32-bit integers. Observation IDs are nonempty, case-sensitive exact text and
+may themselves look like a CLI flag when supplied as that flag's value.
+
+`--pid` uses the event's primary owner. It does not recursively inspect live
+processes or match additional shared socket holders. `--root-pid` uses the
+recorded monitored root in `ownership_json`, independently of optional ancestry
+capture. It does not infer a root from an ancestry display path. A PID selection
+includes all recorded generations of that PID within the selected runs/window;
+an observation ID isolates the recorded socket episode and its associated alerts.
+
+Summary counts, close durations, provider diversity, hourly bins, domain/IP
+rankings, ancestry openings, peer inventory and emitted-alert groups all use
+the event selection. Event-peak reconstruction uses the same identities before
+the start of the window to establish its opening balance. It never borrows an
+unselected process's earlier opens to explain a selected close.
+
+When selectors are present, JSON adds `meta.event_filters` with `pids`,
+`root_pids` and `observation_ids` arrays, and reports
+`meta.metric_scope="selected_events"`. Pretty output identifies the selection.
+Default output remains unchanged when no identity selector is requested.
+Session metadata, quality receipts and `alerts.session_totals` still cover the
+full sessions selected by run and time. Neither ordinary nor strict mode lets
+process filters conceal an unrelated failure in that same session scope.
+
+Requested selectors require their corresponding archive columns: `pid`,
+`ownership_json` or `observation_id`. Missing columns produce explicit errors;
+ordinary legacy reports without those selectors remain available. Root matches
+require valid object metadata containing an integer root PID. Missing, malformed,
+string, floating-point and boolean root identities do not match. Values are
+bound as SQL parameters rather than interpolated into query text.
 
 ## Time Range Semantics
 

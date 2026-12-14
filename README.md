@@ -643,6 +643,40 @@ rano report --sqlite /path/to/rano.sqlite  # Custom database
 rano report --latest --color always
 ```
 
+**Investigating one recorded process tree**
+
+Reports and exports accept the same identity selectors:
+
+```bash
+# All recorded children attributed to this monitored agent root
+rano report --run-id audit-session --root-pid 4100 --peers --alerts --json
+
+# One recorded primary socket owner
+rano export --run-id audit-session --pid 4123 --format jsonl
+
+# The opening, later alerts and close belonging to one exact observation
+rano export --run-id audit-session --observation-id 'audit-session:17' --format csv
+```
+
+Use the actual observation ID stored in the event or its `ownership_json`.
+`--pid` matches the stored primary owner; `--root-pid` matches the recorded
+monitored root, including its attributed children. These selectors inspect
+history, so they do not consult today's process tree or match every shared
+socket holder. A numeric PID can refer to several recorded process generations;
+choose a run/window or an exact observation ID when separating those matters.
+Repeat a selector to include any of its values. Different selector kinds and
+existing filters must all match. Observation IDs are case-sensitive exact text.
+
+Report event counts, durations, domains, peers, alerts and event peaks follow
+the selection. Peaks still include matching history before the window to
+establish its opening balance. JSON identifies the selected identities in
+`meta.event_filters` and uses `metric_scope="selected_events"`. Session metadata,
+quality receipts and session alert totals retain their full-session scope;
+`--strict` cannot hide a failed session by selecting a different process.
+Legacy archives remain readable, but requesting a selector whose identity
+column is absent returns an explicit error. Malformed or wrongly typed root
+metadata never establishes a root match.
+
 **Report sections**
 
 - **Observation and Persistence Quality**: failed sessions, unavailable final accounting, and full-session observation and SQLite loss totals

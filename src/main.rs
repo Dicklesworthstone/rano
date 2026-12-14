@@ -1327,6 +1327,7 @@ struct ReportArgs {
     run_id: Option<String>,
     since: Option<String>,
     until: Option<String>,
+    selection: HistorySelection,
     json: bool,
     strict: bool,
     alerts: bool,
@@ -1343,6 +1344,7 @@ impl Default for ReportArgs {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             json: false,
             strict: false,
             alerts: false,
@@ -1366,6 +1368,7 @@ struct ExportArgs {
     since: Option<String>,
     until: Option<String>,
     run_id: Option<String>,
+    selection: HistorySelection,
     providers: Vec<String>,
     domain_patterns: Vec<String>,
     fields: Option<Vec<String>>,
@@ -1383,6 +1386,7 @@ impl Default for ExportArgs {
             since: None,
             until: None,
             run_id: None,
+            selection: HistorySelection::default(),
             providers: Vec::new(),
             domain_patterns: Vec::new(),
             fields: None,
@@ -5492,23 +5496,20 @@ fn parse_sessions_args(argv: &[String]) -> Result<SessionsArgs, String> {
 }
 
 fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
-    for arg in argv {
-        if arg == "-h" || arg == "--help" {
-            print_report_help();
-            std::process::exit(0);
-        }
-        if arg == "-V" || arg == "--version" {
-            print_version();
-            std::process::exit(0);
-        }
-    }
-
     let mut args = ReportArgs::default();
 
     let mut i = 0;
     while i < argv.len() {
         let arg = &argv[i];
         match arg.as_str() {
+            "-h" | "--help" => {
+                print_report_help();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                print_version();
+                std::process::exit(0);
+            }
             "--sqlite" => {
                 i += 1;
                 let value = require_value(argv, i, "--sqlite")?;
@@ -5536,6 +5537,11 @@ fn parse_report_args(argv: &[String]) -> Result<ReportArgs, String> {
                 let value = require_value(argv, i, "--run-id")?;
                 args.run_id = Some(value.to_string());
                 i += 1;
+            }
+            "--pid" | "--root-pid" | "--observation-id" => {
+                let value = require_value(argv, i + 1, arg)?;
+                args.selection.push(arg, value)?;
+                i += 2;
             }
             "--since" => {
                 i += 1;
@@ -5668,17 +5674,6 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
 }
 
 fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
-    for arg in argv {
-        if arg == "-h" || arg == "--help" {
-            print_export_help();
-            std::process::exit(0);
-        }
-        if arg == "-V" || arg == "--version" {
-            print_version();
-            std::process::exit(0);
-        }
-    }
-
     let mut args = ExportArgs::default();
     let mut format_set = false;
 
@@ -5686,6 +5681,14 @@ fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
     while i < argv.len() {
         let arg = &argv[i];
         match arg.as_str() {
+            "-h" | "--help" => {
+                print_export_help();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                print_version();
+                std::process::exit(0);
+            }
             "--format" => {
                 i += 1;
                 let value = require_value(argv, i, "--format")?;
@@ -5716,6 +5719,11 @@ fn parse_export_args(argv: &[String]) -> Result<ExportArgs, String> {
                 let value = require_value(argv, i, "--run-id")?;
                 args.run_id = Some(value.to_string());
                 i += 1;
+            }
+            "--pid" | "--root-pid" | "--observation-id" => {
+                let value = require_value(argv, i + 1, arg)?;
+                args.selection.push(arg, value)?;
+                i += 2;
             }
             "--provider" => {
                 i += 1;
@@ -6649,6 +6657,9 @@ OPTIONS:\n\
   --alerts          Summarize stored emitted alerts by kind and severity\n\
   --peers           Rank TCP/UDP peer openings by provider and process name\n\
   --run-id <id>     Report on a session by run ID or name\n\
+  --pid <n>         Select recorded primary owner PID (repeatable)\n\
+  --root-pid <n>    Select recorded monitored-root PID (repeatable)\n\
+  --observation-id <id>  Select an exact recorded socket episode (repeatable)\n\
   --since <ts>      Start of time range (RFC3339, date, or relative like 1h/24h/7d)\n\
   --until <ts>      End of time range (RFC3339, exclusive)\n\
   --strict          Require clean final receipts and matching full-session row counts\n\
@@ -6658,8 +6669,14 @@ OPTIONS:\n\
   --no-color        Disable color output\n\
   -h, --help        Show this help\n\
   -V, --version     Show version\n\n\
+SELECTION:\n\
+  Repeated values of one selector are ORed; different selectors are ANDed.\n\
+  PIDs include all recorded generations in the chosen run/time scope.\n\
+  --pid selects the stored owner, without discovering descendants.\n\
+  Quality and session totals retain their full run/time scope.\n\n\
 EXAMPLES:\n\
   rano report --latest                # Most recent session\n\
+  rano report --latest --root-pid 1234 --peers --alerts\n\
   rano report --since 24h             # Last 24 hours\n\
   rano report --run-id xyz --json     # Specific session as JSON\n"
     );
@@ -6675,6 +6692,9 @@ OPTIONS:\n\
   --since <ts>      Start of time range (RFC3339, date, or relative like 1h/24h/7d)\n\
   --until <ts>      End of time range (RFC3339, exclusive)\n\
   --run-id <id>     Export specific session by run_id\n\
+  --pid <n>         Select recorded primary owner PID (repeatable)\n\
+  --root-pid <n>    Select recorded monitored-root PID (repeatable)\n\
+  --observation-id <id>  Select an exact recorded socket episode (repeatable)\n\
   --provider <name> Filter by provider (repeatable)\n\
   --domain <glob>   Filter by domain glob pattern (repeatable)\n\
   --fields <list>   Comma-separated field list override\n\
@@ -6689,8 +6709,14 @@ OPTIONS:\n\
   -o <path>         Shorthand for --output\n\
   -h, --help        Show this help\n\
   -V, --version     Show version\n\n\
+SELECTION:\n\
+  Repeated values of one selector are ORed; different selectors are ANDed.\n\
+  PIDs include all recorded generations in the chosen run/time scope.\n\
+  --pid selects the stored owner, without discovering descendants.\n\
+  Strict checks retain the full run/time scope before applying row filters.\n\n\
 EXAMPLES:\n\
   rano export --format csv\n\
+  rano export --format jsonl --run-id xyz --root-pid 1234\n\
   rano export --format jsonl --since 24h\n\
   rano export --alerts --format jsonl --since 24h --strict\n\
   rano export --format csv --fields ts,provider,remote_ip,domain\n"
@@ -13336,11 +13362,126 @@ fn run_config(args: ConfigArgs) -> i32 {
     }
 }
 
+/// Select recorded ownership, without consulting the current process table.
+/// PID selectors intentionally include every recorded generation in the chosen
+/// run/time scope; an observation ID identifies one sampled socket episode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HistorySelection {
+    pids: Vec<u32>,
+    root_pids: Vec<u32>,
+    observation_ids: Vec<String>,
+}
+
+impl HistorySelection {
+    fn push(&mut self, flag: &str, value: &str) -> Result<(), String> {
+        match flag {
+            "--pid" | "--root-pid" => {
+                let pid = value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then(|| value.parse::<u32>().ok())
+                    .flatten()
+                    .filter(|pid| *pid != 0)
+                    .ok_or_else(|| format!("{flag} must be an integer within 1..=4294967295"))?;
+                let values = if flag == "--pid" {
+                    &mut self.pids
+                } else {
+                    &mut self.root_pids
+                };
+                if !values.contains(&pid) {
+                    values.push(pid);
+                }
+            }
+            "--observation-id" => {
+                if value.trim().is_empty() {
+                    return Err("--observation-id must not be empty".to_string());
+                }
+                if !self.observation_ids.iter().any(|id| id == value) {
+                    self.observation_ids.push(value.to_string());
+                }
+            }
+            _ => return Err(format!("Unknown history selector: {flag}")),
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pids.is_empty() && self.root_pids.is_empty() && self.observation_ids.is_empty()
+    }
+
+    fn validate_schema(&self, conn: &Connection) -> Result<(), String> {
+        for (requested, column, flag) in [
+            (!self.pids.is_empty(), "pid", "--pid"),
+            (!self.root_pids.is_empty(), "ownership_json", "--root-pid"),
+            (
+                !self.observation_ids.is_empty(),
+                "observation_id",
+                "--observation-id",
+            ),
+        ] {
+            if requested && !column_exists(conn, "events", column)? {
+                return Err(format!(
+                    "Cannot select {flag}: archive has no events.{column} column"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&self, sql: &mut String, params: &mut Vec<String>) {
+        // CASE guards JSON extraction, including on imported archives. Text,
+        // real and boolean root values cannot masquerade as an integer PID.
+        let root = "CASE WHEN typeof(ownership_json)='text' AND json_valid(ownership_json) THEN \
+            CASE WHEN json_type(ownership_json,'$.root_pid')='integer' \
+            THEN json_extract(ownership_json,'$.root_pid') END END";
+        for (expression, pids) in [
+            ("CASE WHEN typeof(pid)='integer' THEN pid END", &self.pids),
+            (root, &self.root_pids),
+        ] {
+            if !pids.is_empty() {
+                sql.push_str(&format!(
+                    " AND ({expression}) IN ({})",
+                    vec!["CAST(? AS INTEGER)"; pids.len()].join(",")
+                ));
+                params.extend(pids.iter().map(ToString::to_string));
+            }
+        }
+        if !self.observation_ids.is_empty() {
+            sql.push_str(&format!(
+                " AND typeof(observation_id)='text' AND observation_id COLLATE BINARY IN ({})",
+                vec!["?"; self.observation_ids.len()].join(",")
+            ));
+            params.extend(self.observation_ids.iter().cloned());
+        }
+    }
+
+    fn json(&self) -> String {
+        let numeric = |values: &[u32]| {
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{{\"pids\":[{}],\"root_pids\":[{}],\"observation_ids\":[{}]}}",
+            numeric(&self.pids),
+            numeric(&self.root_pids),
+            self.observation_ids
+                .iter()
+                .map(|id| format!("\"{}\"", escape_json(id)))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
 #[derive(Clone)]
 struct ExportFilter {
     run_id: Option<String>,
     since: Option<String>,
     until: Option<String>,
+    selection: HistorySelection,
     providers: Vec<String>,
     domain_patterns: Vec<String>,
 }
@@ -13747,9 +13888,11 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
             .transpose()?,
         since,
         until,
+        selection: args.selection,
         providers,
         domain_patterns,
     };
+    filter.selection.validate_schema(conn)?;
 
     if args.alerts && !column_exists(conn, "events", "alert")? {
         return Err("Cannot export alerts: archive has no alert flags".to_string());
@@ -13764,6 +13907,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
                 run_id: filter.run_id.clone(),
                 since: filter.since.clone(),
                 until: filter.until.clone(),
+                selection: HistorySelection::default(),
             },
             true,
             receipt_times,
@@ -14145,6 +14289,7 @@ fn append_export_filters(
         sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
     }
+    filter.selection.append(sql, &mut params);
 
     if !filter.providers.is_empty() {
         let placeholders: Vec<&str> = filter.providers.iter().map(|_| "?").collect();
@@ -16584,7 +16729,9 @@ fn run_report(args: ReportArgs) -> Result<(), String> {
         run_id: run_id.clone(),
         since,
         until,
+        selection: args.selection,
     };
+    filter.selection.validate_schema(conn)?;
 
     let alerts = args
         .alerts
@@ -16640,6 +16787,7 @@ struct ReportFilter {
     run_id: Option<String>,
     since: Option<String>,
     until: Option<String>,
+    selection: HistorySelection,
 }
 
 impl ReportFilter {
@@ -16648,6 +16796,7 @@ impl ReportFilter {
             run_id: Some(run_id.to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         }
     }
 }
@@ -17017,9 +17166,17 @@ fn format_report_json(
     if let Some(ref until) = filter.until {
         out.push_str(&format!("    \"until\": \"{}\",\n", escape_json(until)));
     }
+    if !filter.selection.is_empty() {
+        out.push_str(&format!(
+            "    \"event_filters\": {},\n",
+            filter.selection.json()
+        ));
+    }
     out.push_str(&format!(
         "    \"metric_scope\": \"{}\",\n",
-        if filter.since.is_some() || filter.until.is_some() {
+        if !filter.selection.is_empty() {
+            "selected_events"
+        } else if filter.since.is_some() || filter.until.is_some() {
             "selected_window"
         } else {
             "selected_sessions"
@@ -17267,6 +17424,36 @@ fn output_report_pretty(
     );
     println!("{}", "=".repeat(60));
 
+    if !filter.selection.is_empty() {
+        println!("\nStored event selection");
+        for (label, pids) in [
+            ("Owner PIDs", &filter.selection.pids),
+            ("Monitored root PIDs", &filter.selection.root_pids),
+        ] {
+            if !pids.is_empty() {
+                println!(
+                    "  {label}: {}",
+                    pids.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        if !filter.selection.observation_ids.is_empty() {
+            println!(
+                "  Observation IDs: {}",
+                filter
+                    .selection
+                    .observation_ids
+                    .iter()
+                    .map(|id| display_text(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+
     // Time range (if provided)
     if filter.since.is_some() || filter.until.is_some() {
         let now_display = now_rfc3339();
@@ -17394,7 +17581,9 @@ fn output_report_pretty(
     );
     println!(
         "  Metrics: {} (session metadata covers the full session)",
-        if filter.since.is_some() || filter.until.is_some() {
+        if !filter.selection.is_empty() {
+            "selected events"
+        } else if filter.since.is_some() || filter.until.is_some() {
             "selected window"
         } else {
             "selected sessions"
@@ -17794,6 +17983,13 @@ struct HourlyActivity {
 const EVENT_FILTER_TIME: &str = "rano_utc(COALESCE(ts,''))";
 
 fn append_report_filter(sql: &mut String, params: &mut Vec<String>, filter: &ReportFilter) {
+    filter.selection.append(sql, params);
+    append_report_scope(sql, params, filter);
+}
+
+/// Session receipts describe every observation in their run. A lost row has
+/// no surviving owner or episode identity, so selection cannot narrow quality.
+fn append_report_scope(sql: &mut String, params: &mut Vec<String>, filter: &ReportFilter) {
     if let Some(run_id) = &filter.run_id {
         sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
@@ -18005,8 +18201,12 @@ fn query_report_alerts(conn: &Connection, filter: &ReportFilter) -> Result<Repor
         "NULL"
     };
     let mut sql = format!(
-        "WITH flagged AS (SELECT run_id,ts AS row_ts,{payload} AS alert_json FROM events WHERE alert=1),
-         details AS (SELECT run_id,row_ts,{ALERT_RECEIPT_TIME} AS emitted_at,
+        "WITH flagged AS (SELECT run_id,ts AS row_ts,{payload} AS alert_json FROM events WHERE alert=1"
+    );
+    let mut params = Vec::new();
+    filter.selection.append(&mut sql, &mut params);
+    sql.push_str(&format!(
+        "), details AS (SELECT run_id,row_ts,{ALERT_RECEIPT_TIME} AS emitted_at,
            CASE WHEN json_valid(alert_json) THEN CASE WHEN json_extract(alert_json,'$.type')='alert'
            THEN alert_json END END AS receipt FROM flagged),
          timed AS (SELECT run_id,COALESCE(emitted_at,row_ts) AS ts,emitted_at,
@@ -18014,9 +18214,8 @@ fn query_report_alerts(conn: &Connection, filter: &ReportFilter) -> Result<Repor
            CASE WHEN json_type(receipt,'$.severity')='text' THEN json_extract(receipt,'$.severity') ELSE 'unclassified' END AS severity
            FROM details)
          SELECT kind,severity,COUNT(*),COUNT(*) FILTER (WHERE emitted_at IS NULL) FROM timed WHERE 1=1"
-    );
-    let mut params = Vec::new();
-    append_report_filter(&mut sql, &mut params, filter);
+    ));
+    append_report_scope(&mut sql, &mut params, filter);
     sql.push_str(" GROUP BY kind,severity ORDER BY COUNT(*) DESC,kind,severity");
     let read_error = |err| format!("Failed to read stored alert summary: {err}");
     let mut stmt = conn.prepare(&sql).map_err(read_error)?;
@@ -18191,6 +18390,7 @@ fn query_observed_peak(
     let endpoint = report_endpoint_predicate(conn)?;
     let mut sql = format!("SELECT rano_report_utc(ts),run_id,event FROM events WHERE {endpoint}");
     let mut params = Vec::new();
+    filter.selection.append(&mut sql, &mut params);
     if let Some(run_id) = &filter.run_id {
         sql.push_str(" AND run_id = ? COLLATE BINARY");
         params.push(run_id.clone());
@@ -19004,7 +19204,7 @@ fn query_session_quality_with_alerts(
     let select_events = |sql: &mut String, params: &mut Vec<String>| {
         if include_receipt_times && (filter.since.is_some() || filter.until.is_some()) {
             sql.push_str(" AND ((1=1");
-            append_report_filter(sql, params, filter);
+            append_report_scope(sql, params, filter);
             sql.push_str(") OR (alert=1");
             if let Some(run_id) = &filter.run_id {
                 sql.push_str(" AND run_id = ? COLLATE BINARY");
@@ -19019,7 +19219,7 @@ fn query_session_quality_with_alerts(
             );
             sql.push_str("))");
         } else {
-            append_report_filter(sql, params, filter);
+            append_report_scope(sql, params, filter);
         }
     };
     let mut quality = ReportQuality::default();
@@ -24865,6 +25065,7 @@ mod tests {
             run_id: Some(hostile.to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let output = format_report_json(&conn, &filter, 10, true, true).unwrap();
         let escaped = escape_json(hostile);
@@ -25103,6 +25304,501 @@ mod tests {
     }
 
     #[test]
+    fn history_selection_parses_shared_flags_and_preserves_literal_ids() {
+        let options: Vec<String> = [
+            "--pid",
+            "11",
+            "--pid",
+            "12",
+            "--pid",
+            "11",
+            "--root-pid",
+            "100",
+            "--root-pid",
+            "200",
+            "--observation-id",
+            "One ",
+            "--observation-id",
+            "one",
+            "--observation-id",
+            "--help",
+            "--observation-id",
+            "--version",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let report = parse_report_args(&options).unwrap();
+        let mut export_options = vec!["--format".into(), "jsonl".into()];
+        export_options.extend(options);
+        let export = parse_export_args(&export_options).unwrap();
+        let expected = HistorySelection {
+            pids: vec![11, 12],
+            root_pids: vec![100, 200],
+            observation_ids: vec![
+                "One ".into(),
+                "one".into(),
+                "--help".into(),
+                "--version".into(),
+            ],
+        };
+        assert_eq!(report.selection, expected);
+        assert_eq!(export.selection, expected);
+        for flag in ["--pid", "--root-pid"] {
+            for value in [
+                "",
+                "0",
+                "-1",
+                "+1",
+                "1.0",
+                "1e2",
+                "4294967296",
+                " 1 ",
+                "1,2",
+                "--help",
+            ] {
+                let options = vec![flag.to_string(), value.to_string()];
+                assert!(parse_report_args(&options).is_err(), "{flag}={value:?}");
+                let mut export = vec!["--format".into(), "jsonl".into()];
+                export.extend(options);
+                assert!(parse_export_args(&export).is_err(), "{flag}={value:?}");
+            }
+            assert!(parse_report_args(&[flag.to_string()]).is_err());
+        }
+        for value in ["", " \t"] {
+            assert!(parse_report_args(&["--observation-id".into(), value.into()]).is_err());
+            assert!(
+                parse_export_args(&[
+                    "--format".into(),
+                    "jsonl".into(),
+                    "--observation-id".into(),
+                    value.into()
+                ])
+                .is_err()
+            );
+        }
+        let largest = parse_report_args(&[
+            "--pid".into(),
+            "4294967295".into(),
+            "--root-pid".into(),
+            "4294967295".into(),
+        ])
+        .unwrap();
+        assert_eq!(largest.selection.pids, [u32::MAX]);
+        assert_eq!(largest.selection.root_pids, [u32::MAX]);
+    }
+
+    #[test]
+    fn history_selection_rejects_untyped_roots_and_matches_binary_observations() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE events(id INTEGER PRIMARY KEY,pid,ownership_json,observation_id TEXT COLLATE NOCASE);
+               INSERT INTO events VALUES
+               (1,11,'{"root_pid":100,"owners":[{"pid":99},"bad",null]}','One'),
+               (2,12,'{"root_pid":100}','One'),
+               (3,11,'{"root_pid":200}','one'),
+               (4,11,'{"root_pid":100}','One '),
+               (5,11,'{"root_pid":"100"}','bad'),
+               (6,11,'{"root_pid":true}','bad'),
+               (7,11,'{"root_pid":100.0}','bad'),
+               (8,11,'{broken','bad'),
+               (9,'11','{"root_pid":100}','One'),
+               (10,11,CAST('{"root_pid":100}' AS BLOB),'bad'),
+               (11,11,'[{"root_pid":100}]','bad'),
+               (12,11,NULL,'bad'),
+               (13,4294967295,'{"root_pid":4294967295}','max');"#,
+        ).unwrap();
+        let selected = |selection: &HistorySelection| {
+            selection.validate_schema(&conn).unwrap();
+            let mut sql = "SELECT id FROM events WHERE 1=1".to_string();
+            let mut params = Vec::new();
+            selection.append(&mut sql, &mut params);
+            sql.push_str(" ORDER BY id");
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let mut selection = HistorySelection {
+            root_pids: vec![100],
+            ..Default::default()
+        };
+        assert_eq!(selected(&selection), [1, 2, 4, 9]);
+        selection.pids = vec![11, 12];
+        selection.observation_ids = vec!["One".into()];
+        assert_eq!(selected(&selection), [1, 2]);
+        selection.root_pids.push(200);
+        selection.observation_ids.push("one".into());
+        assert_eq!(selected(&selection), [1, 2, 3]);
+        selection.observation_ids = vec!["One ".into()];
+        assert_eq!(selected(&selection), [4]);
+        selection.pids = vec![99];
+        selection.observation_ids.clear();
+        assert!(
+            selected(&selection).is_empty(),
+            "secondary holders are not primary owners"
+        );
+        assert_eq!(
+            selected(&HistorySelection {
+                pids: vec![u32::MAX],
+                root_pids: vec![u32::MAX],
+                ..Default::default()
+            }),
+            [13]
+        );
+
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch("CREATE TABLE events(ts TEXT,event TEXT);")
+            .unwrap();
+        assert!(HistorySelection::default().validate_schema(&legacy).is_ok());
+        for (flag, column, value) in [
+            ("--pid", "pid", "11"),
+            ("--root-pid", "ownership_json", "100"),
+            ("--observation-id", "observation_id", "One"),
+        ] {
+            let mut selection = HistorySelection::default();
+            selection.push(flag, value).unwrap();
+            let error = selection.validate_schema(&legacy).unwrap_err();
+            assert!(error.contains(flag) && error.contains(column), "{error}");
+        }
+    }
+
+    fn history_selection_db() -> Connection {
+        let conn = setup_test_db();
+        conn.execute_batch(
+            r#"INSERT INTO sessions(run_id,start_ts,end_ts,connects,closes,alerts_emitted,alerts_suppressed) VALUES
+               ('one','2026-01-01','2026-01-01T02:00:00Z',3,3,3,4),
+               ('two','2026-01-01','2026-01-01T02:00:00Z',1,1,0,0);
+               INSERT INTO session_sqlite_outcomes VALUES ('one',9,9,0,0,0,0),('two',2,2,0,0,0,0);
+               INSERT INTO session_observation_outcomes VALUES ('one',3,0,0,0,NULL,NULL),('two',2,0,0,0,NULL,NULL);
+               INSERT INTO events(ts,run_id,event,provider,pid,comm,proto,remote_ip,remote_port,domain,ancestry_path,duration_ms,observation_id,ownership_json,alert) VALUES
+               ('2026-01-01T00:00:00Z','one','connect','openai',10,'worker','tcp','192.0.2.1',443,'a.test','init:1,worker:10',NULL,'Episode','{"root_pid":100,"start_time":"1"}',0),
+               ('2026-01-01T00:00:10Z','one','close','openai',10,'worker','tcp','192.0.2.1',443,'a.test','init:1,worker:10',10000,'Episode','{"root_pid":100,"start_time":"1"}',0),
+               ('2026-01-01T00:00:02Z','one','connect','anthropic',20,'worker','tcp','192.0.2.2',443,'b.test','init:1,worker:20',NULL,'episode','{"root_pid":100,"start_time":"1"}',0),
+               ('2026-01-01T00:00:06Z','one','close','anthropic',20,'worker','tcp','192.0.2.2',443,'b.test','init:1,worker:20',4000,'episode','{"root_pid":100,"start_time":"1"}',0),
+               ('2026-01-01T01:00:00Z','one','connect','google',10,'worker','tcp','192.0.2.3',443,'c.test','init:1,worker:10',NULL,'reused','{"root_pid":200,"start_time":"18446744073709551615"}',0),
+               ('2026-01-01T01:00:04Z','one','close','google',10,'worker','tcp','192.0.2.3',443,'c.test','init:1,worker:10',4000,'reused','{"root_pid":200,"start_time":"18446744073709551615"}',0),
+               ('2026-01-01T00:00:03Z','one','listen','openai',10,'worker','tcp','0.0.0.0',0,NULL,'init:1,worker:10',NULL,'local','{"root_pid":100,"socket_kind":"listener","remote_present":false}',0),
+               ('2026-01-01T00:00:08Z','one','close','openai',10,'worker','tcp','0.0.0.0',0,NULL,'init:1,worker:10',5000,'local','{"root_pid":100,"socket_kind":"listener","remote_present":false}',0),
+               ('2026-01-01T00:00:00Z','two','connect','openai',10,'worker','tcp','192.0.2.4',443,'d.test','other:2,worker:10',NULL,'Episode','{"root_pid":100}',0),
+               ('2026-01-01T00:00:12Z','two','close','openai',10,'worker','tcp','192.0.2.4',443,'d.test','other:2,worker:10',12000,'Episode','{"root_pid":100}',0);
+               UPDATE events SET alert=1,alert_json='{"type":"alert","ts":"2026-01-01T00:00:09Z","kind":"domain_match","severity":"critical","domain":"a.original.test","observation_id":"Episode"}'
+                 WHERE run_id='one' AND observation_id='Episode' AND event='connect';
+               UPDATE events SET alert=1,alert_json='{"type":"alert","ts":"2026-01-01T01:00:00Z","kind":"unknown_domain","severity":"warning","observation_id":"reused"}'
+                 WHERE run_id='one' AND observation_id='reused' AND event='connect';
+               INSERT INTO events(ts,run_id,event,provider,pid,comm,proto,remote_ip,remote_port,domain,observation_id,ownership_json,alert,alert_json)
+               VALUES ('2026-01-01T00:00:05Z','one','alert','anthropic',20,'worker','tcp','192.0.2.2',443,'b.test','episode','{"root_pid":100}',1,
+                 '{"type":"alert","ts":"2026-01-01T00:00:05Z","kind":"active_duration","severity":"warning","observation_id":"episode"}');"#,
+        ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn history_selection_filters_every_report_section_and_carries_window_peak() {
+        let conn = history_selection_db();
+        let mut filter = ReportFilter::session("one");
+        filter.selection.root_pids = vec![100];
+        filter.selection.validate_schema(&conn).unwrap();
+        let summary = query_summary(&conn, &filter).unwrap();
+        assert_eq!(
+            (summary.total_events, summary.connects, summary.closes),
+            (7, 2, 2)
+        );
+        assert_eq!(
+            (summary.peak_active, summary.duration_samples),
+            (Some(2), 2)
+        );
+        assert_eq!(
+            (summary.avg_duration_ms, summary.max_duration_ms),
+            (Some(7000.0), Some(10000))
+        );
+        let providers: BTreeMap<_, _> = query_providers(&conn, &filter)
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                (
+                    p.provider,
+                    (p.events, p.connects, p.closes, p.domains, p.ips),
+                )
+            })
+            .collect();
+        assert_eq!(
+            providers,
+            BTreeMap::from([
+                ("anthropic".to_string(), (3, 1, 1, 1, 1)),
+                ("openai".to_string(), (4, 1, 1, 1, 1)),
+            ])
+        );
+        let domains: Vec<_> = query_top_domains(&conn, &filter, 10)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.domain, d.events))
+            .collect();
+        assert_eq!(
+            domains,
+            [("a.test".to_string(), 2), ("b.test".to_string(), 2)]
+        );
+        let ips: Vec<_> = query_top_ips(&conn, &filter, 10)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.ip, p.events))
+            .collect();
+        assert_eq!(
+            ips,
+            [("192.0.2.1".to_string(), 2), ("192.0.2.2".to_string(), 2)]
+        );
+        let roots = query_ancestry_roots(&conn, &filter, 10, true).unwrap();
+        assert_eq!(
+            (roots.len(), roots[0].root.as_str(), roots[0].connects),
+            (1, "init", 2)
+        );
+        let (hours, unbucketed) = query_hourly_activity(&conn, &filter).unwrap();
+        assert_eq!((hours.len(), unbucketed), (1, 0));
+        assert_eq!(
+            hours[0].providers,
+            BTreeMap::from([("anthropic".to_string(), 3), ("openai".to_string(), 4)])
+        );
+        let peers = ReportPeers::query(&conn, &filter, 10).unwrap();
+        assert!(peers.available);
+        assert_eq!(
+            (peers.classified, peers.unclassified, peers.distinct_groups),
+            (2, 0, 2)
+        );
+        let alerts = query_report_alerts(&conn, &filter).unwrap();
+        assert_eq!((alerts.total, alerts.event_time_fallbacks), (2, 0));
+        let quality = query_session_quality_with_alerts(&conn, &filter, true, true).unwrap();
+        quality.require_clean("report").unwrap();
+        let json = super::format_report_json(
+            &conn,
+            &filter,
+            10,
+            true,
+            true,
+            &quality,
+            &ReportSections {
+                alerts: Some(alerts),
+                peers: Some(peers),
+            },
+        )
+        .unwrap();
+        let metadata: (String, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT json_extract(?1,'$.meta.metric_scope'),
+                    json_extract(?1,'$.meta.event_filters.root_pids[0]'),
+                    json_extract(?1,'$.summary.total_events'),
+                    json_extract(?1,'$.quality.sqlite.persisted'),
+                    json_extract(?1,'$.alerts.session_totals.emitted')",
+                [&json],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(metadata, ("selected_events".into(), 100, 7, 9, 3));
+
+        filter.since = Some("2026-01-01T00:00:05Z".into());
+        filter.until = Some("2026-01-01T00:00:08Z".into());
+        let summary = query_summary(&conn, &filter).unwrap();
+        assert_eq!(
+            (
+                summary.total_events,
+                summary.connects,
+                summary.closes,
+                summary.peak_active
+            ),
+            (2, 0, 1, Some(2))
+        );
+        assert_eq!(
+            ReportPeers::query(&conn, &filter, 10).unwrap().classified,
+            0
+        );
+        assert!(
+            query_ancestry_roots(&conn, &filter, 10, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(query_report_alerts(&conn, &filter).unwrap().total, 1);
+        filter.since = Some("2026-01-01T00:00:09Z".into());
+        filter.until = Some("2026-01-01T00:00:11Z".into());
+        assert_eq!(query_summary(&conn, &filter).unwrap().total_events, 1);
+        assert_eq!(
+            query_report_alerts(&conn, &filter).unwrap().total,
+            1,
+            "late receipt is selected by emission time"
+        );
+
+        filter.since = None;
+        filter.until = None;
+        filter.selection = HistorySelection {
+            pids: vec![10],
+            ..Default::default()
+        };
+        assert_eq!(
+            query_summary(&conn, &filter).unwrap().connects,
+            2,
+            "PID selection includes recorded generations"
+        );
+        filter.selection.observation_ids = vec!["Episode".into()];
+        assert_eq!(
+            query_summary(&conn, &filter).unwrap().connects,
+            1,
+            "episode selection isolates one generation"
+        );
+    }
+
+    #[test]
+    fn history_selection_exports_intersect_filters_and_keep_receipt_time_semantics() {
+        let conn = history_selection_db();
+        let mut filter = ExportFilter {
+            run_id: Some("one".into()),
+            since: None,
+            until: None,
+            selection: HistorySelection {
+                pids: vec![10, 20],
+                root_pids: vec![100],
+                observation_ids: vec!["Episode".into()],
+            },
+            providers: vec!["openai".into()],
+            domain_patterns: vec!["a.*".into()],
+        };
+        let (sql, params) =
+            build_export_query(&filter, &["event".into(), "ts".into(), "domain".into()]);
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "connect".into(),
+                    "2026-01-01T00:00:00Z".into(),
+                    "a.test".into()
+                ),
+                (
+                    "close".into(),
+                    "2026-01-01T00:00:10Z".into(),
+                    "a.test".into()
+                ),
+            ]
+        );
+        filter.since = Some("2026-01-01T00:00:09Z".into());
+        filter.until = Some("2026-01-01T00:00:10Z".into());
+        filter.domain_patterns = vec!["a.original.*".into()];
+        let fields = ["observation_id", "ts", "domain", "alert_ts"].map(String::from);
+        let projection = export_projection(&conn, &fields).unwrap();
+        let read_alerts = |filter: &ExportFilter| {
+            let (sql, params) = build_alert_export_query(&conn, filter, &projection, true).unwrap();
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            read_alerts(&filter),
+            [(
+                "Episode".into(),
+                "2026-01-01T00:00:00Z".into(),
+                "a.test".into(),
+                "2026-01-01T00:00:09Z".into()
+            )]
+        );
+        filter.selection.pids = vec![20];
+        assert!(
+            read_alerts(&filter).is_empty(),
+            "owner and episode selectors must both match"
+        );
+        filter.selection.pids = vec![10];
+        filter.providers = vec!["anthropic".into()];
+        assert!(
+            read_alerts(&filter).is_empty(),
+            "provider filtering still intersects identity selection"
+        );
+    }
+
+    #[test]
+    fn history_selection_never_narrows_quality_or_session_alert_totals() {
+        let conn = history_selection_db();
+        let mut filter = ReportFilter::session("one");
+        filter.selection = HistorySelection {
+            pids: vec![20],
+            root_pids: vec![100],
+            ..Default::default()
+        };
+        assert_eq!(query_summary(&conn, &filter).unwrap().total_events, 3);
+        assert_eq!(query_report_alerts(&conn, &filter).unwrap().total, 1);
+        let quality = query_session_quality_with_alerts(&conn, &filter, true, true).unwrap();
+        quality.require_clean("report").unwrap();
+        assert_eq!((quality.sqlite.observed, quality.sqlite.persisted), (9, 9));
+        let totals = quality.observation.alerts.unwrap();
+        assert_eq!((totals.emitted, totals.suppressed), (3, 4));
+        filter.selection.observation_ids = vec!["absent".into()];
+        assert_eq!(query_summary(&conn, &filter).unwrap().total_events, 0);
+        assert_eq!(
+            query_session_quality_with_alerts(&conn, &filter, true, true)
+                .unwrap()
+                .sqlite
+                .persisted,
+            9
+        );
+        conn.execute_batch(
+            "SAVEPOINT damaged;
+             UPDATE events SET alert_json='{}' WHERE run_id='one' AND observation_id='reused' AND alert=1;"
+        ).unwrap();
+        assert!(
+            query_session_quality_with_alerts(&conn, &filter, true, true).is_err(),
+            "unselected damaged receipts must still fail strict validation"
+        );
+        conn.execute_batch("ROLLBACK TO damaged; RELEASE damaged;")
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(run_id,start_ts,end_ts) VALUES ('lost','2026-01-01','2026-01-01T02:00:00Z');
+             INSERT INTO session_sqlite_outcomes VALUES ('lost',3,0,0,3,0,1);
+             INSERT INTO session_observation_outcomes VALUES ('lost',1,0,0,0,NULL,NULL);"
+        ).unwrap();
+        filter.run_id = None;
+        let quality = query_session_quality_with_alerts(&conn, &filter, true, true).unwrap();
+        assert_eq!(
+            (
+                quality.sessions,
+                quality.sqlite.observed,
+                quality.sqlite.persisted
+            ),
+            (3, 14, 11)
+        );
+        assert_eq!(quality.state(), "degraded");
+        assert!(
+            quality.require_clean("export").is_err(),
+            "a process filter cannot hide an eventless loss session"
+        );
+    }
+
+    #[test]
     fn validate_fields_rejects_unknown() {
         let fields = vec!["ts".to_string(), "nope".to_string()];
         assert!(validate_fields(&fields).is_err());
@@ -25149,6 +25845,7 @@ mod tests {
             run_id: Some("run-1".to_string()),
             since: Some("2026-01-01T00:00:00Z".to_string()),
             until: Some("2026-01-02T00:00:00Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let (sql, params) = build_summary_query(&filter, true, "event IN ('connect','close')");
         assert!(sql.contains("run_id = ?"));
@@ -25170,6 +25867,7 @@ mod tests {
             run_id: Some("run-2".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let (sql, params) = build_domains_query(&filter, 5, "event IN ('connect','close')", true);
         assert!(sql.contains("run_id = ?"));
@@ -25248,6 +25946,7 @@ mod tests {
             run_id: None,
             since: since.clone(),
             until: until.clone(),
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &filter).unwrap();
         assert_eq!((summary.total_events, summary.connects), (1, 1));
@@ -25255,6 +25954,7 @@ mod tests {
             run_id: None,
             since,
             until,
+            selection: HistorySelection::default(),
             providers: Vec::new(),
             domain_patterns: Vec::new(),
         };
@@ -25391,6 +26091,7 @@ mod tests {
             run_id: Some("test-run".to_string()),
             since: Some("2026-01-01T00:00:00.000000001Z".to_string()),
             until: Some("2026-01-01T00:00:00.000000003Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let result = query_summary(&conn, &filter).unwrap();
         assert_eq!(
@@ -25401,6 +26102,7 @@ mod tests {
             run_id: filter.run_id,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             providers: Vec::new(),
             domain_patterns: Vec::new(),
         };
@@ -25485,6 +26187,7 @@ mod tests {
             run_id: Some("test-run".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &filter).unwrap();
         assert_eq!(
@@ -25522,6 +26225,7 @@ mod tests {
             run_id: filter.run_id.clone(),
             since: Some("2026-01-01T01:00:02Z".to_string()),
             until: Some("2026-01-01T01:00:04Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &clipped).unwrap();
         assert_eq!(
@@ -25536,6 +26240,7 @@ mod tests {
             run_id: filter.run_id.clone(),
             since: Some("2026-01-01T00:59:59Z".to_string()),
             until: Some("2026-01-01T01:00:00Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &no_close).unwrap();
         assert_eq!(
@@ -25551,6 +26256,7 @@ mod tests {
             run_id: filter.run_id,
             since: Some("2026-01-01T01:00:00Z".to_string()),
             until: Some("2026-01-01T01:00:01Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &zero).unwrap();
         assert_eq!(
@@ -25616,6 +26322,7 @@ mod tests {
             run_id: Some("swapped".into()),
             since: Some("2026-01-02".into()),
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(query_summary(&conn, &filter).unwrap().peak_active, Some(2));
         for (run, expected) in [("swapped", Some(1)), ("empty", Some(0)), ("partial", None)] {
@@ -25630,6 +26337,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let quality = query_session_quality(&conn, &all, true).unwrap();
         assert_eq!(quality.sampled_peak_sessions, 2);
@@ -25673,6 +26381,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_observed_peak(&conn, &filter).unwrap(),
@@ -25689,6 +26398,7 @@ mod tests {
             run_id: Some("empty".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_observed_peak(&conn, &empty).unwrap(),
@@ -25704,6 +26414,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-02".to_string()),
             until: Some("2026-01-03".to_string()),
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_observed_peak(&conn, &window).unwrap(),
@@ -25734,6 +26445,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(query_observed_peak(&conn, &all).unwrap(), (Some(1), None));
     }
@@ -25753,6 +26465,7 @@ mod tests {
                 run_id: Some("run".into()),
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
                 providers: vec![],
                 domain_patterns: vec![],
             };
@@ -25771,6 +26484,7 @@ mod tests {
                 run_id: None,
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
             };
             let quality = query_session_quality(&conn, &all, true).unwrap();
             assert_eq!((quality.sessions, quality.unknown_sessions), (2, 2));
@@ -25805,6 +26519,7 @@ mod tests {
             run_id: Some("Run".into()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let quality = query_session_quality(&conn, &filter, true).unwrap();
         assert_eq!(
@@ -25854,6 +26569,7 @@ mod tests {
             run_id: Some("test-run".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_providers(&conn, &filter).unwrap()[0].provider,
@@ -25896,6 +26612,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_session_quality(&conn, &all, true)
@@ -25909,6 +26626,7 @@ mod tests {
                 run_id: None,
                 since: since.map(String::from),
                 until: until.map(String::from),
+                selection: HistorySelection::default(),
             };
             assert!(query_session_quality(&conn, &window, true).is_err());
             assert!(query_summary(&conn, &window).is_err());
@@ -25916,6 +26634,7 @@ mod tests {
                 run_id: None,
                 since: window.since.clone(),
                 until: window.until.clone(),
+                selection: HistorySelection::default(),
                 providers: vec![],
                 domain_patterns: vec![],
             };
@@ -25989,6 +26708,7 @@ mod tests {
             run_id: Some("selected".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let providers = query_providers(&conn, &filter).unwrap();
         assert_eq!(providers.len(), 5);
@@ -26051,6 +26771,7 @@ mod tests {
             run_id: filter.run_id,
             since: Some("2026-01-01T00:00:01Z".to_string()),
             until: Some("2026-01-01T01:00:00Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let providers = query_providers(&conn, &window).unwrap();
         let unknown = providers
@@ -27346,6 +28067,7 @@ mod tests {
             run_id: Some("test-run".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let domains = query_top_domains(&conn, &filter, 10).unwrap();
         assert_eq!(domains.len(), 1);
@@ -27430,6 +28152,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
         let state: Option<String> = conn
@@ -27482,6 +28205,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         for table in [
             "sessions",
@@ -27543,6 +28267,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-01T12:00:00Z".into()),
             until: None,
+            selection: HistorySelection::default(),
         };
         let quality = query_session_quality(&conn, &filter, true).unwrap();
         assert_eq!((quality.sessions, quality.sqlite.persisted), (2, 1));
@@ -27577,6 +28302,7 @@ mod tests {
             run_id: Some("archive".into()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_session_quality(&conn, &filter, true).unwrap().state(),
@@ -27619,6 +28345,7 @@ mod tests {
             run_id: Some("a".into()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert!(query_session_quality(&conn, &filter, true).is_ok());
         // The report, both SQLite views, and the domain comparison must
@@ -27655,6 +28382,7 @@ mod tests {
             run_id: filter.run_id.clone(),
             since: Some("2026-01-02".to_string()),
             until: None,
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &clipped).unwrap();
         assert_eq!(
@@ -27737,6 +28465,7 @@ mod tests {
             run_id: Some("a".into()),
             since: Some("2026-01-02".into()),
             until: None,
+            selection: HistorySelection::default(),
         };
         query_session_quality(&conn, &filter, true)
             .unwrap()
@@ -27796,6 +28525,7 @@ mod tests {
             run_id: Some("a".into()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         query_session_quality(&conn, &filter, true).unwrap();
         for change in [
@@ -27830,6 +28560,7 @@ mod tests {
             run_id: Some("a".into()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_session_quality(&conn, &filter, true)
@@ -27867,6 +28598,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let quality = query_report_quality(&conn, &filter).unwrap();
         assert_eq!(quality.state(), "degraded");
@@ -27946,6 +28678,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-01T12:00:00+02:00".to_string()),
             until: Some("2026-01-01T06:00:00-05:00".to_string()),
+            selection: HistorySelection::default(),
         };
         let quality = query_report_quality(&conn, &filter).unwrap();
         assert_eq!(quality.state(), "unknown");
@@ -27991,6 +28724,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_report_quality(&conn, &filter).unwrap().state(),
@@ -28047,6 +28781,7 @@ mod tests {
                     run_id: Some("skeletal".to_string()),
                     since: window.then(|| "2026-01-01T00:00:00Z".to_string()),
                     until: window.then(|| "2026-01-02T00:00:00Z".to_string()),
+                    selection: HistorySelection::default(),
                 };
                 let quality = query_report_quality(&conn, &filter).unwrap();
                 assert_eq!(quality.state(), "unknown");
@@ -28081,6 +28816,7 @@ mod tests {
                 run_id: None,
                 since: Some("2026-01-01".into()),
                 until: Some("2026-01-02".into()),
+                selection: HistorySelection::default(),
             },
         )
         .unwrap();
@@ -28111,6 +28847,7 @@ mod tests {
                 run_id: None,
                 since: Some(format!("2026-01-01T{since}")),
                 until: Some(format!("2026-01-01T{until}")),
+                selection: HistorySelection::default(),
             };
             let quality = query_report_quality(&conn, &filter).unwrap();
             assert_eq!(quality.sessions, u64::from(selected), "{since} .. {until}");
@@ -28140,6 +28877,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         assert_eq!(
             query_report_quality(&conn, &filter).unwrap().state(),
@@ -28245,6 +28983,7 @@ mod tests {
                 run_id: Some(ctx.run_id),
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
             };
             let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
             let observed: (i64, i64, i64, bool, String, bool) = conn
@@ -28333,6 +29072,7 @@ mod tests {
             run_id: Some(ctx.run_id),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
         let observation_type: String = conn
@@ -28376,6 +29116,7 @@ mod tests {
                 run_id: Some("unfinished".to_string()),
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
             };
             let report = format_report_json(&conn, &filter, 5, true, true).unwrap();
             let quality: (String, String, i64, i64) = conn
@@ -28497,6 +29238,7 @@ mod tests {
             run_id: Some(ctx.run_id),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         for corrupt in [
             "polls=-1",
@@ -28998,6 +29740,7 @@ mod tests {
             run_id: Some(ctx.run_id),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         query_session_quality(&history, &filter, true)
             .unwrap()
@@ -30687,6 +31430,7 @@ mod tests {
             run_id: Some("test-run".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             providers: Vec::new(),
             domain_patterns: Vec::new(),
         };
@@ -31934,6 +32678,7 @@ mod tests {
                 run_id: None,
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
             },
         )
         .unwrap();
@@ -32695,6 +33440,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             providers: vec![],
             domain_patterns: vec![],
         };
@@ -32711,6 +33457,7 @@ mod tests {
             run_id: Some("run-123".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             providers: vec![],
             domain_patterns: vec![],
         };
@@ -32726,6 +33473,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-20T00:00:00Z".to_string()),
             until: Some("2026-01-21T00:00:00Z".to_string()),
+            selection: HistorySelection::default(),
             providers: vec![],
             domain_patterns: vec![],
         };
@@ -32742,6 +33490,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             providers: vec!["anthropic".to_string(), "openai".to_string()],
             domain_patterns: vec![],
         };
@@ -32775,6 +33524,7 @@ mod tests {
             run_id: Some("selected".to_string()),
             since: Some("2026-01-01T00:00:00Z".to_string()),
             until: Some("2026-01-01T01:00:00Z".to_string()),
+            selection: HistorySelection::default(),
             providers: vec!["unknown".to_string()],
             domain_patterns: vec!["shared.*".to_string()],
         };
@@ -32827,6 +33577,7 @@ mod tests {
             run_id: None,
             since: None,
             until: None,
+            selection: HistorySelection::default(),
             providers: vec![],
             domain_patterns: vec!["*.example.com".to_string()],
         };
@@ -33705,6 +34456,7 @@ mod tests {
                 run_id: None,
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
             },
             10,
             true,
@@ -38180,6 +38932,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-02".into()),
             until: None,
+            selection: HistorySelection::default(),
         };
         let quality = query_session_quality_with_alerts(&conn, &filter, true, true).unwrap();
         quality.require_clean("report").unwrap();
@@ -38263,6 +39016,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-02".into()),
             until: Some("2026-01-03".into()),
+            selection: HistorySelection::default(),
         };
         let summary = query_report_alerts(&conn, &filter).unwrap();
         assert_eq!((summary.total, summary.event_time_fallbacks), (3, 1));
@@ -38369,6 +39123,7 @@ mod tests {
             run_id: None,
             since: Some("2026-01-02".into()),
             until: Some("2026-01-03".into()),
+            selection: HistorySelection::default(),
             providers: vec!["openai".into()],
             domain_patterns: vec![],
         };
@@ -38510,6 +39265,7 @@ mod tests {
             run_id: Some("mixed".to_string()),
             since: None,
             until: None,
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &filter).unwrap();
         assert_eq!(
@@ -38558,6 +39314,7 @@ mod tests {
             run_id: filter.run_id.clone(),
             since: Some("2026-01-01T00:00:03Z".to_string()),
             until: Some("2026-01-01T00:00:06Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &clipped).unwrap();
         assert_eq!(
@@ -38574,6 +39331,7 @@ mod tests {
             run_id: filter.run_id,
             since: Some("2026-01-01T00:00:03Z".to_string()),
             until: Some("2026-01-01T00:00:05Z".to_string()),
+            selection: HistorySelection::default(),
         };
         let summary = query_summary(&conn, &only_local).unwrap();
         assert_eq!(
@@ -38644,6 +39402,7 @@ mod tests {
                 run_id: Some("legacy".to_string()),
                 since: None,
                 until: None,
+                selection: HistorySelection::default(),
             },
         )
         .unwrap();

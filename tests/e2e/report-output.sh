@@ -12,6 +12,258 @@ if [ ! -x "${RANO_BIN}" ]; then
   e2e_fail "Compiled rano binary not found: ${RANO_BIN}"
 fi
 
+e2e_section "Recorded process-tree and observation drilldown"
+python3 - "${RANO_BIN}" "${TMP_DIR}" <<'PY'
+import csv
+import io
+import json
+import pathlib
+import sqlite3
+import subprocess
+import sys
+
+binary = str(pathlib.Path(sys.argv[1]).resolve())
+directory = pathlib.Path(sys.argv[2]) / "history-selection"
+directory.mkdir()
+database = directory / "history.sqlite"
+schema = """
+CREATE TABLE events (
+ id INTEGER PRIMARY KEY, ts TEXT NOT NULL, run_id TEXT,
+ observation_id TEXT, event TEXT NOT NULL, provider TEXT,
+ pid INTEGER, comm TEXT, cmdline TEXT, proto TEXT, local_ip TEXT,
+ local_port INTEGER, remote_ip TEXT, remote_port INTEGER, domain TEXT,
+ domain_source TEXT, ancestry_path TEXT, duration_ms INTEGER,
+ alert INTEGER, alert_json TEXT, ownership_json TEXT, retry_count INTEGER
+);
+CREATE TABLE sessions (
+ run_id TEXT PRIMARY KEY, start_ts TEXT, end_ts TEXT, host TEXT, user TEXT,
+ patterns TEXT, domain_mode TEXT, args TEXT, interval_ms INTEGER,
+ stats_interval_ms INTEGER, connects INTEGER, closes INTEGER,
+ sampled_peak_active INTEGER, alerts_emitted INTEGER, alerts_suppressed INTEGER
+);
+CREATE TABLE session_sqlite_outcomes (
+ run_id TEXT PRIMARY KEY, observed INTEGER, persisted INTEGER,
+ queue_lost INTEGER, write_lost INTEGER, metadata_lost INTEGER, failed INTEGER
+);
+CREATE TABLE session_observation_outcomes (
+ run_id TEXT PRIMARY KEY, polls INTEGER, incomplete_polls INTEGER,
+ observation_errors INTEGER, failed INTEGER, pcap_json TEXT, ptr_json TEXT
+);
+"""
+connection = sqlite3.connect(database)
+connection.executescript(schema)
+records = []
+
+def timestamp(second):
+    return f"2026-01-01T00:00:{second:02d}Z"
+
+def episode(run, observation, pid, start, root, root_start, opened, closed, alert_at=None):
+    ordinal = len(records) + 1
+    ownership = {
+        "observation_id": observation, "inode": str(1000 + ordinal),
+        "pid": pid, "start_time": str(start), "root_pid": root,
+        "root_start_time": str(root_start), "socket_kind": "endpoint",
+        "remote_present": True, "provider_origin": None,
+        "owners": [{"pid": pid, "start_time": str(start)}],
+    }
+    if observation == "obs-A":
+        ownership["owners"].append({"pid": 333, "start_time": "33"})
+    sequence = [(opened, "connect"), (closed, "close")]
+    if alert_at is not None:
+        sequence.append((alert_at, "alert"))
+    for second, event in sequence:
+        receipt = None
+        if event == "alert":
+            receipt = json.dumps({
+                "type": "alert", "kind": "domain_match", "severity": "warning",
+                "ts": timestamp(second), "domain": observation + ".test",
+                "observation_id": observation,
+            })
+        records.append({
+            "ts": timestamp(second), "run_id": run, "observation_id": observation,
+            "event": event, "provider": "anthropic", "pid": pid,
+            "comm": "python", "cmdline": "python worker.py", "proto": "tcp",
+            "local_ip": "127.0.0.1", "local_port": 40000 + ordinal,
+            "remote_ip": "192.0.2.1", "remote_port": 443,
+            "domain": observation + ".test", "domain_source": "sni",
+            "ancestry_path": f"init(1) > claude({root}) > python({pid})",
+            "duration_ms": (closed - opened) * 1000 if event == "close" else None,
+            "alert": int(event == "alert"), "alert_json": receipt,
+            "ownership_json": json.dumps(ownership), "retry_count": 0,
+        })
+
+# Identically named children, provider and peer, but different monitored roots.
+# The same owner/root PID is then reused with a different recorded generation.
+episode("run-one", "obs-A", 111, 11, 10, 1, 1, 10, 5)
+episode("run-one", "obs-B", 222, 22, 20, 2, 2, 8, 6)
+episode("run-one", "obs-C", 111, 111, 10, 99, 9, 14)
+episode("run-two", "obs-D", 444, 44, 40, 4, 3, 4)
+for record in records:
+    columns = ",".join(record)
+    connection.execute(
+        f"INSERT INTO events ({columns}) VALUES ({','.join('?' for _ in record)})",
+        tuple(record.values()),
+    )
+for run, count, connects, alerts, failed in [
+    ("run-one", 8, 3, 2, 0), ("run-two", 2, 1, 0, 1),
+]:
+    connection.execute(
+        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (run, timestamp(0), timestamp(20), "fixture", "fixture", "claude", "pcap",
+         "rano", 100, 1000, connects, connects, 2, alerts, 0),
+    )
+    connection.execute("INSERT INTO session_sqlite_outcomes VALUES (?,?,?,0,0,0,0)",
+                       (run, count, count))
+    connection.execute("INSERT INTO session_observation_outcomes VALUES (?,?,?,?,?,NULL,NULL)",
+                       (run, 5, failed, failed, failed))
+connection.commit()
+connection.close()
+invocation = 0
+
+def invoke(command, arguments, *, db=database, success=True):
+    global invocation
+    invocation += 1
+    result = subprocess.run(
+        [binary, command, "--sqlite", str(db), *arguments],
+        capture_output=True, text=True, timeout=20,
+    )
+    prefix = directory / f"{invocation:03d}-{command}"
+    prefix.with_suffix(".stdout").write_text(result.stdout)
+    prefix.with_suffix(".stderr").write_text(result.stderr)
+    prefix.with_suffix(".command.json").write_text(json.dumps(result.args))
+    assert (result.returncode == 0) == success, (result.args, result.returncode, result.stderr)
+    return result
+
+fields = "observation_id,event,pid,run_id,ownership_json,alert,alert_json"
+
+def export(arguments, *, db=database, format="jsonl"):
+    result = invoke("export", ["--format", format, "--fields", fields, *arguments], db=db)
+    if format == "csv":
+        return list(csv.DictReader(io.StringIO(result.stdout)))
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+def report(arguments, *, db=database):
+    return json.loads(invoke("report", ["--json", "--alerts", "--peers", *arguments], db=db).stdout)
+
+whole = report([])
+assert whole["summary"]["total_events"] == 10
+assert whole["quality"]["sessions"] == 2
+assert whole["quality"]["degraded_sessions"] == 1
+cases = [
+    (["--pid", "111"], {"obs-A", "obs-C"}, 5, 2, 1),
+    (["--root-pid", "10"], {"obs-A", "obs-C"}, 5, 2, 1),
+    (["--root-pid", "20"], {"obs-B"}, 3, 1, 1),
+    (["--pid", "111", "--pid", "222"], {"obs-A", "obs-B", "obs-C"}, 8, 3, 2),
+    (["--root-pid", "10", "--root-pid", "20"], {"obs-A", "obs-B", "obs-C"}, 8, 3, 2),
+    (["--observation-id", "obs-A"], {"obs-A"}, 3, 1, 1),
+    (["--observation-id", "obs-A", "--observation-id", "obs-B"], {"obs-A", "obs-B"}, 6, 2, 2),
+    (["--pid", "111", "--root-pid", "10", "--observation-id", "obs-A"], {"obs-A"}, 3, 1, 1),
+    (["--pid", "111", "--root-pid", "20"], set(), 0, 0, 0),
+    (["--pid", "333"], set(), 0, 0, 0),
+    (["--observation-id", "obs-a"], set(), 0, 0, 0),
+    (["--observation-id", "obs-A' OR 1=1--"], set(), 0, 0, 0),
+]
+for arguments, observations, count, connects, alerts in cases:
+    rows = export(arguments)
+    assert len(rows) == count, (arguments, rows)
+    assert {row["observation_id"] for row in rows} == observations
+    csv_rows = export(arguments, format="csv")
+    assert [(r["observation_id"], r["event"]) for r in csv_rows] == [
+        (r["observation_id"], r["event"]) for r in rows
+    ]
+    selected = report(arguments)
+    assert selected["summary"]["total_events"] == count, (arguments, selected)
+    assert selected["summary"]["connects"] == connects
+    assert selected["summary"]["closes"] == connects
+    assert selected["alerts"]["total"] == alerts
+    assert selected["peers"]["classified"] == connects
+    assert sum(p["events"] for p in selected["providers"]) == count
+    assert sum(sum(h["providers"].values()) for h in selected["hourly_activity"]) == count
+    assert sum(d["events"] for d in selected["top_domains"]) == 2 * connects
+    assert sum(ip["events"] for ip in selected["top_ips"]) == 2 * connects
+    assert sum(root["connects"] for root in selected["ancestry_roots"]) == connects
+    assert selected["meta"]["metric_scope"] == "selected_events"
+    assert selected["quality"] == whole["quality"], arguments
+    assert selected["alerts"]["session_totals"] == whole["alerts"]["session_totals"]
+    alert_rows = export(["--alerts", *arguments])
+    assert len(alert_rows) == alerts
+    assert all(json.loads(row["alert_json"])["observation_id"] == row["observation_id"]
+               for row in alert_rows)
+
+# History before the time window establishes the selected process's balance.
+window = ["--pid", "111", "--since", timestamp(4), "--until", timestamp(11)]
+selected = report(window)
+assert selected["summary"]["total_events"] == 3
+assert selected["summary"]["peak_active"] == 2, selected
+assert selected["summary"]["duration_samples"] == 1
+assert len(export(window)) == 3
+assert len(export(["--pid", "111", "--provider", "anthropic", "--domain", "obs-A.*"])) == 3
+assert not export(["--pid", "111", "--provider", "openai"])
+assert report(["--run-id", "run-two", "--pid", "111"])["summary"]["total_events"] == 0
+assert report(["--run-id", "run-one", "--pid", "111"])["session"]["connects"] == 3
+assert "111" in invoke("report", ["--no-color", "--pid", "111"]).stdout
+
+# A clean selected session remains usable, but process filters cannot hide a
+# different failed session in the same run/time selection or replace a file.
+report(["--run-id", "run-one", "--root-pid", "10", "--strict"])
+assert len(export(["--run-id", "run-one", "--root-pid", "10", "--strict"])) == 5
+destination = directory / "preserved-export.jsonl"
+destination.write_text("preserve this archive\n")
+for selector in (["--pid", "111"], ["--pid", "999999"], ["--root-pid", "10"]):
+    rejected = invoke("report", ["--json", "--strict", *selector], success=False)
+    assert not rejected.stdout and "strict" in rejected.stderr
+    rejected = invoke("export", ["--format", "jsonl", "--strict", "--output", str(destination), *selector], success=False)
+    assert not rejected.stdout and "strict" in rejected.stderr
+    assert destination.read_text() == "preserve this archive\n"
+
+# Imported malformed identity evidence never creates a monitored-root match.
+imports = directory / "imported.sqlite"
+conn = sqlite3.connect(imports)
+conn.executescript(schema)
+for index, value in enumerate([
+    '{"root_pid":10}', '{"root_pid":"10"}', '{"root_pid":10.0}',
+    '{"root_pid":true}', '{', 'null', '[10]',
+]):
+    conn.execute(
+        "INSERT INTO events(ts,run_id,observation_id,event,provider,pid,comm,proto,remote_ip,remote_port,domain,ownership_json) VALUES (?,?,?,'connect','anthropic',555,'python','tcp','192.0.2.1',443,'import.test',?)",
+        (timestamp(index), "imported", "--help" if index == 0 else f"import-{index}", value),
+    )
+conn.commit()
+conn.close()
+assert len(export(["--pid", "555"], db=imports)) == 7
+assert len(export(["--root-pid", "10"], db=imports)) == 1
+assert report(["--root-pid", "10"], db=imports)["summary"]["total_events"] == 1
+assert len(export(["--observation-id", "--help"], db=imports)) == 1
+assert report(["--observation-id", "--help"], db=imports)["summary"]["total_events"] == 1
+
+# Legacy archives retain their ordinary output. Requested unavailable identity
+# selectors fail explicitly instead of silently returning an empty selection.
+legacy = directory / "legacy.sqlite"
+conn = sqlite3.connect(legacy)
+conn.executescript("""
+CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,run_id TEXT,event TEXT,
+ provider TEXT,pid INTEGER,comm TEXT,proto TEXT,remote_ip TEXT,remote_port INTEGER,domain TEXT);
+INSERT INTO events VALUES(1,'2026-01-01T00:00:00Z','legacy','connect',
+ 'anthropic',111,'python','tcp','192.0.2.1',443,'legacy.test');
+""")
+conn.close()
+assert len(export(["--pid", "111"], db=legacy)) == 1
+assert report(["--pid", "111"], db=legacy)["summary"]["total_events"] == 1
+for arguments in (["--root-pid", "10"], ["--observation-id", "obs-A"]):
+    for command, base in [("report", ["--json"]), ("export", ["--format", "jsonl"])]:
+        result = invoke(command, [*base, *arguments], db=legacy, success=False)
+        assert not result.stdout and ("column" in result.stderr or "archive" in result.stderr)
+for arguments in (["--pid", "0"], ["--pid", "-1"], ["--pid", "bad"],
+                  ["--pid", "4294967296"], ["--root-pid", "0"],
+                  ["--observation-id", ""], ["--pid"]):
+    for command, base in [("report", ["--json"]), ("export", ["--format", "jsonl"])]:
+        assert not invoke(command, [*base, *arguments], success=False).stdout
+print(f"PASS: {invocation} real CLI process/root/observation selection checks; evidence={directory}")
+PY
+if [ "${RANO_HISTORY_SELECTION_ONLY:-0}" = "1" ]; then
+  exit 0
+fi
+
 DB_PATH="${TMP_DIR}/report.sqlite"
 
 sqlite3 "${DB_PATH}" <<'SQL'
