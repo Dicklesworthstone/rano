@@ -1601,6 +1601,23 @@ impl ConnInfo {
             .checked_duration_since(self.opened_monotonic)
             .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
     }
+
+    /// A retired scope can leave a live socket behind. Time only a consecutive
+    /// observation whose close or continued ownership is actually observable.
+    fn close_duration_ms(
+        &self,
+        observed_at: Instant,
+        poll: u64,
+        table_available: bool,
+        closure_observable: bool,
+        observed_continuation: bool,
+    ) -> Option<u64> {
+        (poll.checked_sub(self.last_observed_poll) == Some(1)
+            && table_available
+            && (closure_observable || observed_continuation))
+            .then(|| self.observed_duration_ms(observed_at))
+            .flatten()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4563,26 +4580,24 @@ fn main() {
                 let continuation = seen_sockets.get(&observed_socket_key(&key));
                 let socket_continues = continuation.is_some();
                 retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
-                // After a gap, the socket could have closed at any point
-                // since its last positive sample. Reconcile it once without
-                // counting recovery as a timed close or a burst of retries.
-                let close_in_sampled_interval = stats.polls - info.last_observed_poll == 1
-                    && !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6()))
-                    // An incomplete descriptor scan can end an attribution,
-                    // but cannot time that boundary for an unseen socket.
-                    && (!unobservable.contains(&key.process.pid) || continuation == Some(&true));
-                let duration_ms = if close_in_sampled_interval {
-                    info.observed_duration_ms(observed_monotonic)
-                } else {
-                    None
-                };
+                // A gap or lost selection can retire an attribution while
+                // its socket is still open. Only a measured close or positive
+                // continuation can supply the episode's elapsed-time sample.
+                let duration_ms = info.close_duration_ms(
+                    observed_monotonic,
+                    stats.polls,
+                    !incomplete_tables.contains(&(key.proto, key.local_ip.is_ipv6())),
+                    observable_closures.contains(&key.process)
+                        && !unobservable.contains(&key.process.pid),
+                    continuation == Some(&true),
+                );
 
                 let ts = now_rfc3339();
                 // A closed attribution episode is not a retry when the same
                 // sampled socket is still present under another owner/provider,
                 // or when a live process simply left the monitored scope.
                 let retry_warning = (key.socket_kind == SocketKind::Connection
-                    && close_in_sampled_interval
+                    && duration_ms.is_some()
                     && !socket_continues
                     && observable_closures.contains(&key.process))
                 .then(|| {
@@ -36120,6 +36135,92 @@ mod tests {
             &replacement,
             |_| true,
         ));
+    }
+
+    #[test]
+    fn scope_retirement_durations_require_a_close_or_positive_socket_continuation() {
+        let snapshot = topology_fixture(&[(30, 0, 100, "claude")]);
+        let process = snapshot.stat[&30].identity;
+        let (_, mut info) = alert_test_connection();
+        info.last_observed_poll = 40;
+        let observed_at = info.opened_monotonic + Duration::from_millis(250);
+        let empty = HashSet::new();
+        let selected = HashSet::from([30]);
+
+        // Pattern loss, exclusions and reparenting remove a live process from
+        // the scanned scope. Its elapsed age is known, but its close is not.
+        let out_of_scope = socket_close_is_observable(
+            process,
+            &empty,
+            &empty,
+            &snapshot,
+            |_| panic!("the live process remains in the topology snapshot"),
+        );
+        assert_eq!(info.observed_duration_ms(observed_at), Some(250));
+        let duration = info.close_duration_ms(observed_at, 41, true, out_of_scope, false);
+        assert_eq!(duration, None);
+        let alert = AlertConfig {
+            duration_threshold_ms: Some(100),
+            ..AlertConfig::default()
+        };
+        assert!(!would_trigger_duration_alert(&alert, duration));
+        // A verified co-owner can establish the end of the earlier ownership
+        // episode even when the original owner has left the monitored scope.
+        assert_eq!(
+            info.close_duration_ms(observed_at, 41, true, out_of_scope, true),
+            Some(250),
+        );
+
+        let descriptor_close = socket_close_is_observable(
+            process,
+            &selected,
+            &empty,
+            &snapshot,
+            |_| panic!("the selected process has readable identity and descriptors"),
+        );
+        let duration = info.close_duration_ms(observed_at, 41, true, descriptor_close, false);
+        assert_eq!(duration, Some(250));
+        assert!(would_trigger_duration_alert(&alert, duration));
+        let exited = socket_close_is_observable(
+            process,
+            &empty,
+            &empty,
+            &ProcessSnapshot::default(),
+            |_| false,
+        );
+        assert_eq!(
+            info.close_duration_ms(observed_at, 41, true, exited, false),
+            Some(250),
+        );
+    }
+
+    #[test]
+    fn close_duration_requires_consecutive_observations_and_available_table_evidence() {
+        let (_, mut info) = alert_test_connection();
+        info.last_observed_poll = 10;
+        let now = info.opened_monotonic + Duration::from_millis(750);
+        for (poll, table, closure, continuation, expected) in [
+            (11, true, true, false, Some(750)),
+            (11, true, false, true, Some(750)),
+            (11, true, false, false, None),
+            (11, false, true, false, None),
+            (11, false, true, true, None),
+            (12, true, true, false, None),
+            (12, true, false, true, None),
+            (10, true, true, true, None),
+            (9, true, true, true, None),
+        ] {
+            assert_eq!(
+                info.close_duration_ms(now, poll, table, closure, continuation),
+                expected,
+                "poll={poll}, table={table}, closure={closure}, continuation={continuation}",
+            );
+        }
+        assert_eq!(
+            info.close_duration_ms(info.opened_monotonic, 11, true, true, false),
+            Some(0),
+            "a measured zero duration must remain distinguishable from unavailable evidence",
+        );
     }
 
     #[test]

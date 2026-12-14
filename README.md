@@ -1037,6 +1037,12 @@ can still warn when an unrelated process makes the overall poll incomplete.
 Polling does not establish the socket's original creation time or continuous
 visibility between samples.
 
+A close-duration sample also requires evidence that the selected ownership ended
+between consecutive observations. When a live process leaves the selected scope,
+its retirement has no measured duration unless the socket is positively observed
+under continuing ownership. Scope loss alone cannot trigger a close-duration
+alert or contribute a duration sample to reports.
+
 The live rule can warn again after `--alert-cooldown-ms`; its cooldown applies
 separately to each endpoint episode. It is independent of the close-only
 `--alert-duration-ms` rule, so both can use different thresholds and produce
