@@ -16,6 +16,12 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Warn on new primary hostnames with `--alert-new-domain <session>`. Load a
+  strictly verified, fully attributed baseline and compare normalized hostname,
+  provider and process name independently of changing addresses or ports.
+  Delayed attribution preserves provenance and separate immutable alert receipts;
+  ambiguous DNS candidates cannot become primary hostname alerts.
+
 - Attribute inner TLS SNI through observed plaintext HTTP/1.x CONNECT tunnels on
   configured capture ports. Require a bounded, valid request and a successful
   response tied to the observed TCP handshake; preserve the inner ClientHello's

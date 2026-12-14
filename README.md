@@ -1005,6 +1005,9 @@ rano --alert-domain "*.evil.com" --alert-domain "*.malware.org"
 rano --sqlite team.sqlite --session-name approved-run
 rano --sqlite team.sqlite --alert-new-peer approved-run
 
+# Warn when this provider/process observes a hostname absent from a baseline
+rano --sqlite team.sqlite --pcap --alert-new-domain approved-run
+
 # Alert when concurrently observed endpoints reach 100
 rano --alert-max-connections 100
 
@@ -1036,6 +1039,7 @@ rano --alert-domain "*.suspicious.com" \
 |------|-------------|
 | `--alert-domain <pattern>` | Watch primary hostnames and retained DNS candidates with distinct alert kinds (repeatable glob) |
 | `--alert-new-peer <session>` | Warn on an opening absent for this provider and process name in a finalized run ID or unambiguous session name |
+| `--alert-new-domain <session>` | Warn on primary hostnames absent for this provider and process name in a fully attributed finalized session |
 | `--alert-max-connections <N>` | Alert when total active connections reach N (fires at >= N) |
 | `--alert-max-per-provider <N>` | Alert when any provider reaches N concurrently observed connections (fires at >= N) |
 | `--alert-duration-ms <N>` | Alert when an endpoint closes with duration greater than N ms |
@@ -1162,6 +1166,39 @@ Use comparable monitoring scopes. Polling can miss connections and accepted
 TCP clients can appear as peers. Different applications may share a process
 name, and different addresses can serve the same hostname. A warning
 describes a difference from recorded history and does not block traffic.
+
+### Watching for new hostnames
+
+`--alert-new-domain <session>` compares each primary attributed hostname with
+a fixed baseline from the `--sqlite` archive. The key is the hostname, provider
+and process name. ASCII letter case and a single trailing DNS root dot are
+normalized. IP addresses, ports, transport and PIDs are absent from the key:
+a known service moving to another CDN address stays known, while a new hostname
+on an existing IP can warn. Process/provider labels remain case-sensitive.
+
+The baseline must pass strict full-session receipt and retained-row checks.
+Every recorded endpoint opening must have a usable peer, a primary hostname
+and consistent SNI, DNS or PTR provenance metadata. Unresolved openings,
+unusable primary evidence, malformed metadata and older unmeasured baselines
+fail before a new log or session is opened. A healthy empty baseline is valid.
+Configuration files and presets use `alert_new_domain=approved-run`. `--no-sqlite` still reads that
+baseline; `--no-alerts` skips the lookup.
+
+Live unknown or candidate-only observations do not trigger this rule. A
+hostname arriving later can alert while the socket is held or during final
+reconciliation within its observed lifetime. Candidate DNS names are never
+promoted into primary attribution. An SNI alert retains socket-tuple evidence;
+DNS remains host-IP evidence and PTR remains reverse-IP evidence. This rule
+reports a change in those observed labels, not proof of an application request.
+
+Each changed primary key is checked once per socket observation, including
+with zero cooldown. A held socket whose process name changes also rechecks the
+key. Another observation uses the shared provider/process/hostname cooldown.
+JSON receipts have `kind="new_domain"`, `baseline_run_id`,
+`normalized_domain`, `baseline_scope="provider_process_hostname"` and the
+original `domain`/`domain_source`. Simultaneous watch-pattern, peer and duration
+alerts keep separate immutable receipts and participate in the same strict
+report/export accounting.
 
 ### Alert Output Format
 

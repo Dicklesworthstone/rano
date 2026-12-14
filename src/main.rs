@@ -758,6 +758,7 @@ fn apply_config_value(key: &str, value: &str, args: &mut MonitorArgs) -> Result<
             "redact_cmdline" => args.redact_cmdline = parse_redact_mode(value)?,
             "alert_domain" => push_list_value(&mut args.alert.domain_patterns, value),
             "alert_new_peer" => args.alert.new_peer_session = Some(value.to_string()),
+            "alert_new_domain" => args.alert.new_domain_session = Some(value.to_string()),
             "alert_max_connections" => {
                 let n = parse_u64(value, "alert_max_connections")?;
                 if n == 0 {
@@ -921,6 +922,8 @@ struct MonitorArgs {
 struct AlertConfig {
     /// Compare each observed peer opening with a finalized session.
     new_peer_session: Option<String>,
+    /// Compare primary hostnames with a finalized session, independent of IP/port.
+    new_domain_session: Option<String>,
     /// Glob patterns for domain matching (case-insensitive)
     domain_patterns: Vec<String>,
     /// Alert when total active connections exceed this
@@ -947,6 +950,7 @@ impl Default for AlertConfig {
     fn default() -> Self {
         Self {
             new_peer_session: None,
+            new_domain_session: None,
             domain_patterns: Vec::new(),
             max_connections: None,
             max_per_provider: None,
@@ -966,12 +970,23 @@ impl AlertConfig {
         self.new_peer_session.as_deref().filter(|_| !self.no_alerts)
     }
 
+    fn domain_reference(&self) -> Option<&str> {
+        self.new_domain_session
+            .as_deref()
+            .filter(|_| !self.no_alerts)
+    }
+
+    fn reads_baseline(&self) -> bool {
+        self.peer_reference().is_some() || self.domain_reference().is_some()
+    }
+
     fn is_enabled(&self) -> bool {
         if self.no_alerts {
             return false;
         }
         !self.domain_patterns.is_empty()
             || self.new_peer_session.is_some()
+            || self.new_domain_session.is_some()
             || self.max_connections.is_some()
             || self.max_per_provider.is_some()
             || self.duration_threshold_ms.is_some()
@@ -986,6 +1001,10 @@ enum AlertKind {
     NewPeer {
         baseline_run_id: String,
         peer: std::net::SocketAddr,
+    },
+    NewDomain {
+        baseline_run_id: String,
+        normalized_domain: String,
     },
     /// Domain matched a pattern
     DomainMatch { domain: String, pattern: String },
@@ -1039,6 +1058,7 @@ impl AlertSeverity {
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum AlertSignature {
     NewPeer(AttributedPeer),
+    NewDomain(AttributedDomain),
     DomainMatch {
         domain: String,
         pattern: String,
@@ -1073,6 +1093,12 @@ struct AlertState {
     /// Last fully inspected cache generation for each active observation.
     /// Retirement removes the entry; no per-socket candidate name list is kept.
     dns_candidates_reviewed: HashMap<String, u64>,
+    /// The immutable validated hostname baseline, loaded before monitoring.
+    domain_baseline: Option<DomainBaseline>,
+    /// Last primary hostname checked for each still-held observation. Repeated
+    /// provenance/owner updates are not new hostname observations, even with a
+    /// zero cooldown. Retirement releases these per-observation entries.
+    domains_reviewed: HashMap<String, AttributedDomain>,
     /// Total alerts triggered this session
     alert_count: u64,
     /// Alerts suppressed due to cooldown
@@ -3853,6 +3879,22 @@ fn main() {
             }
             std::process::exit(1);
         });
+    let domain_baseline = args
+        .alert
+        .domain_reference()
+        .map(|reference| DomainBaseline::load(Path::new(&args.sqlite_path), reference))
+        .transpose()
+        .unwrap_or_else(|error| {
+            let message = format!("--alert-new-domain: {error}");
+            monitor_eprintln!("error: {}", display_text(&message));
+            if args.json {
+                monitor_println!(
+                    "{{\"type\":\"error\",\"message\":\"{}\"}}",
+                    escape_json(&message)
+                );
+            }
+            std::process::exit(1);
+        });
     let (network_namespace, mut present_ipv6) = args
         .pid_netns
         .then(|| enter_pid_network_namespace(args.pids[0]))
@@ -3927,7 +3969,10 @@ fn main() {
     let mut active: HashMap<ConnKey, ConnInfo> = HashMap::new();
     let mut command_lines = CommandLinePool::default();
     let mut stats = Stats::default();
-    let mut alert_state = AlertState::default();
+    let mut alert_state = AlertState {
+        domain_baseline,
+        ..AlertState::default()
+    };
     let mut retry_tracker = RetryTracker::new(args.retry_threshold, args.retry_window_ms);
 
     let resolved_log_format = log_format_for_output(args.json, args.log_format);
@@ -4405,20 +4450,32 @@ fn main() {
                                 log_writer.as_ref(),
                             )
                         });
-                        conn_info.alert_recorded = domain_alert.is_some() || peer_alert.is_some();
-                        match (domain_alert, peer_alert) {
-                            (Some(first), Some(second)) => (
-                                Some(first),
-                                Some(socket_alert_row(&run_ctx.run_id, &key, conn_info, second)),
-                            ),
-                            (domain, peer) => (domain.or(peer), None),
-                        }
+                        let new_domain_alert = check_new_domain_alert(
+                            &args.alert,
+                            &mut alert_state,
+                            &key,
+                            conn_info,
+                            args.json,
+                            style,
+                            log_writer.as_ref(),
+                        );
+                        let mut receipts = [domain_alert, peer_alert, new_domain_alert]
+                            .into_iter()
+                            .flatten();
+                        let first = receipts.next();
+                        conn_info.alert_recorded = first.is_some();
+                        let additional = receipts
+                            .map(|receipt| {
+                                socket_alert_row(&run_ctx.run_id, &key, conn_info, receipt)
+                            })
+                            .collect::<Vec<_>>();
+                        (first, additional)
                     }
-                    _ => (None, None),
+                    _ => (None, Vec::new()),
                 };
 
                 if stats.sqlite_enabled {
-                    stats.sqlite_outcome.observed += 1 + u64::from(additional.is_some());
+                    stats.sqlite_outcome.observed += 1 + additional.len() as u64;
                 }
 
                 if let Some(writer) = sqlite_writer.as_ref() {
@@ -4441,13 +4498,18 @@ fn main() {
                         ownership_json: Some(ownership_json),
                         observation_id: Some(observation_id),
                     });
-                    if let Some(row) = additional {
+                    for row in additional {
                         writer.enqueue(row);
                     }
                 }
             } else if let Some(info) = active.get_mut(&key) {
                 info.last_seen = now;
                 info.last_observed_poll = stats.polls;
+                // An exec/name change can retain the same process generation,
+                // provider and socket while changing the hostname baseline key.
+                let domain_group_changed = kind == SocketKind::Connection
+                    && args.alert.domain_reference().is_some()
+                    && info.comm != meta.comm;
                 info.comm.clone_from(&meta.comm);
                 info.cmdline.clone_from(cmdline);
                 let evidence = (kind == SocketKind::Connection
@@ -4466,7 +4528,7 @@ fn main() {
                     refresh_held_socket(&key, info, owners, &entry.state, evidence, &mut stats);
                 info.ancestry = ancestry;
                 info.ancestry_path = ancestry_path;
-                if association_changed {
+                if association_changed || domain_group_changed {
                     publish_domain_correction(
                         &args,
                         &run_ctx.run_id,
@@ -4608,6 +4670,7 @@ fn main() {
                     log_writer.as_ref(),
                     sqlite_writer.as_ref(),
                 );
+                alert_state.domains_reviewed.remove(&info.observation_id);
                 let continuation = seen_sockets.get(&observed_socket_key(&key));
                 let socket_continues = continuation.is_some();
                 retire_socket_capture(&key, socket_continues, domain_cache.as_mut(), now);
@@ -5283,6 +5346,12 @@ fn apply_monitor_cli(argv: &[String], mut args: MonitorArgs) -> Result<MonitorAr
                 i += 1;
                 let value = require_value(argv, i, "--alert-new-peer")?;
                 apply_config_value("alert_new_peer", value, &mut args)?;
+                i += 1;
+            }
+            "--alert-new-domain" => {
+                i += 1;
+                let value = require_value(argv, i, "--alert-new-domain")?;
+                apply_config_value("alert_new_domain", value, &mut args)?;
                 i += 1;
             }
             "--alert-max-connections" => {
@@ -6638,6 +6707,7 @@ OPTIONS:\n\
 ALERT OPTIONS:\n\
   --alert-domain <pattern>       Alert on domains matching glob pattern (repeatable)\n\
   --alert-new-peer <session>     Warn on peers absent for this provider and process in a finalized session\n\
+  --alert-new-domain <session>   Warn on primary hostnames absent for this provider and process\n\
   --alert-max-connections <n>    Alert when total active connections reach N\n\
   --alert-max-per-provider <n>   Alert when any provider reaches N connections\n\
   --alert-duration-ms <ms>       Alert when a connection closes after N ms\n\
@@ -7299,6 +7369,17 @@ fn format_json_alert(
                 peer.port()
             ),
         ),
+        AlertKind::NewDomain {
+            baseline_run_id,
+            normalized_domain,
+        } => (
+            "new_domain",
+            format!(
+                r#","baseline_run_id":"{}","normalized_domain":"{}","baseline_scope":"provider_process_hostname""#,
+                escape_json(baseline_run_id),
+                escape_json(normalized_domain)
+            ),
+        ),
         AlertKind::DomainMatch { domain, pattern } => (
             "domain_match",
             format!(
@@ -7450,6 +7531,18 @@ fn format_pretty_alert(
         } => format!(
             "new_peer | {} absent for provider={} and this process name in session {}",
             peer,
+            conn_info.map_or("unknown", |info| info.provider.label()),
+            display_text(baseline_run_id)
+        ),
+        AlertKind::NewDomain {
+            baseline_run_id,
+            normalized_domain,
+        } => format!(
+            "new_domain | {} [{}] absent for provider={} and this process name in session {}",
+            display_text(normalized_domain),
+            conn_info
+                .and_then(|info| info.domain_source.as_deref())
+                .unwrap_or("unknown"),
             conn_info.map_or("unknown", |info| info.provider.label()),
             display_text(baseline_run_id)
         ),
@@ -7706,6 +7799,55 @@ fn publish_pending_unknown_alert(
             writer.enqueue(row);
         }
     }
+}
+
+/// A primary hostname is checked once per observed change. Merely updating
+/// owners, capture timestamps or candidate metadata cannot re-emit it, including
+/// at retirement with a zero cooldown. A different socket observation still
+/// consults the shared provider/process/hostname cooldown.
+fn check_new_domain_alert(
+    config: &AlertConfig,
+    state: &mut AlertState,
+    key: &ConnKey,
+    info: &ConnInfo,
+    json_mode: bool,
+    style: OutputStyle,
+    log_writer: Option<&Arc<LogWriter>>,
+) -> Option<AlertReceipt> {
+    config.domain_reference()?;
+    let baseline = state.domain_baseline.as_ref()?;
+    let domain = observed_primary_domain(key, info)?;
+    if state.domains_reviewed.get(&info.observation_id) == Some(&domain) {
+        return None;
+    }
+    state
+        .domains_reviewed
+        .insert(info.observation_id.clone(), domain.clone());
+    if baseline.domains.contains(&domain) {
+        return None;
+    }
+    let baseline_run_id = baseline.run_id.clone();
+    let normalized_domain = domain.hostname.clone();
+    if !should_emit_alert(
+        state,
+        &AlertSignature::NewDomain(domain),
+        config.cooldown_ms,
+    ) {
+        return None;
+    }
+    Some(emit_alert(
+        &AlertKind::NewDomain {
+            baseline_run_id,
+            normalized_domain,
+        },
+        AlertSeverity::Warning,
+        Some(key),
+        Some(info),
+        config.bell,
+        json_mode,
+        style,
+        log_writer,
+    ))
 }
 
 /// Inspect every retained DNS answer, not just the eight names sampled in
@@ -9184,7 +9326,7 @@ fn validate_monitor_log_destination(
             .map_err(|error| format!("cannot identify offline pcap input: {error}"))?;
         validate_monitor_log_paths(args, path, opened, &[input], "offline pcap input")?;
     }
-    if (args.no_sqlite && args.alert.peer_reference().is_none())
+    if (args.no_sqlite && !args.alert.reads_baseline())
         || args.sqlite_path.is_empty()
         || args.sqlite_path == ":memory:"
     {
@@ -9235,7 +9377,7 @@ fn sqlite_artifact_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
 /// Opening a SQLite archive can truncate or unlink its journal files even if
 /// the capture is already open for reading. Check before starting either sink.
 fn validate_capture_database(args: &MonitorArgs, input: &Path) -> Result<(), String> {
-    if (args.no_sqlite && args.alert.peer_reference().is_none())
+    if (args.no_sqlite && !args.alert.reads_baseline())
         || args.sqlite_path.is_empty()
         || args.sqlite_path == ":memory:"
     {
@@ -12079,6 +12221,7 @@ fn finish_domain_observations(
             log_writer,
             sqlite_writer,
         );
+        alert_state.domains_reviewed.remove(&info.observation_id);
     }
 }
 
@@ -12162,13 +12305,27 @@ fn publish_domain_correction(
         style,
         log_writer,
     );
-    let (update, alert_row) = domain_update_with_alert(run_id, key, info, alert);
-    if stats.sqlite_enabled && alert_row.is_some() {
-        stats.sqlite_outcome.observed += 1;
+    let new_domain_alert = check_new_domain_alert(
+        &args.alert,
+        alert_state,
+        key,
+        info,
+        args.json,
+        style,
+        log_writer,
+    );
+    let mut receipts = [alert, new_domain_alert].into_iter().flatten();
+    let (update, first_row) = domain_update_with_alert(run_id, key, info, receipts.next());
+    let additional = first_row
+        .into_iter()
+        .chain(receipts.map(|receipt| socket_alert_row(run_id, key, info, receipt)))
+        .collect::<Vec<_>>();
+    if stats.sqlite_enabled {
+        stats.sqlite_outcome.observed += additional.len() as u64;
     }
     if let Some(writer) = sqlite_writer {
         writer.correct_domain(update);
-        if let Some(row) = alert_row {
+        for row in additional {
             writer.enqueue(row);
         }
     }
@@ -13772,6 +13929,10 @@ fn effective_config_values(args: &MonitorArgs) -> BTreeMap<&'static str, String>
             optional(args.alert.new_peer_session.clone()),
         ),
         (
+            "alert_new_domain",
+            optional(args.alert.new_domain_session.clone()),
+        ),
+        (
             "alert_domain",
             config_json_list(&args.alert.domain_patterns),
         ),
@@ -15332,6 +15493,174 @@ struct AttributedPeer {
 struct PeerBaseline {
     run_id: String,
     peers: HashSet<AttributedPeer>,
+}
+
+/// Hostnames are compared by the same stable process labels as peer baselines.
+/// Addresses, ports and transport are deliberately absent: CDN routing and
+/// moving a service between TCP/UDP endpoints do not invent a new hostname.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AttributedDomain {
+    hostname: String,
+    provider: String,
+    comm: String,
+}
+
+#[derive(Debug)]
+struct DomainBaseline {
+    run_id: String,
+    domains: HashSet<AttributedDomain>,
+}
+
+fn normalize_baseline_hostname(raw: &str) -> Option<String> {
+    let hostname = raw.strip_suffix('.').unwrap_or(raw);
+    if hostname.is_empty()
+        || hostname.len() > 253
+        || !hostname.is_ascii()
+        || hostname.eq_ignore_ascii_case("unknown")
+        || hostname.parse::<IpAddr>().is_ok()
+        || hostname.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+    {
+        return None;
+    }
+    Some(hostname.to_ascii_lowercase())
+}
+
+fn observed_primary_domain(key: &ConnKey, info: &ConnInfo) -> Option<AttributedDomain> {
+    if key.socket_kind != SocketKind::Connection
+        || key.remote_ip.to_canonical().is_unspecified()
+        || key.remote_port == 0
+    {
+        return None;
+    }
+    let evidence = &info.domain_evidence;
+    let source = evidence.source?;
+    if info.domain_source.as_deref() != Some(source.label()) || info.domain != evidence.hostname {
+        return None;
+    }
+    let usable = match source {
+        pcap_capture::DomainSource::Sni => {
+            key.proto == Proto::Tcp && evidence.scope == "socket-tuple" && !evidence.sni_ambiguous
+        }
+        pcap_capture::DomainSource::Dns => {
+            evidence.scope == "host-ip"
+                && evidence.dns_candidate_count == 1
+                && !evidence.dns_incomplete
+        }
+        pcap_capture::DomainSource::Ptr => evidence.scope == "reverse-ip",
+    };
+    if !usable {
+        return None;
+    }
+    Some(AttributedDomain {
+        hostname: normalize_baseline_hostname(info.domain.as_deref()?)?,
+        provider: info.provider.label().to_string(),
+        comm: if info.comm.is_empty() {
+            "unknown".to_string()
+        } else {
+            info.comm.clone()
+        },
+    })
+}
+
+impl DomainBaseline {
+    /// Read once, before opening output sinks. Strict receipt verification and
+    /// hostname coverage use the same read-only snapshot; no poll reads SQLite
+    /// or learns new baseline entries from the run currently being monitored.
+    fn load(path: &Path, reference: &str) -> Result<Self, String> {
+        let mut conn = open_history(path)?;
+        let snapshot = conn.transaction().map_err(|error| error.to_string())?;
+        let run_id = resolve_session_reference(&snapshot, reference)?;
+        let quality = query_session_quality(&snapshot, &ReportFilter::session(&run_id), true)?;
+        if !clean_single_session(&quality) {
+            return Err(format!(
+                "baseline session '{run_id}' has quality={}. Select a finalized session with \
+                 both observation and SQLite receipts and no recorded failures",
+                quality.state()
+            ));
+        }
+        for column in [
+            "proto",
+            "remote_ip",
+            "remote_port",
+            "domain",
+            "domain_source",
+            "provider",
+            "comm",
+            "ownership_json",
+        ] {
+            if !column_exists(&snapshot, "events", column)? {
+                return Err(format!(
+                    "baseline lacks primary-hostname evidence column events.{column}"
+                ));
+            }
+        }
+        let endpoint = endpoint_event_predicate(true, true, true);
+        // A source label alone cannot promote contradictory or absent evidence.
+        // In particular, DNS candidate names are not an allowlist for a flow.
+        let sql = format!(
+            "SELECT domain,domain_source,COALESCE(provider,'unknown') COLLATE BINARY,\
+             COALESCE(NULLIF(comm COLLATE BINARY,''),'unknown') COLLATE BINARY,\
+             proto,remote_ip,remote_port,COALESCE(({endpoint}),0),\
+             CASE WHEN json_valid(ownership_json) \
+                 AND json_type(ownership_json)='object' \
+                 AND json_type(ownership_json,'$.domain_evidence')='object' \
+             THEN CASE domain_source COLLATE BINARY \
+                 WHEN 'sni' THEN json_extract(ownership_json,'$.domain_evidence.scope')='socket-tuple' \
+                     AND json_type(ownership_json,'$.domain_evidence.sni_ambiguous')='false' \
+                 WHEN 'dns' THEN json_extract(ownership_json,'$.domain_evidence.scope')='host-ip' \
+                     AND json_type(ownership_json,'$.domain_evidence.dns_ambiguous')='false' \
+                     AND json_type(ownership_json,'$.domain_evidence.dns_incomplete')='false' \
+                     AND json_type(ownership_json,'$.domain_evidence.dns_candidate_count')='integer' \
+                     AND json_extract(ownership_json,'$.domain_evidence.dns_candidate_count')=1 \
+                 WHEN 'ptr' THEN json_extract(ownership_json,'$.domain_evidence.scope')='reverse-ip' \
+                 ELSE 0 END \
+             ELSE 0 END \
+             FROM events WHERE run_id=?1 COLLATE BINARY AND event='connect' COLLATE BINARY"
+        );
+        let read_error = |error| format!("Failed to read baseline hostnames: {error}");
+        let mut statement = snapshot.prepare(&sql).map_err(read_error)?;
+        let mut rows = statement.query([&run_id]).map_err(read_error)?;
+        let mut domains = HashSet::new();
+        while let Some(row) = rows.next().map_err(read_error)? {
+            let domain: Option<String> = row.get(0).map_err(read_error)?;
+            let hostname = domain.as_deref().and_then(normalize_baseline_hostname);
+            let source: Option<String> = row.get(1).map_err(read_error)?;
+            let peer = remote_endpoint_key(
+                row.get_ref(4).map_err(read_error)?,
+                row.get_ref(5).map_err(read_error)?,
+                row.get_ref(6).map_err(read_error)?,
+            );
+            if hostname.is_none()
+                || peer.is_none()
+                || !row.get::<_, bool>(7).map_err(read_error)?
+                || !row
+                    .get::<_, Option<bool>>(8)
+                    .map_err(read_error)?
+                    .unwrap_or(false)
+                || (source.as_deref() == Some("sni")
+                    && peer.as_ref().is_some_and(|(proto, _)| *proto != "tcp"))
+            {
+                return Err(format!(
+                    "baseline session '{run_id}' contains an opening without a usable primary \
+                     hostname and peer; choose a fully attributed baseline"
+                ));
+            }
+            domains.insert(AttributedDomain {
+                hostname: hostname.expect("validated hostname"),
+                provider: row.get(2).map_err(read_error)?,
+                comm: row.get(3).map_err(read_error)?,
+            });
+        }
+        Ok(Self { run_id, domains })
+    }
 }
 
 impl PeerBaseline {
@@ -32530,6 +32859,7 @@ mod tests {
         // Empty config should be disabled
         let empty_config = AlertConfig {
             new_peer_session: None,
+            new_domain_session: None,
             domain_patterns: vec![],
             max_connections: None,
             max_per_provider: None,
@@ -32546,6 +32876,7 @@ mod tests {
         // Config with domain pattern should be enabled
         let domain_config = AlertConfig {
             new_peer_session: None,
+            new_domain_session: None,
             domain_patterns: vec!["*.evil.com".to_string()],
             max_connections: None,
             max_per_provider: None,
@@ -32562,6 +32893,7 @@ mod tests {
         // Config with max_connections should be enabled
         let conn_config = AlertConfig {
             new_peer_session: None,
+            new_domain_session: None,
             domain_patterns: vec![],
             max_connections: Some(100),
             max_per_provider: None,
@@ -32578,6 +32910,7 @@ mod tests {
         // Config with no_alerts should be disabled regardless of other settings
         let disabled_config = AlertConfig {
             new_peer_session: Some("baseline".to_string()),
+            new_domain_session: Some("baseline".to_string()),
             domain_patterns: vec!["*.evil.com".to_string()],
             max_connections: Some(100),
             max_per_provider: None,
@@ -33947,6 +34280,609 @@ mod tests {
     }
 
     #[test]
+    fn domain_baseline_normalizes_dns_case_and_root_without_accepting_non_names() {
+        for (input, expected) in [
+            ("API.Example.TEST.", "api.example.test"),
+            ("localhost", "localhost"),
+            ("_service.example", "_service.example"),
+            ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(
+                normalize_baseline_hostname(input).as_deref(),
+                Some(expected)
+            );
+        }
+        for invalid in [
+            "",
+            ".",
+            "unknown",
+            "UNKNOWN.",
+            " api.example",
+            "api.example ",
+            "api..example",
+            "api.example..",
+            "-api.example",
+            "api-.example",
+            "api/example",
+            "api:443",
+            "127.0.0.1",
+            "127.0.0.1.",
+            "::1",
+            "api\nexample",
+            "api\u{1b}example",
+            "bücher.example",
+        ] {
+            assert!(
+                normalize_baseline_hostname(invalid).is_none(),
+                "{invalid:?}"
+            );
+        }
+        assert!(normalize_baseline_hostname(&format!("{}.test", "a".repeat(64))).is_none());
+        assert!(normalize_baseline_hostname(&format!("{}.test", "a.".repeat(127))).is_none());
+    }
+
+    fn set_test_primary_domain(
+        key: &ConnKey,
+        info: &mut ConnInfo,
+        hostname: &str,
+        source: pcap_capture::DomainSource,
+    ) {
+        info.domain = Some(hostname.to_string());
+        info.domain_source = Some(source.label().to_string());
+        info.domain_evidence = pcap_capture::DomainEvidence {
+            hostname: info.domain.clone(),
+            source: Some(source),
+            scope: match source {
+                pcap_capture::DomainSource::Sni => "socket-tuple",
+                pcap_capture::DomainSource::Dns => "host-ip",
+                pcap_capture::DomainSource::Ptr => "reverse-ip",
+            },
+            dns_candidate_count: usize::from(source == pcap_capture::DomainSource::Dns),
+            dns_candidates: if source == pcap_capture::DomainSource::Dns {
+                vec![hostname.to_string()]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        refresh_ownership_json(key, info);
+    }
+
+    #[test]
+    fn domain_baseline_requires_final_receipts_and_complete_primary_evidence() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let mut conn = Connection::open(database.path()).unwrap();
+        init_sqlite(&mut conn).unwrap();
+        let ctx = RunContext::new(&MonitorArgs::default(), "pcap", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        let (mut opening, mut info) = alert_test_connection();
+        set_test_primary_domain(
+            &opening.key,
+            &mut info,
+            "API.Example.TEST.",
+            pcap_capture::DomainSource::Sni,
+        );
+        opening.run_id.clone_from(&ctx.run_id);
+        opening.domain.clone_from(&info.domain);
+        opening.domain_source.clone_from(&info.domain_source);
+        opening.ownership_json = Some(info.ownership_json.clone());
+        write_sqlite_batch(&mut conn, &[opening]).unwrap();
+        assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_err());
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            1,
+            0,
+            &SqliteOutcome {
+                observed: 1,
+                persisted: 1,
+                ..Default::default()
+            },
+            &ObservationOutcome {
+                polls: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let baseline = DomainBaseline::load(database.path(), &ctx.session_name).unwrap();
+        assert_eq!(baseline.run_id, ctx.run_id);
+        assert_eq!(baseline.domains.len(), 1);
+        assert!(baseline.domains.contains(&AttributedDomain {
+            hostname: "api.example.test".into(),
+            provider: info.provider.label().into(),
+            comm: info.comm.clone(),
+        }));
+        for invalid in ["unknown", "127.0.0.1", "api..test", "api.example.test\n"] {
+            conn.execute("UPDATE events SET domain=?1", [invalid])
+                .unwrap();
+            assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_err());
+        }
+        conn.execute("UPDATE events SET domain='api.example.test'", [])
+            .unwrap();
+        for source in [None, Some(""), Some("mixed"), Some("SNI")] {
+            conn.execute("UPDATE events SET domain_source=?1", [source])
+                .unwrap();
+            assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_err());
+        }
+        conn.execute("UPDATE events SET domain_source='sni'", [])
+            .unwrap();
+        for evidence in [
+            "{",
+            "{}",
+            r#"{"domain_evidence":{"scope":"socket-tuple","sni_ambiguous":true}}"#,
+            r#"{"domain_evidence":{"scope":"socket-tuple","sni_ambiguous":0}}"#,
+            r#"{"domain_evidence":{"scope":"host-ip","sni_ambiguous":false}}"#,
+        ] {
+            conn.execute("UPDATE events SET ownership_json=?1", [evidence])
+                .unwrap();
+            assert!(
+                DomainBaseline::load(database.path(), &ctx.run_id).is_err(),
+                "{evidence}"
+            );
+        }
+        conn.execute(
+            "UPDATE events SET ownership_json=?1",
+            [&info.ownership_json],
+        )
+        .unwrap();
+        assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_ok());
+        conn.execute("UPDATE events SET proto='udp'", []).unwrap();
+        assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_err());
+        conn.execute("UPDATE events SET proto='tcp',remote_ip='unusable'", [])
+            .unwrap();
+        assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_err());
+        conn.execute("DELETE FROM events", []).unwrap();
+        assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_err());
+        assert_eq!(
+            baseline.domains.len(),
+            1,
+            "the loaded snapshot must remain immutable"
+        );
+    }
+
+    #[test]
+    fn domain_baseline_empty_is_valid_but_legacy_or_incomplete_dns_is_not() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let mut conn = Connection::open(database.path()).unwrap();
+        init_sqlite(&mut conn).unwrap();
+        let ctx = RunContext::new(&MonitorArgs::default(), "pcap", None);
+        insert_session(&mut conn, &ctx).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            0,
+            0,
+            &SqliteOutcome::default(),
+            &ObservationOutcome {
+                polls: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            DomainBaseline::load(database.path(), &ctx.run_id)
+                .unwrap()
+                .domains
+                .is_empty()
+        );
+        // Final receipts are immutable; use a fresh session for the attributed
+        // baseline instead of trying to finalize the empty session again.
+        let mut ctx = RunContext::new(&MonitorArgs::default(), "pcap", None);
+        ctx.run_id.push_str("-attributed");
+        insert_session(&mut conn, &ctx).unwrap();
+        let (mut opening, mut info) = alert_test_connection();
+        set_test_primary_domain(
+            &opening.key,
+            &mut info,
+            "dns.example",
+            pcap_capture::DomainSource::Dns,
+        );
+        opening.run_id.clone_from(&ctx.run_id);
+        opening.domain.clone_from(&info.domain);
+        opening.domain_source.clone_from(&info.domain_source);
+        opening.ownership_json = Some(info.ownership_json.clone());
+        write_sqlite_batch(&mut conn, &[opening]).unwrap();
+        finalize_session(
+            &mut conn,
+            &ctx.run_id,
+            1,
+            0,
+            &SqliteOutcome {
+                observed: 1,
+                persisted: 1,
+                ..Default::default()
+            },
+            &ObservationOutcome {
+                polls: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(DomainBaseline::load(database.path(), &ctx.run_id).is_ok());
+        for mutation in [
+            "UPDATE events SET ownership_json=json_set(ownership_json,'$.domain_evidence.dns_incomplete',json('true'))",
+            "UPDATE events SET ownership_json=json_set(ownership_json,'$.domain_evidence.dns_ambiguous',json('true'))",
+            "UPDATE events SET ownership_json=json_set(ownership_json,'$.domain_evidence.dns_candidate_count',2)",
+            "UPDATE events SET ownership_json=NULL",
+        ] {
+            conn.execute(
+                "UPDATE events SET ownership_json=?1",
+                [&info.ownership_json],
+            )
+            .unwrap();
+            conn.execute(mutation, []).unwrap();
+            assert!(
+                DomainBaseline::load(database.path(), &ctx.run_id).is_err(),
+                "{mutation}"
+            );
+        }
+        conn.execute(
+            "UPDATE events SET ownership_json=?1",
+            [&info.ownership_json],
+        )
+        .unwrap();
+        conn.execute(
+            "ALTER TABLE events RENAME COLUMN domain_source TO removed_domain_source",
+            [],
+        )
+        .unwrap();
+        assert!(
+            DomainBaseline::load(database.path(), &ctx.run_id)
+                .unwrap_err()
+                .contains("domain_source")
+        );
+    }
+
+    #[test]
+    fn new_domain_alert_ignores_endpoint_rotation_and_tracks_process_hostname_changes() {
+        let (opening, mut info) = alert_test_connection();
+        let mut key = opening.key;
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "API.Example.TEST.",
+            pcap_capture::DomainSource::Sni,
+        );
+        let config = AlertConfig {
+            new_domain_session: Some("approved".into()),
+            cooldown_ms: 60_000,
+            ..Default::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let mut state = AlertState {
+            domain_baseline: Some(DomainBaseline {
+                run_id: "saved-run".into(),
+                domains: HashSet::from([AttributedDomain {
+                    hostname: "api.example.test".into(),
+                    provider: info.provider.label().into(),
+                    comm: info.comm.clone(),
+                }]),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        key.remote_ip = "192.0.2.44".parse().unwrap();
+        key.remote_port += 1;
+        key.local_port += 1;
+        info.observation_id.push_str("-rotated");
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "api.example.test",
+            pcap_capture::DomainSource::Sni,
+        );
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        // A new hostname on that same endpoint still warns.
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "New.Example.TEST.",
+            pcap_capture::DomainSource::Sni,
+        );
+        let receipt =
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).unwrap();
+        let json = Connection::open_in_memory().unwrap();
+        let fields: (String, String, String, String) = json
+            .query_row(
+                "SELECT json_extract(?1,'$.kind'),json_extract(?1,'$.baseline_run_id'),\
+             json_extract(?1,'$.normalized_domain'),json_extract(?1,'$.domain_source')",
+                [&receipt.json],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            fields,
+            (
+                "new_domain".into(),
+                "saved-run".into(),
+                "new.example.test".into(),
+                "sni".into()
+            )
+        );
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        // Another socket is a separate observation, but shares the hostname cooldown.
+        info.observation_id.push_str("-another");
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        assert_eq!(state.suppressed_count, 1);
+        info.provider = Provider::OpenAI;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_some()
+        );
+        info.comm = "another-process".into();
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_some()
+        );
+        key.proto = Proto::Udp;
+        key.remote_ip = "192.0.2.45".parse().unwrap();
+        info.observation_id.push_str("-udp");
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "new.example.test",
+            pcap_capture::DomainSource::Dns,
+        );
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        assert_eq!((state.alert_count, state.suppressed_count), (3, 2));
+    }
+
+    #[test]
+    fn new_domain_alert_waits_for_primary_evidence_and_does_not_repeat_unchanged_names() {
+        let (opening, mut info) = alert_test_connection();
+        let mut key = opening.key;
+        let mut config = AlertConfig {
+            new_domain_session: Some("approved".into()),
+            cooldown_ms: 0,
+            ..Default::default()
+        };
+        let mut state = AlertState {
+            domain_baseline: Some(DomainBaseline {
+                run_id: "empty".into(),
+                domains: HashSet::new(),
+            }),
+            ..Default::default()
+        };
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        info.domain_evidence.dns_candidates = vec!["candidate.test".into(), "another.test".into()];
+        info.domain_evidence.dns_candidate_count = 2;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "candidate.test",
+            pcap_capture::DomainSource::Dns,
+        );
+        info.domain_evidence.dns_candidate_count = 2;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        info.domain_evidence.dns_candidate_count = 1;
+        info.domain_evidence.dns_incomplete = true;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "primary.test",
+            pcap_capture::DomainSource::Sni,
+        );
+        info.domain_evidence.sni_ambiguous = true;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        assert!(state.domains_reviewed.is_empty());
+        info.domain_evidence.sni_ambiguous = false;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_some()
+        );
+        for _ in 0..3 {
+            assert!(
+                check_new_domain_alert(&config, &mut state, &key, &info, true, style, None)
+                    .is_none()
+            );
+        }
+        // The same primary hostname with weaker/different evidence is not new.
+        set_test_primary_domain(
+            &key,
+            &mut info,
+            "PRIMARY.TEST.",
+            pcap_capture::DomainSource::Ptr,
+        );
+        info.domain_evidence.dns_incomplete = true;
+        info.domain_evidence.sni_ambiguous = true;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        for kind in [SocketKind::BoundUdp, SocketKind::Listener] {
+            key.socket_kind = kind;
+            info.observation_id.push('x');
+            assert!(
+                check_new_domain_alert(&config, &mut state, &key, &info, true, style, None)
+                    .is_none()
+            );
+        }
+        key.socket_kind = SocketKind::Connection;
+        config.no_alerts = true;
+        assert!(
+            check_new_domain_alert(&config, &mut state, &key, &info, true, style, None).is_none()
+        );
+        assert_eq!((state.alert_count, state.suppressed_count), (1, 0));
+    }
+
+    #[test]
+    fn new_domain_configuration_preserves_literal_names_and_protects_read_only_baselines() {
+        let mut args = MonitorArgs::default();
+        assert!(config_validation::KNOWN_CONFIG_KEYS.contains(&"alert_new_domain"));
+        assert!(apply_config_value("alert_new_domain", "  ", &mut args).is_err());
+        apply_config_value("alert_new_domain", "saved", &mut args).unwrap();
+        let mut args =
+            apply_monitor_cli(&["--alert-new-domain".into(), "--help".into()], args).unwrap();
+        assert_eq!(args.alert.domain_reference(), Some("--help"));
+        assert!(args.alert.is_enabled() && args.alert.reads_baseline());
+        assert_eq!(
+            effective_config_values(&args)["alert_new_domain"],
+            "\"--help\""
+        );
+        assert!(apply_monitor_cli(&["--alert-new-domain".into()], args.clone()).is_err());
+        let database = tempfile::NamedTempFile::new().unwrap();
+        args.sqlite_path = database.path().to_string_lossy().into_owned();
+        args.no_sqlite = true;
+        assert!(validate_monitor_log_destination(&args, database.path(), None, None).is_err());
+        assert!(validate_capture_database(&args, database.path()).is_err());
+        let disabled = apply_monitor_cli(&["--no-alerts".into()], args).unwrap();
+        assert!(disabled.alert.domain_reference().is_none());
+        assert!(!disabled.alert.is_enabled() && !disabled.alert.reads_baseline());
+    }
+
+    #[test]
+    fn new_domain_late_alerts_preserve_opening_receipts_and_finalize_exact_counts() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let args = MonitorArgs {
+            sqlite_path: database.path().to_string_lossy().into_owned(),
+            json: true,
+            no_dns: true,
+            summary_only: true,
+            alert: AlertConfig {
+                new_domain_session: Some("approved".into()),
+                domain_patterns: vec!["*.watched.test".into()],
+                alert_unknown_domain: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ctx = RunContext::new(&args, "pcap", None);
+        let writer = start_sqlite_writer(&args, ctx.clone(), None).unwrap();
+        let (mut opening, mut info) = alert_test_connection();
+        opening.run_id.clone_from(&ctx.run_id);
+        opening.ts.clone_from(&ctx.start_ts);
+        let style = OutputStyle {
+            color: false,
+            theme: Theme::Mono,
+        };
+        let mut state = AlertState {
+            domain_baseline: Some(DomainBaseline {
+                run_id: "approved".into(),
+                domains: HashSet::new(),
+            }),
+            ..Default::default()
+        };
+        let original = check_connection_alerts(
+            &args.alert,
+            &mut state,
+            &opening.key,
+            &mut info,
+            None,
+            true,
+            style,
+            None,
+        )
+        .unwrap();
+        opening.alert = true;
+        opening.alert_json = Some(original.json.clone());
+        info.alert_recorded = true;
+        writer.enqueue(opening.clone());
+        let mut stats = Stats {
+            sqlite_enabled: true,
+            connects: 1,
+            polls: 1,
+            sqlite_outcome: SqliteOutcome {
+                observed: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        set_test_primary_domain(
+            &opening.key,
+            &mut info,
+            "Late.Watched.TEST.",
+            pcap_capture::DomainSource::Sni,
+        );
+        // The baseline canonicalizes a root dot; the pattern is deliberately
+        // broad enough to retain the separately emitted ordinary watch alert.
+        let mut args = args;
+        args.alert.domain_patterns = vec!["*.watched.test*".into()];
+        for _ in 0..2 {
+            publish_domain_correction(
+                &args,
+                &ctx.run_id,
+                &opening.key,
+                &mut info,
+                &mut stats,
+                &mut state,
+                "pcap",
+                style,
+                LogFormat::Json,
+                None,
+                Some(&writer),
+            );
+        }
+        assert_eq!((state.alert_count, state.suppressed_count), (3, 1));
+        assert_eq!(stats.sqlite_outcome.observed, 3);
+        let mut active = HashMap::from([(opening.key, info)]);
+        finish_domain_observations(
+            &args,
+            &ctx.run_id,
+            &mut active,
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut stats,
+            &mut state,
+            "pcap",
+            style,
+            LogFormat::Json,
+            None,
+            Some(&writer),
+        );
+        assert!(state.domains_reviewed.is_empty());
+        let mut observation = ObservationOutcome::from_stats(&stats);
+        observation.alerts = Some(AlertTotals {
+            emitted: state.alert_count,
+            suppressed: state.suppressed_count,
+        });
+        let outcome = writer.shutdown(ctx.run_id.clone(), 1, 0, observation);
+        assert!(!outcome.failed, "{:?}", outcome.error);
+        assert_eq!((outcome.observed, outcome.persisted), (3, 3));
+        let conn = open_history(database.path()).unwrap();
+        let counts: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),SUM(event='connect'),SUM(alert),COUNT(DISTINCT observation_id) FROM events",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(counts, (3, 1, 3, 1));
+        let receipts: Vec<(String, String)> = conn
+            .prepare("SELECT json_extract(alert_json,'$.kind'),alert_json FROM events ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(receipts[0], ("unknown_domain".into(), original.json));
+        assert_eq!(receipts[1].0, "domain_match");
+        assert_eq!(receipts[2].0, "new_domain");
+        assert!(clean_single_session(
+            &query_session_quality(&conn, &ReportFilter::session(&ctx.run_id), true).unwrap()
+        ));
+    }
+
+    #[test]
     fn held_socket_reuses_ownership_json_and_preserves_changes_in_evidence() {
         let (opening, mut info) = alert_test_connection();
         let key = &opening.key;
@@ -34628,6 +35564,7 @@ mod tests {
     fn alert_would_trigger_duration_alert() {
         let config = AlertConfig {
             new_peer_session: None,
+            new_domain_session: None,
             domain_patterns: vec![],
             max_connections: None,
             max_per_provider: None,

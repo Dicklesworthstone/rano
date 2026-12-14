@@ -53,6 +53,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "theme",
     "alert_domain",
     "alert_new_peer",
+    "alert_new_domain",
     "alert_max_connections",
     "alert_max_per_provider",
     "alert_duration_ms",

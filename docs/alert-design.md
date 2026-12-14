@@ -45,6 +45,46 @@ own associated row. Alert rows do not add connection or close-duration samples.
 The shared configuration parser supplies validation, preset/CLI precedence and
 effective-config rendering. `--no-alerts` disables this rule as usual.
 
+## Live hostname comparison
+
+`--alert-new-domain <session>` and `alert_new_domain` load a fixed read-only
+snapshot before monitoring. Full-session observation/persistence receipts and
+retained event counts must pass strict verification. Every endpoint opening
+must supply a usable peer and an attributed primary hostname with consistent
+source/scope metadata. Ambiguous or incomplete DNS used as primary evidence,
+missing provenance, unfinished/degraded sessions and malformed names are rejected; a healthy empty
+baseline is valid. The transaction closes before polling, and later writes to
+the archive cannot change the loaded set.
+
+Membership uses `(provider, process name, normalized hostname)`. DNS ASCII case
+and a single terminal root dot normalize; provider/process labels retain their
+stored case. IP, port, PID and transport do not affect membership. Literal IPs,
+the unknown sentinel, empty/invalid labels and non-ASCII names do not qualify.
+Internationalized hostnames can use their DNS ASCII form.
+
+Opening and late-correction paths evaluate the rule independently of existing
+alerts. Live evidence must be the selected SNI/DNS/PTR primary hostname with the
+corresponding socket-tuple, host-IP or reverse-IP scope. A candidate list cannot
+establish membership or a new-domain alert. Unresolved evidence waits for an
+actual primary name. PTR remains reverse-IP evidence; no source is promoted to
+application-request proof.
+
+The last checked primary key is retained only for each active observation and
+removed at retirement. Owner/capture updates, unchanged final reconciliation and
+zero cooldown cannot repeat an unchanged primary key. A process-name change on
+a still-held socket rechecks its hostname in the new group. Distinct observations
+share the provider/process/hostname cooldown. A changed hostname on the same
+observation can warn, and a known hostname at another endpoint stays known.
+
+The first emission may occupy the original opening receipt. Simultaneous or
+later alerts use associated rows so earlier payloads remain immutable. JSON
+`new_domain` receipts contain `baseline_run_id`, `normalized_domain` and
+`baseline_scope="provider_process_hostname"` alongside the actual primary name,
+source and observation identity. Existing report groups, alert exports and final
+emitted/suppressed counters include the new kind. Memory scales with distinct
+baseline keys and currently active observations; there is no baseline-learning
+or file/database access in a monitor poll.
+
 ## Watched DNS candidates
 
 `--alert-domain` also checks every retained, unexpired DNS candidate for a

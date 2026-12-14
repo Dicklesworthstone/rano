@@ -13,6 +13,360 @@ if [ ! -x "${RANO}" ]; then
   e2e_fail "Compiled pcap-enabled rano not found: ${RANO}"
 fi
 
+if [[ "${RANO_NEW_DOMAIN_ONLY:-0}" == "1" || ( "${RANO_DNS_CANDIDATES_ONLY:-0}" != "1" && "${RANO_SNI_PORTS_ONLY:-0}" != "1" ) ]]; then
+# BEGIN NEW_DOMAIN_BASELINE_REGRESSION
+e2e_section "Hostname baselines, real held endpoints, independent receipts and late attribution"
+python3 - "${RANO}" "${E2E_OUTPUT_DIR}" <<'PY' || e2e_fail "hostname baseline regression failed; inspect retained fixtures"
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+root = Path(tempfile.mkdtemp(prefix='domain-baseline-', dir=sys.argv[2]))
+database = root / 'history.sqlite'
+print(f'retained hostname-baseline fixtures={root}', flush=True)
+listeners, accepted, holders = [], [], []
+holder_code = '''import ctypes,json,socket,sys
+sockets=[]
+def connect(address):
+ s=socket.create_connection(tuple(address));sockets.append(s)
+ return [s.getsockname(),s.getpeername()]
+try:
+ print(json.dumps([connect(address) for address in json.loads(sys.argv[1])]),flush=True)
+ for line in sys.stdin:
+  instruction=json.loads(line)
+  if instruction.get('exit'):break
+  if 'rename' in instruction:
+   assert ctypes.CDLL(None).prctl(15,instruction['rename'].encode(),0,0,0)==0
+   print(json.dumps({'renamed':instruction['rename']}),flush=True);continue
+  if 'replace' in instruction:
+   index=instruction['replace'];sockets[index].close()
+   endpoint=connect(instruction['address']);sockets[index]=sockets.pop()
+  else:endpoint=connect(instruction['address'])
+  print(json.dumps(endpoint),flush=True)
+finally:
+ for s in sockets:s.close()
+'''
+
+def listen(ip='127.0.0.1'):
+    server = socket.socket()
+    server.bind((ip, 0)); server.listen(); server.settimeout(10)
+    listeners.append(server)
+    assert server.getsockname()[1] > 1024
+    return server
+
+def receive(holder):
+    assert select.select([holder.stdout], [], [], 10)[0], 'socket holder readiness timed out'
+    line = holder.stdout.readline()
+    assert line, 'socket holder exited before acknowledging readiness'
+    return json.loads(line)
+
+def start_holder(servers):
+    holder = subprocess.Popen(
+        [sys.executable, '-u', '-c', holder_code,
+         json.dumps([server.getsockname() for server in servers]), 'claude'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    holders.append(holder)
+    endpoints = receive(holder)
+    for server in servers:
+        accepted.append(server.accept()[0])
+    return holder, endpoints
+
+def change_socket(holder, server, index=None):
+    instruction = {'address': server.getsockname()}
+    if index is not None:
+        instruction['replace'] = index
+    holder.stdin.write(json.dumps(instruction) + '\n'); holder.stdin.flush()
+    endpoint = receive(holder)
+    accepted.append(server.accept()[0])
+    return endpoint
+
+def hello(name):
+    output = ssl.MemoryBIO()
+    session = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), output, server_hostname=name)
+    try:
+        session.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    payload = output.read()
+    assert name.encode() in payload
+    return payload
+
+def packet(local, remote, payload, udp=False):
+    if udp:
+        transport = struct.pack('!HHHH', local[1], remote[1], 8 + len(payload), 0) + payload
+    else:
+        transport = struct.pack('!HHIIBBHHH', local[1], remote[1], 1001, 5001,
+                                0x50, 0x18, 65535, 0, 0) + payload
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(transport), 1, 0x4000,
+                     64, 17 if udp else 6, 0,
+                     socket.inet_aton(local[0]), socket.inet_aton(remote[0]))
+    return bytes(12) + b'\x08\x00' + ip + transport
+
+def capture(label, endpoints, names, candidates):
+    frames = [packet(local, remote, hello(name))
+              for (local, remote), name in zip(endpoints, names) if name]
+    if candidates:
+        for index, candidate in enumerate(['candidate.new.test', 'ordinary.candidate.test']):
+            question = b''.join(bytes([len(part)]) + part.encode() for part in candidate.split('.')) + b'\0'
+            dns = (struct.pack('!HHHHHH', index + 1, 0x8180, 1, 1, 0, 0) + question
+                   + struct.pack('!HH', 1, 1) + b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 300, 4)
+                   + socket.inet_aton('127.0.0.4'))
+            frames.append(packet(('192.0.2.53', 53), ('127.0.0.1', 53001), dns, udp=True))
+    content = bytearray(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+    for index, frame in enumerate(frames):
+        stamp = time.time() - 0.05 + index / 1000000
+        seconds = int(stamp)
+        content.extend(struct.pack('<IIII', seconds, int((stamp - seconds) * 1000000), len(frame), len(frame)))
+        content.extend(frame)
+    path = root / (label + '.pcap')
+    path.write_bytes(content)
+    return path
+
+def run(label, holder, endpoints, names, *options, db=database, success=True, candidates=False):
+    log = root / (label + '.file.jsonl')
+    command = [binary, '--no-config', '--no-banner', '--no-dns', '--no-udp',
+               '--json', '--once', '--pid', str(holder.pid), '--no-descendants',
+               '--sqlite', str(db), '--session-name', label,
+               '--log-file', str(log), '--log-format', 'json', '--pcap',
+               '--pcap-sni-ports', ','.join(str(remote[1]) for _, remote in endpoints), *options]
+    env = dict(os.environ, RANO_PCAP_FILE=str(capture(label, endpoints, names, candidates)))
+    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=20)
+    (root / (label + '.stdout')).write_text(result.stdout)
+    (root / (label + '.stderr')).write_text(result.stderr)
+    assert (result.returncode == 0) == success, (label, result)
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    if not success:
+        assert len(rows) == 1 and rows[0]['type'] == 'error' and '--alert-new-domain' in rows[0]['message'], rows
+        assert not log.exists(), ('failed baseline created output sink', label)
+        return None
+    file_rows = [json.loads(line) for line in log.read_text().splitlines()]
+    alerts = [row for row in rows if row.get('type') == 'alert']
+    assert alerts == [row for row in file_rows if row.get('type') == 'alert'], label
+    summaries = [row['summary'] for row in rows if 'summary' in row]
+    assert len(summaries) == 1 and summaries == [row['summary'] for row in file_rows if 'summary' in row], label
+    summary = summaries[0]
+    assert summary['connects'] == summary['active'] == len(endpoints) and summary['closes'] == 0, summary
+    assert summary['observation_errors'] == summary['sqlite_dropped'] == 0, summary
+    assert summary['pcap']['state'] == 'complete' and not summary['pcap']['unhealthy'], summary
+    assert summary['alerts'] == len(alerts), summary
+    receipt = {'command': command, 'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+               'alerts': alerts, 'summary': summary}
+    (root / (label + '.receipt.json')).write_text(json.dumps(receipt, indent=2))
+    return alerts, summary
+
+def verify_history(db, label, alerts, summary):
+    with sqlite3.connect(db) as connection:
+        run_id = connection.execute('SELECT run_id FROM sessions WHERE session_name=?', (label,)).fetchone()[0]
+        stored = connection.execute('SELECT observation_id,alert_json FROM events WHERE run_id=? AND alert=1 ORDER BY id',
+                                    (run_id,)).fetchall()
+        assert [json.loads(payload) for _, payload in stored] == alerts, (label, stored, alerts)
+        assert all(json.loads(payload)['observation_id'] == identity for identity, payload in stored)
+        assert connection.execute('SELECT COUNT(*) FROM events WHERE run_id=?', (run_id,)).fetchone() == (
+            summary['sqlite']['persisted'],)
+    report = json.loads(subprocess.check_output(
+        [binary, 'report', '--sqlite', str(db), '--run-id', run_id, '--strict', '--alerts', '--json'], text=True))
+    assert report['alerts']['total'] == len(alerts) and report['summary']['connects'] == summary['connects'], report
+    totals = report['alerts']['session_totals']
+    assert (totals['accounted_sessions'], totals['unavailable_sessions'], totals['emitted'], totals['suppressed']) == (
+        1, 0, len(alerts), summary['alerts_suppressed']), totals
+    exported = subprocess.check_output(
+        [binary, 'export', '--sqlite', str(db), '--run-id', run_id, '--strict', '--alerts',
+         '--format', 'jsonl', '--fields', 'observation_id,alert_kind,alert_domain,alert_baseline_run_id,alert_json'],
+        text=True)
+    export_rows = [json.loads(line) for line in exported.splitlines()]
+    assert [json.loads(row['alert_json']) for row in export_rows] == sorted(alerts, key=lambda row: row['ts'])
+    for row in export_rows:
+        original = json.loads(row['alert_json'])
+        assert row['observation_id'] == original['observation_id']
+        assert row['alert_kind'] == original['kind']
+        assert row.get('alert_domain') == original.get('domain')
+        assert row.get('alert_baseline_run_id') == original.get('baseline_run_id')
+    return run_id
+
+try:
+    servers = [listen(ip) for ip in ['127.0.0.1', '127.0.0.1', '127.0.0.3', '127.0.0.4', '127.0.0.1']]
+    holder, endpoints = start_holder(servers)
+    names = ['alpha.known.test', 'beta.known.test', 'gamma.known.test', 'delta.known.test', 'epsilon.known.test']
+    alerts, summary = run('approved', holder, endpoints, names)
+    assert not alerts
+    baseline = verify_history(database, 'approved', alerts, summary)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM events WHERE domain_source='sni'").fetchone() == (5,)
+        changed = connection.execute("UPDATE events SET domain='ALPHA.KNOWN.TEST.' WHERE domain='alpha.known.test'")
+        assert changed.rowcount == 1
+
+    # Same service on a different address, a new name on the same peer, a new
+    # name and port, ambiguous host-IP DNS candidates, and a duplicate new name.
+    endpoints[0] = change_socket(holder, listen('127.0.0.2'), 0)
+    endpoints[2] = change_socket(holder, listen('127.0.0.3'), 2)
+    endpoints.append(change_socket(holder, servers[1]))
+    names = ['alpha.known.test', 'beta.new.test', 'gamma.new.test', None, 'epsilon.known.test', 'beta.new.test']
+    options = ['--alert-new-domain', 'approved', '--alert-new-peer', baseline,
+               '--alert-domain', '*.new.test', '--alert-unknown-domain']
+    for label, cooldown, expected, suppressed in [('cooldown', '60000', 8, 2), ('zero', '0', 10, 0)]:
+        alerts, summary = run(label, holder, endpoints, names, *options,
+                              '--alert-cooldown-ms', cooldown, candidates=True)
+        assert summary['alerts'] == expected and summary['alerts_suppressed'] == suppressed, (label, summary, alerts)
+        counts = Counter(alert['kind'] for alert in alerts)
+        assert counts == {'new_domain': 2 if suppressed else 3, 'domain_match': 2 if suppressed else 3,
+                          'new_peer': 2, 'unknown_domain': 1, 'dns_candidate_match': 1}, counts
+        domain_alerts = [alert for alert in alerts if alert['kind'] == 'new_domain']
+        assert {alert['normalized_domain'] for alert in domain_alerts} == {'beta.new.test', 'gamma.new.test'}, domain_alerts
+        assert all(alert['baseline_run_id'] == baseline and alert['baseline_scope'] == 'provider_process_hostname'
+                   and alert['domain_source'] == 'sni' for alert in domain_alerts)
+        current = verify_history(database, label, alerts, summary)
+        with sqlite3.connect(database) as connection:
+            assert connection.execute(
+                "SELECT domain,domain_source FROM events WHERE run_id=? AND event='connect' AND remote_ip='127.0.0.4'",
+                (current,)).fetchall() == [('unknown', None)]
+
+    with sqlite3.connect(database) as connection:
+        session_count = connection.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
+    assert not run('silent', holder, endpoints, names, '--no-alerts',
+                   '--alert-new-domain', 'no-such-session', '--no-sqlite', candidates=True)[0]
+    readonly, _ = run('readonly', holder, endpoints, names, '--alert-new-domain', baseline,
+                      '--no-sqlite', candidates=True)
+    assert len(readonly) == 2 and all(alert['kind'] == 'new_domain' for alert in readonly)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('SELECT COUNT(*) FROM sessions').fetchone() == (session_count,)
+
+    failures = {
+        'missing-name': None,
+        'unfinished': "UPDATE sessions SET end_ts=NULL WHERE run_id=?",
+        'degraded': "UPDATE session_observation_outcomes SET failed=1 WHERE run_id=?",
+        'unresolved': "UPDATE events SET domain='unknown',domain_source=NULL WHERE run_id=?",
+        'malformed-name': "UPDATE events SET domain='broken..example' WHERE run_id=?",
+        'missing-evidence': "UPDATE events SET ownership_json='{}' WHERE run_id=?",
+        'malformed-evidence': "UPDATE events SET ownership_json='{' WHERE run_id=?",
+        'ambiguous-dns': """UPDATE events SET domain_source='dns',ownership_json=
+            '{"domain_evidence":{"scope":"host-ip","dns_ambiguous":true,"dns_incomplete":false,"dns_candidate_count":2}}'
+            WHERE run_id=?""",
+        'lost-opening': "DELETE FROM events WHERE id=(SELECT MIN(id) FROM events WHERE run_id=?)",
+    }
+    for label, mutation in failures.items():
+        damaged = root / (label + '.sqlite')
+        with sqlite3.connect(database) as source, sqlite3.connect(damaged) as target:
+            source.backup(target)
+            if mutation:
+                target.execute(mutation, (baseline,))
+        before = hashlib.sha256(damaged.read_bytes()).hexdigest()
+        run(label, holder, endpoints, names, '--alert-new-domain',
+            'absent' if label == 'missing-name' else baseline, db=damaged, success=False)
+        assert hashlib.sha256(damaged.read_bytes()).hexdigest() == before, ('baseline mutated', label)
+    missing = root / 'missing.sqlite'
+    run('missing-file', holder, endpoints, names, '--alert-new-domain', baseline, db=missing, success=False)
+    assert not missing.exists()
+    legacy = root / 'legacy.sqlite'
+    with sqlite3.connect(legacy) as connection:
+        connection.executescript("CREATE TABLE events(ts TEXT,run_id TEXT,event TEXT);"
+                                 "INSERT INTO events VALUES('2026-01-01T00:00:00Z','legacy','connect');")
+    run('legacy', holder, endpoints, names, '--alert-new-domain', 'legacy', db=legacy, success=False)
+
+    # A genuine asynchronous PTR lookup starts after the opening. The unknown
+    # receipt must survive the later hostname correction on this held endpoint.
+    late_holder, late_endpoints = start_holder([listen()])
+    late_database = root / 'late.sqlite'
+    empty = subprocess.run(
+        [binary, '--no-config', '--no-banner', '--json', '--once', '--no-dns',
+         '--pattern', 'rano-no-matching-empty-baseline-4a97b015', '--sqlite', str(late_database),
+         '--session-name', 'empty-approved'], text=True, capture_output=True, timeout=15)
+    assert empty.returncode == 0, empty
+    expected_ptr = socket.getnameinfo(('127.0.0.1', 0), socket.NI_NAMEREQD)[0]
+    log = root / 'late.file.jsonl'
+    command = [binary, '--no-config', '--no-banner', '--json', '--no-udp',
+               '--domain-mode', 'ptr', '--pid', str(late_holder.pid), '--no-descendants',
+               '--sqlite', str(late_database), '--session-name', 'late',
+               '--log-file', str(log), '--log-format', 'json',
+               '--interval-ms', '25', '--db-flush-ms', '25',
+               '--alert-new-domain', 'empty-approved', '--alert-unknown-domain',
+               '--alert-cooldown-ms', '0']
+    env = dict(os.environ)
+    env.pop('RANO_PCAP_FILE', None)
+    monitor = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 15
+        stored = []
+        while time.monotonic() < deadline:
+            assert monitor.poll() is None, 'PTR monitor exited before attribution'
+            with sqlite3.connect(late_database) as connection:
+                stored = connection.execute(
+                    """SELECT event,domain,domain_source,alert_json FROM events
+                       JOIN sessions USING(run_id) WHERE session_name='late' ORDER BY id""").fetchall()
+            if len(stored) == 2 and stored[0][:3] == ('connect', expected_ptr, 'ptr'):
+                break
+            time.sleep(0.025)
+        else:
+            raise AssertionError(('late primary attribution did not reach durable rows', stored))
+        if sys.platform == 'linux':
+            late_holder.stdin.write('{"rename":"renamed-agent"}\n'); late_holder.stdin.flush()
+            assert receive(late_holder) == {'renamed': 'renamed-agent'}
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert monitor.poll() is None, 'monitor exited during process-name correction'
+                with sqlite3.connect(late_database) as connection:
+                    stored = connection.execute(
+                        """SELECT event,comm,alert_json FROM events JOIN sessions USING(run_id)
+                           WHERE session_name='late' ORDER BY id""").fetchall()
+                if len(stored) == 3 and stored[2][0:2] == ('alert', 'renamed-agent'):
+                    break
+                time.sleep(0.025)
+            else:
+                raise AssertionError(('held socket process-name change missed hostname rule', stored))
+        time.sleep(0.15)
+        monitor.send_signal(signal.SIGTERM)
+        stdout, stderr = monitor.communicate(timeout=10)
+    finally:
+        if monitor.poll() is None:
+            monitor.kill(); monitor.wait(timeout=5)
+    (root / 'late.stdout').write_text(stdout)
+    (root / 'late.stderr').write_text(stderr)
+    assert monitor.returncode == 0, (monitor.returncode, stderr, stdout)
+    rows = [json.loads(line) for line in stdout.splitlines()]
+    alerts = [row for row in rows if row.get('type') == 'alert']
+    expected_kinds = ['unknown_domain', 'new_domain'] + (['new_domain'] if sys.platform == 'linux' else [])
+    assert [alert['kind'] for alert in alerts] == expected_kinds, alerts
+    assert 'domain' not in alerts[0] and alerts[1]['domain'] == expected_ptr, alerts
+    assert alerts[0]['observation_id'] == alerts[1]['observation_id']
+    if sys.platform == 'linux':
+        assert alerts[2]['observation_id'] == alerts[0]['observation_id']
+        assert alerts[2]['comm'] == 'renamed-agent' and alerts[2]['domain'] == expected_ptr
+    assert alerts[1]['normalized_domain'] == expected_ptr.rstrip('.').lower() and alerts[1]['domain_source'] == 'ptr'
+    assert alerts == [row for row in map(json.loads, log.read_text().splitlines()) if row.get('type') == 'alert']
+    summary = [row['summary'] for row in rows if 'summary' in row][0]
+    assert summary['alerts'] == len(expected_kinds) and summary['alerts_suppressed'] == 0 and summary['connects'] == 1, summary
+    assert summary['sqlite']['observed'] == summary['sqlite']['persisted'] == len(expected_kinds), summary
+    verify_history(late_database, 'late', alerts, summary)
+    print('PASS: hostname/CDN controls, independent receipts, cooldowns, strict baselines and real late PTR attribution', flush=True)
+finally:
+    for holder in holders:
+        if holder.poll() is None:
+            try:
+                holder.stdin.write('{"exit":true}\n'); holder.stdin.flush()
+                holder.wait(timeout=5)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                holder.kill(); holder.wait(timeout=5)
+    for stream in accepted + listeners:
+        stream.close()
+PY
+# END NEW_DOMAIN_BASELINE_REGRESSION
+fi
+if [[ "${RANO_NEW_DOMAIN_ONLY:-0}" == "1" ]]; then
+  return 0
+fi
+
 if [[ "${RANO_DNS_CANDIDATES_ONLY:-0}" != "1" ]]; then
 # BEGIN SNI_PORTS_AND_CONNECT_REGRESSION
 e2e_section "Configured TLS ports attribute real held endpoints without widening defaults"
